@@ -34,6 +34,10 @@ class FakeTurnResult:
     completed: bool = True
     failed: bool = False
     error: Optional[str] = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+    tool_calls: int = 0
+    wall_s: float = 0.0
 
     def __post_init__(self) -> None:
         if self.messages is None:
@@ -68,6 +72,10 @@ class FakeTurn:
         return FakeTurnResult(
             final_response=f"эхо: {prompt}",
             messages=[{"role": "user", "content": prompt}],
+            tokens_in=11,
+            tokens_out=22,
+            tool_calls=2,
+            wall_s=0.25,
         )
 
 
@@ -260,6 +268,55 @@ def test_turn_json_payload(tmp_path):
     assert payload["response"] == "эхо: привет"
     assert payload["model"] == "deepseek-chat"
     assert payload["provider"] == "deepseek"
+
+
+def test_turn_json_has_usage_block(tmp_path):
+    ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"})
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    # Старые поля сохраняются (обратная совместимость `--json`).
+    for key in ("response", "model", "provider", "api_calls"):
+        assert key in payload
+    usage = payload["usage"]
+    assert usage["iterations"] == payload["api_calls"] == 1
+    assert usage["tokens_in"] == 11
+    assert usage["tokens_out"] == 22
+    assert usage["tool_calls"] == 2
+    assert usage["wall_s"] == 0.25
+
+
+def test_turn_records_usage_in_store(tmp_path):
+    from prokop.store.sessions import SessionStore
+
+    ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"})
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+
+    store = SessionStore(ctx.home)
+    try:
+        sessions = store.list_sessions()
+        assert len(sessions) == 1
+        assert sessions[0]["tokens_in"] == 11
+        assert sessions[0]["tokens_out"] == 22
+        usage = store.get_usage(sessions[0]["id"])
+        assert len(usage) == 1
+        assert usage[0]["tokens_in"] == 11
+        assert usage[0]["tokens_out"] == 22
+        assert usage[0]["calls"] == 1
+    finally:
+        store.close()
+
+
+def test_turn_degrades_without_session_store(tmp_path):
+    def broken_store(home: Path) -> Any:
+        raise RuntimeError("store недоступен")
+
+    ctx = make_ctx(
+        tmp_path, env={"DEEPSEEK_API_KEY": "k"}, session_store_factory=broken_store
+    )
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["response"] == "эхо: привет"
+    assert payload["usage"]["tokens_in"] == 11
 
 
 def test_turn_without_key_is_usage_error(tmp_path):

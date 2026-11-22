@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -42,6 +43,10 @@ class TurnResult:
     failed: bool = False
     error: Optional[str] = None
     retryable: bool = False
+    tokens_in: int = 0
+    tokens_out: int = 0
+    tool_calls: int = 0
+    wall_s: float = 0.0
 
 
 class AgentTurn:
@@ -114,6 +119,7 @@ class AgentTurn:
     async def run(self, user_input: str) -> TurnResult:
         """Выполнить ход до финального ответа или остановки."""
         result = TurnResult()
+        started_at = time.monotonic()
         self.budgets.start()
 
         final_input = await self._prologue(user_input)
@@ -141,6 +147,10 @@ class AgentTurn:
                 result.error = error.message
                 result.retryable = error.retryable
                 break
+
+            result.tokens_in += response.tokens_in
+            result.tokens_out += response.tokens_out
+            result.tool_calls += len(response.tool_calls)
 
             redirect_text = self.control.take_redirect()
             if redirect_text is not None:
@@ -176,6 +186,7 @@ class AgentTurn:
 
         await self._finalize()
         result.messages = self.messages
+        result.wall_s = time.monotonic() - started_at
         return result
 
     # --- вызов модели -------------------------------------------------------

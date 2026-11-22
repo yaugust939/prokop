@@ -173,8 +173,10 @@ def test_turn_executes_tools_then_final_answer():
     responses = [
         ModelResponse(
             tool_calls=[{"id": "c1", "name": "echo", "arguments": {"text": "ок"}}],
+            tokens_in=100,
+            tokens_out=10,
         ),
-        ModelResponse(content="финальный ответ"),
+        ModelResponse(content="финальный ответ", tokens_in=150, tokens_out=20),
     ]
     from prokop.tools.registry import ToolRegistry, register
     import json
@@ -195,6 +197,10 @@ def test_turn_executes_tools_then_final_answer():
     assert result.completed
     assert result.final_response == "финальный ответ"
     assert result.api_calls == 2
+    assert result.tokens_in == 250
+    assert result.tokens_out == 30
+    assert result.tool_calls == 1
+    assert result.wall_s >= 0.0
     roles = [m.role for m in result.messages]
     assert roles == ["user", "assistant", "tool", "assistant"]
 

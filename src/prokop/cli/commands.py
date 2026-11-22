@@ -871,6 +871,34 @@ def tui_command(
     return Result(data={"tui": True}, text="")
 
 
+def _record_turn_usage(ctx: Context, model_name: str, result: Any) -> None:
+    """Записать usage хода в хранилище сессий.
+
+    Недоступность store (например, в урезанном контексте) не должна
+    ронять команду: молча пропускаем запись.
+    """
+    store = None
+    try:
+        store = ctx.session_store_factory(ctx.home)
+        session_id = store.create_session(source="cli", model=model_name)
+        store.record_usage(
+            session_id,
+            model_name,
+            tokens_in=int(getattr(result, "tokens_in", 0) or 0),
+            tokens_out=int(getattr(result, "tokens_out", 0) or 0),
+        )
+        store.end_session(session_id)
+    except Exception:  # noqa: BLE001 — учёт usage не роняет ход
+        pass
+    finally:
+        close_fn = getattr(store, "close", None) if store is not None else None
+        if close_fn is not None:
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001 — закрытие не роняет команду
+                pass
+
+
 def turn(
     ctx: Context,
     prompt: str,
@@ -881,6 +909,7 @@ def turn(
     """Один ход агента через модель из конфигурации профиля."""
     profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
     result = asyncio.run(run_turn_once(ctx, profile, api_key, model_name, prompt))
+    _record_turn_usage(ctx, model_name, result)
     if result.failed:
         raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
 
@@ -890,6 +919,13 @@ def turn(
         "model": model_name,
         "provider": profile.name,
         "api_calls": result.api_calls,
+        "usage": {
+            "iterations": result.api_calls,
+            "tokens_in": getattr(result, "tokens_in", 0),
+            "tokens_out": getattr(result, "tokens_out", 0),
+            "tool_calls": getattr(result, "tool_calls", 0),
+            "wall_s": getattr(result, "wall_s", 0.0),
+        },
     }
     return Result(data=data, text=text)
 
