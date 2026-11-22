@@ -39,9 +39,10 @@ def global_tracker() -> Path:
     return TRACKER_HOME / "tasks.md"
 
 #: Шаблон строки трекера.
+#: ``P{1,2}`` — совместимость с историческими строками ``PP1`` (до 0.1.1).
 _TRACKER_LINE_RE = re.compile(
     r"^-\s*\[(?P<status>[\s~x!])\]\s*"
-    r"P(?P<priority>[0-2])\s*·\s*"
+    r"P{1,2}(?P<priority>[0-2])\s*·\s*"
     r"(?P<executor>[^·]+?)\s*·\s*"
     r"(?P<description>.*?)\s*\(#(?P<id>\d+)\)\s*$"
 )
@@ -122,8 +123,19 @@ def _max_task_id(lines: list[str]) -> int:
     return max_id
 
 
+def _normalize_priority(priority: str) -> str:
+    """Приоритет в цифру: ``P1`` / ``p1`` / ``1`` → ``1``.
+
+    Защита от двойного префикса: до 0.1.1 ``_build_line`` давал ``PP1``,
+    из-за чего ``_TRACKER_LINE_RE`` не находил строку и обновление статуса
+    молча не срабатывало.
+    """
+    value = (priority or "1").strip().upper()
+    return value[1:] if value.startswith("P") else value
+
+
 def _build_line(status: str, priority: str, executor: str, description: str, task_id: int) -> str:
-    return f"- [{status}] P{priority} · {executor} · {description} (#{task_id})"
+    return f"- [{status}] P{_normalize_priority(priority)} · {executor} · {description} (#{task_id})"
 
 
 def next_task_id(tracker: Optional[Path] = None) -> int:
