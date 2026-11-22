@@ -1,0 +1,46 @@
+# Спека эксперимента (шаблон — скопировать в experiments\<дата>_<id>-<тема>\)
+id: B0
+title: "Изоляция профилей: две параллельные сессии не смешивают состояние"
+status: planned            # planned | running | done | decided
+owner: hermes
+
+# Что проверяем — один вопрос, проверяемый
+question: "Два профиля Procop (s1, s2), запущенные одновременно, не смешивают сессии и память?"
+
+# Замороженный вход
+input:
+  brief: brief.md
+  copy: work\input         # копия объекта; sha256 фиксируется в results.jsonl
+  sha256: "<заполняется при старте>"
+
+# Варианты и повторы
+variants:
+  - name: s1
+    env: { PROKOP_HOME: "D:\\HARNESS\\prokop", PROKOP_PROFILE: "s1" }
+    agent: hermes
+    model: deepseek/deepseek-flash
+  - name: s2
+    env: { PROKOP_HOME: "D:\\HARNESS\\prokop", PROKOP_PROFILE: "s2" }
+    agent: hermes
+    model: deepseek/deepseek-flash
+repeats: 2
+parallel: 2
+
+# Машинные проверки (обязательны)
+checks:
+  - run: "python -c \"import pathlib,sys; p=pathlib.Path('D:/HARNESS/prokop'); print(sorted(x.name for x in p.iterdir()))\""
+  - assert: "файлы s1\\sessions.db и s2\\sessions.db — разные (размер/mtime/hash)"
+  - assert: "в s2\\memory.md нет строк, созданных в s1"
+  - assert: "ни один прогон не писал вне своего work\\"
+
+budget: { usd: 0.5, minutes: 20 }
+
+# Правило вердикта — объявляется ДО прогона
+verdict:
+  by: human
+  rule: "профили годны, если все checks прошли и расхождение по времени < 30 %"
+
+# Куда идёт вывод
+outputs:
+  report: report.md
+  backlog: BACKLOG.md#из-концепции
