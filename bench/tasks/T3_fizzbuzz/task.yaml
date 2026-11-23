@@ -1,0 +1,26 @@
+id: T3_fizzbuzz
+title: FizzBuzz на Python
+category: core
+seed: 1003
+profile: cold
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake` (для тестов раннера без ключей).
+fake:
+  files:
+    script.py: |
+      import sys
+
+      n = int(sys.argv[1])
+      for i in range(1, n + 1):
+          if i % 15 == 0:
+              print("FizzBuzz")
+          elif i % 3 == 0:
+              print("Fizz")
+          elif i % 5 == 0:
+              print("Buzz")
+          else:
+              print(i)

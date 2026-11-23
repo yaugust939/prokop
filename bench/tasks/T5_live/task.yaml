@@ -1,0 +1,11 @@
+id: T5_live
+title: Версия последнего релиза Flask (живой GitHub API)
+category: info
+seed: 1006
+profile: cold
+network: true
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
