@@ -16,7 +16,10 @@ import sys
 import time
 from pathlib import Path
 
+from . import redact as redact_module
+
 TEXT_ENCODING = "utf-8"
+MASK_BYTES = b"***"
 
 
 def clean_dir(path: Path) -> Path:
@@ -105,6 +108,72 @@ def snapshot(work_dir: Path, snap_dir: Path) -> Path:
         shutil.rmtree(snap_dir)
     shutil.copytree(work_dir, snap_dir)
     return snap_dir
+
+
+def _scrub_bytes(data: bytes, secrets: list[str]) -> bytes:
+    """Убрать значения секретов из содержимого файла, не ломая бинарные данные.
+
+    Если файл — корректный UTF-8, применяются и точные значения, и шаблоны
+    ключей (`redact_text`). Иначе (бинарник) заменяются только точные байтовые
+    последовательности: декодировать произвольные байты ради шаблонов нельзя.
+    """
+    try:
+        text = data.decode(TEXT_ENCODING)
+    except UnicodeDecodeError:
+        text = None
+    if text is not None:
+        return redact_module.redact_text(text, secrets).encode(TEXT_ENCODING)
+    result = data
+    for secret in secrets:
+        result = result.replace(secret.encode(TEXT_ENCODING), MASK_BYTES)
+    return result
+
+
+def _scrub_names(root: Path, secrets: list[str]) -> None:
+    """Переименовать файлы и каталоги, в имени которых засветился секрет."""
+    paths = sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+    for path in paths:
+        cleaned = redact_module.redact_text(path.name, secrets)
+        # `*` недопустим в именах файлов Windows — заменяем на безопасный символ.
+        cleaned = cleaned.replace("*", "x")
+        if not cleaned or cleaned == path.name:
+            continue
+        target = path.with_name(cleaned)
+        if target.exists():
+            continue
+        try:
+            path.rename(target)
+        except OSError:
+            continue
+
+
+def scrub_tree(root: Path, secrets=None) -> Path:
+    """Зачистить дерево от значений секретов (по умолчанию — всегда).
+
+    Вызывается после валидатора: вердикт считается по неотредактированному
+    снимку, а в архив (`work/`, `snap/`, `profile/`, журналы сервисов и прочие
+    файлы `rep_dir`) попадают уже обезвреженные данные.
+    """
+    root = Path(root)
+    if not root.exists():
+        return root
+    secrets = [str(item) for item in (secrets or []) if item]
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        cleaned = _scrub_bytes(data, secrets)
+        if cleaned == data:
+            continue
+        try:
+            path.write_bytes(cleaned)
+        except OSError:
+            continue
+    _scrub_names(root, secrets)
+    return root
 
 
 def substitute_services(text: str, service_urls: dict[str, str]) -> str:

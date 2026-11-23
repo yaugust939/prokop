@@ -186,14 +186,20 @@ class Runner:
         after_protected = sandbox.hash_paths(work_dir, task.protected)
         tampered = sandbox.changed_paths(protected_hashes, after_protected)
 
-        verdict = validate_module.run_validator(
-            task,
-            snap_dir,
-            cwd=rep_dir,
-            timeout_s=120,
-            extra_env=service_env,
-        )
-        passed = bool(verdict["pass"]) and not result.timeout
+        # Валидатор работает по неотредактированному снимку: вердикт не зависит
+        # от редакции. Артефакты прогона (work/, snap/, profile/, журналы
+        # сервисов, trace) чистим от значений секретов уже после проверки.
+        try:
+            verdict = validate_module.run_validator(
+                task,
+                snap_dir,
+                cwd=rep_dir,
+                timeout_s=120,
+                extra_env=service_env,
+            )
+            passed = bool(verdict["pass"]) and not result.timeout
+        finally:
+            sandbox.scrub_tree(rep_dir, self.config.secret_values())
 
         return self._row(
             run_id=run_id,
@@ -246,7 +252,7 @@ class Runner:
             "reasons": redact_module.redact_obj(list(reasons or []), secrets),
             "checks": redact_module.redact_obj(dict(checks or {}), secrets),
             "tampering": bool(tampering),
-            "tampered_files": list(tampered_files or []),
+            "tampered_files": redact_module.redact_obj(list(tampered_files or []), secrets),
             "wall_s": round(float(wall_s), 3),
             "iterations": result.iterations if result else None,
             "tokens_in": tokens_in,
