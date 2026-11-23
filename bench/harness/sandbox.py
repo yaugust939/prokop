@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 TEXT_ENCODING = "utf-8"
@@ -72,6 +74,22 @@ def hash_tree(root: Path) -> dict[str, str]:
     return hashes
 
 
+def hash_paths(root: Path, relative_paths) -> dict[str, str]:
+    """sha256 только перечисленных файлов (относительно `root`).
+
+    Отсутствующие файлы в результат не попадают: их исчезновение ловится
+    сравнением с исходным снимком хэшей.
+    """
+    root = Path(root)
+    hashes: dict[str, str] = {}
+    for rel_path in relative_paths or []:
+        rel = Path(str(rel_path)).as_posix()
+        path = root / rel
+        if path.is_file():
+            hashes[rel] = sha256_file(path)
+    return hashes
+
+
 def changed_paths(before: dict[str, str], after: dict[str, str]) -> list[str]:
     """Пути, которые удалены или изменены относительно исходного состояния."""
     changed = []
@@ -126,6 +144,61 @@ def write_json(path: Path, data: dict) -> Path:
     return path
 
 
+def run_process(
+    command,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+):
+    """Запустить процесс в отдельной группе и вернуть `RunResult`.
+
+    POSIX: процесс стартует в новой сессии (`start_new_session`), поэтому его
+    pgid равен pid и `os.killpg` накрывает всё дерево. Windows: группа
+    создаётся через `CREATE_NEW_PROCESS_GROUP`, а дерево снимается
+    `taskkill /T /F /PID`.
+
+    По истечении `timeout` дерево процессов останавливается, а вызывающему
+    пробрасывается `subprocess.TimeoutExpired` — так адаптер отличает таймаут
+    от обычного ненулевого кода возврата.
+    """
+    from .adapters.base import RunResult
+
+    popen_kwargs: dict = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        command,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding=TEXT_ENCODING,
+        errors="replace",
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc.pid)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
+    return RunResult(
+        exit_code=proc.returncode,
+        stdout=stdout or "",
+        stderr=stderr or "",
+        wall_s=time.monotonic() - started,
+    )
+
+
 def kill_process_tree(pid: int) -> None:
     """Остановить дерево процессов агента (POSIX: killpg, Windows: taskkill)."""
     if os.name == "nt":
@@ -134,8 +207,17 @@ def kill_process_tree(pid: int) -> None:
             capture_output=True,
             check=False,
         )
-    else:
-        try:
-            os.killpg(os.getpgid(pid), 15)
-        except (ProcessLookupError, PermissionError):
-            pass
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass

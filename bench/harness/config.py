@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,11 +48,22 @@ class Config:
     tasks_include: list[str]
     tasks_exclude: list[str]
     path: Path
+    secrets_env: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
     def engine(self) -> str:
         return f"{self.provider}/{self.model}"
+
+    def secret_values(self, environ=None) -> list[str]:
+        """Значения секретных переменных окружения (для редакции в записях)."""
+        environ = os.environ if environ is None else environ
+        values: list[str] = []
+        for name in self.secrets_env:
+            value = environ.get(str(name))
+            if value:
+                values.append(str(value))
+        return values
 
     def timeout_for(self, agent: str) -> int:
         if agent in self.timeouts:
@@ -89,6 +101,8 @@ def load_config(path: Path | str | None = None) -> Config:
     include = [str(item) for item in (tasks_cfg.get("include") or [])]
     exclude = [str(item) for item in (tasks_cfg.get("exclude") or [])]
 
+    secrets_env = [str(item) for item in (raw.get("secrets_env") or [])]
+
     return Config(
         provider=provider,
         model=model,
@@ -99,5 +113,6 @@ def load_config(path: Path | str | None = None) -> Config:
         tasks_include=include,
         tasks_exclude=exclude,
         path=path,
+        secrets_env=secrets_env,
         raw=raw,
     )

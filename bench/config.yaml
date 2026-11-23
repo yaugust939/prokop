@@ -21,6 +21,12 @@ timeouts_s:
   openclaw: 300
   hermes: 900
 
+# Переменные окружения с ключами: их значения маскируются в results.jsonl
+# и прочих сохранённых полях прогона (`harness/redact.py`).
+secrets_env:
+  - DEEPSEEK_API_KEY
+  - OPENAI_API_KEY
+
 # Агенты по умолчанию для `python -m bench run` без --agent.
 agents:
   - fake
