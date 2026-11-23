@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import bench.harness.runner as runner_module
-from bench.harness import redact
+from bench.harness import redact, sandbox
 from bench.harness.adapters.base import BaseAdapter, RunResult
 from bench.harness.config import bench_dir, load_config
 from bench.harness.runner import Runner
@@ -44,6 +44,23 @@ def test_redact_obj_is_recursive():
     assert cleaned["checks"]["token"] == "***"
     assert cleaned["checks"]["nested"] == ["***"]
     assert cleaned["count"] == 1
+
+
+def test_scrub_tree_removes_all_secrets_incl_binary_and_names(tmp_path):
+    first = "alpha-secret-value"
+    second = "beta-secret-value"
+    (tmp_path / "text.txt").write_text(f"{first} / {second}", encoding="utf-8")
+    (tmp_path / "blob.bin").write_bytes(b"\x00\xff" + second.encode("utf-8") + b"\x00")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / f"dump-{first}.log").write_text("x", encoding="utf-8")
+
+    sandbox.scrub_tree(tmp_path, [first, second])
+
+    assert first.encode() not in (tmp_path / "text.txt").read_bytes()
+    assert second.encode() not in (tmp_path / "text.txt").read_bytes()
+    assert second.encode() not in (tmp_path / "blob.bin").read_bytes()
+    names = " ".join(path.name for path in tmp_path.rglob("*"))
+    assert first not in names and second not in names
 
 
 class _LeakyAdapter(BaseAdapter):
