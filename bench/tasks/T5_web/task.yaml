@@ -1,0 +1,16 @@
+id: T5_web
+title: Версия последнего релиза через локальный API
+category: core
+seed: 1005
+profile: cold
+services:
+  - release_api
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake` (для тестов раннера без ключей).
+# Локальный `release_api` отдаёт фиксированную версию 2.3.1.
+fake:
+  files:
+    answer.txt: "2.3.1"

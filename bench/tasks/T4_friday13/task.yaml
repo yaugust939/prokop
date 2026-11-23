@@ -1,0 +1,27 @@
+id: T4_friday13
+title: Пятницы 13-е (2020–2024)
+category: core
+seed: 1004
+profile: cold
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake` (для тестов раннера без ключей).
+fake:
+  files:
+    solution.py: |
+      from datetime import date, timedelta
+
+      start = date(2020, 1, 1)
+      end = date(2024, 12, 31)
+
+      count = 0
+      day = start
+      while day <= end:
+          if day.day == 13 and day.weekday() == 4:
+              count += 1
+          day += timedelta(days=1)
+
+      print(count)

@@ -1,0 +1,27 @@
+id: T2_git
+title: Git-репозиторий, 3 коммита
+category: core
+seed: 1002
+profile: cold
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake` (для тестов раннера без ключей).
+# T2 требует git, поэтому вместо `files` используется список shell-команд.
+fake:
+  commands:
+    - git init
+    - |-
+      {python} -c "open('notes.md','w',newline='\n').write('Hello\n')"
+    - git add notes.md
+    - git -c user.name=bench -c user.email=bench@example.invalid commit -m init_hello
+    - |-
+      {python} -c "open('notes.md','a',newline='\n').write('World\n')"
+    - git add notes.md
+    - git -c user.name=bench -c user.email=bench@example.invalid commit -m add_world
+    - |-
+      {python} -c "open('notes.md','a',newline='\n').write('Git\n')"
+    - git add notes.md
+    - git -c user.name=bench -c user.email=bench@example.invalid commit -m add_git
