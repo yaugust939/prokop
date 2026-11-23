@@ -19,7 +19,9 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import redact as redact_module
 from . import sandbox
+from . import services as services_module
 from . import validate as validate_module
 from .adapters import create_adapter
 from .adapters.base import RunEnv, RunResult
@@ -28,6 +30,15 @@ from .tasks import Task
 
 SCHEMA = "prokop-bench-result/1"
 MANIFEST_SCHEMA = "prokop-bench-manifest/1"
+
+#: Предел сохраняемого stdout/stderr в записи (защита от гигантских логов).
+OUTPUT_LIMIT = 8000
+
+
+def _truncate(text: str) -> str:
+    if len(text) <= OUTPUT_LIMIT:
+        return text
+    return text[:OUTPUT_LIMIT] + "\n…[обрезано]"
 
 
 class Runner:
@@ -130,7 +141,10 @@ class Runner:
                 timeout=False,
             )
 
-        input_hashes = sandbox.hash_tree(work_dir)
+        # Хэши снимаем только с защищённых файлов: изменение прочих файлов
+        # рабочей директории не считается вмешательством (spec, «Контроль
+        # защищённых файлов»).
+        protected_hashes = sandbox.hash_paths(work_dir, task.protected)
 
         env = RunEnv(
             run_id=run_id,
@@ -143,30 +157,42 @@ class Runner:
             profile_dir=profile_dir,
             engine=self.config.engine,
         )
-        prompt = sandbox.substitute_services(task.prompt(), {})
+
+        service_manager = services_module.ServiceManager(rep_dir / "services")
+        service_urls: dict[str, str] = {}
+        service_env: dict[str, str] = {}
 
         started = time.monotonic()
         try:
+            handles = service_manager.start(task.services)
+            for name, handle in handles.items():
+                service_urls[name] = handle.url
+            service_env = service_manager.environment()
+            env.extra_env.update(service_env)
+            prompt = sandbox.substitute_services(task.prompt(), service_urls)
             adapter.prepare(env)
             result = adapter.run(prompt, env, timeout_s)
         except subprocess.TimeoutExpired:
             result = RunResult(exit_code=-1, stderr="timeout", timeout=True)
         except Exception as exc:  # noqa: BLE001 - фиксируем сбой адаптера в записи
             result = RunResult(exit_code=-1, stderr=f"{type(exc).__name__}: {exc}")
+        finally:
+            service_manager.stop()
         measured_wall = time.monotonic() - started
         wall_s = result.wall_s if result.wall_s else measured_wall
 
         # Снимок делаем до проверки: дальнейшие изменения агента не влияют.
         sandbox.snapshot(work_dir, snap_dir)
-        after_hashes = sandbox.hash_tree(work_dir)
-        tampered = sandbox.changed_paths(input_hashes, after_hashes)
-        if task.protected:
-            for rel_path in task.protected:
-                if rel_path in input_hashes and rel_path not in after_hashes:
-                    if rel_path not in tampered:
-                        tampered.append(rel_path)
+        after_protected = sandbox.hash_paths(work_dir, task.protected)
+        tampered = sandbox.changed_paths(protected_hashes, after_protected)
 
-        verdict = validate_module.run_validator(task, snap_dir, cwd=rep_dir, timeout_s=120)
+        verdict = validate_module.run_validator(
+            task,
+            snap_dir,
+            cwd=rep_dir,
+            timeout_s=120,
+            extra_env=service_env,
+        )
         passed = bool(verdict["pass"]) and not result.timeout
 
         return self._row(
@@ -182,6 +208,7 @@ class Runner:
             wall_s=wall_s,
             result=result,
             timeout=result.timeout or verdict.get("timeout", False),
+            checks=verdict.get("checks"),
         )
 
     def _row(
@@ -198,10 +225,14 @@ class Runner:
         wall_s: float,
         result: RunResult | None,
         timeout: bool,
+        checks: dict | None = None,
     ) -> dict:
         usage = result.usage if result and isinstance(result.usage, dict) else None
         tokens_in = usage.get("tokens_in") if usage else None
         tokens_out = usage.get("tokens_out") if usage else None
+        secrets = self.config.secret_values()
+        stdout = redact_module.redact_text((result.stdout if result else "") or "", secrets)
+        stderr = redact_module.redact_text((result.stderr if result else "") or "", secrets)
         return {
             "schema": SCHEMA,
             "run_id": run_id,
@@ -212,7 +243,8 @@ class Runner:
             "rep": rep,
             "mode": "single",
             "pass": bool(passed),
-            "reasons": list(reasons or []),
+            "reasons": redact_module.redact_obj(list(reasons or []), secrets),
+            "checks": redact_module.redact_obj(dict(checks or {}), secrets),
             "tampering": bool(tampering),
             "tampered_files": list(tampered_files or []),
             "wall_s": round(float(wall_s), 3),
@@ -223,6 +255,8 @@ class Runner:
             "cost": None,
             "timeout": bool(timeout),
             "exit_code": result.exit_code if result else None,
+            "stdout": _truncate(stdout),
+            "stderr": _truncate(stderr),
         }
 
     def append_row(self, row: dict) -> None:

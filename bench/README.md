@@ -17,7 +17,9 @@ bench/
   harness/             # раннер: python -m bench
     cli.py             # list / run / report / compare
     runner.py          # изоляция, повторы, манифест, запись results.jsonl
-    sandbox.py         # генерация work/, снимок, sha256, manifest
+    sandbox.py         # генерация work/, снимок, sha256, run_process/kill tree
+    services.py        # mock-сервисы: release_api, site, flaky_api, paged_api
+    redact.py          # редакция секретов в сохраняемых полях
     validate.py        # запуск авторитетного валидатора задачи
     tasks.py           # контракт task.yaml
     report.py          # агрегаты и сравнение с базовой линией
@@ -61,11 +63,46 @@ k, таймауты, дата).
 ## Изоляция прогона
 
 На каждый прогон: `results/runs/<run_id>/<agent>/<task>/rep<N>/` с `work/`,
-`snap/` и `profile/`. `work/` генерируется заново, после агента снимается
-`snap/`, валидатор запускается в отдельном процессе на `snap/` и рабочем
-каталоге вне `work/`. Валидатор агенту не выдаётся. Изменение входных или
-защищённых файлов (`protected`) помечается флагом `tampering` и не меняет
-вердикт валидатора.
+`snap/`, `profile/` и `services/`. `work/` генерируется заново, после агента
+снимается `snap/`, валидатор запускается в отдельном процессе на `snap/` и
+рабочем каталоге вне `work/`. Валидатор агенту не выдаётся. До запуска агента
+снимаются sha256 только файлов из `protected`; их изменение или удаление
+помечается флагом `tampering` с перечнем `tampered_files` и не меняет вердикт
+валидатора. Файлы вне `protected` на флаг не влияют; пустой `protected` —
+`tampering: false`.
+
+Таймаут агента останавливает всё дерево процессов: POSIX — `os.killpg`,
+Windows — `taskkill /T /F /PID`. Для будущих CLI-адаптеров есть
+`sandbox.run_process(command, cwd, env, timeout)`: старт в новой группе,
+`RunResult` на успехе и `subprocess.TimeoutExpired` после остановки дерева.
+
+## Mock-сервисы
+
+Задача объявляет сервисы в `task.yaml` → `services: [site, flaky_api]`. Раннер
+поднимает их на `127.0.0.1:0` (свободный порт), подставляет URL в текст
+поручения через плейсхолдеры `{{NAME_URL}}` (например `{{SITE_URL}}`,
+`{{FLAKY_API_URL}}`), пишет журнал запросов в JSONL
+`results/runs/<run_id>/<agent>/<task>/rep<N>/services/<name>.jsonl` и
+останавливает всё в `finally`. Параллельные прогоны получают разные порты и
+журналы. Доступные сервисы:
+
+| Сервис        | Поведение                                                        |
+| ------------- | ---------------------------------------------------------------- |
+| `release_api` | `GET /latest` → JSON фиксированного релиза                        |
+| `site`        | `GET /` и `GET /next` → HTML-страницы                            |
+| `flaky_api`   | первые 2 запроса → 500, затем 200 (счётчик на экземпляр)          |
+| `paged_api`   | `GET /items?page=1\|2` → две страницы                             |
+
+Валидатор получает пути журналов и URL через окружение:
+`BENCH_SERVICE_<NAME>_JOURNAL` и `BENCH_SERVICE_<NAME>_URL` (имя сервиса в
+верхнем регистре, например `BENCH_SERVICE_SITE_JOURNAL`).
+
+## Секреты
+
+Значения переменных окружения из `config.yaml` → `secrets_env`
+(`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`) и типовые ключи (`Bearer …`, `sk-…`,
+`ghp_…`, `api_key=…`) маскируются на `***` в сохраняемых полях записи
+(`reasons`, `checks`, `stdout`, `stderr`) до записи в `results.jsonl`.
 
 ## Метрики
 

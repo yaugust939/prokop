@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -30,13 +31,23 @@ def parse_output(stdout: str) -> dict:
     return {}
 
 
-def run_validator(task, snap_dir: Path, cwd: Path, timeout_s: float = 120.0) -> dict:
+def run_validator(
+    task,
+    snap_dir: Path,
+    cwd: Path,
+    timeout_s: float = 120.0,
+    extra_env: dict[str, str] | None = None,
+) -> dict:
     command = [
         sys.executable,
         str(task.validate_path()),
         str(snap_dir),
         "--json",
     ]
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update({str(key): str(value) for key, value in extra_env.items()})
     try:
         proc = subprocess.run(
             command,
@@ -46,6 +57,7 @@ def run_validator(task, snap_dir: Path, cwd: Path, timeout_s: float = 120.0) -> 
             encoding=TEXT_ENCODING,
             errors="replace",
             timeout=timeout_s,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return {
