@@ -205,6 +205,38 @@ def test_turn_executes_tools_then_final_answer():
     assert roles == ["user", "assistant", "tool", "assistant"]
 
 
+def test_turn_redirect_accumulates_without_tool_calls():
+    responses = [
+        ModelResponse(
+            content="частично",
+            tool_calls=[{"id": "c1", "name": "echo", "arguments": {"text": "ок"}}],
+            tokens_in=100,
+            tokens_out=10,
+        ),
+        ModelResponse(content="готово", tokens_in=50, tokens_out=5),
+    ]
+    control = TurnControl()
+    control.redirect("правка")
+    turn = AgentTurn(
+        transport=FakeTransport(responses),
+        control=control,
+        model="m1",
+        provider="fake",
+    )
+    result = asyncio.run(turn.run("сделай работу"))
+    assert result.api_calls == 2
+    assert result.tool_calls == 0
+    assert result.tokens_in == 150
+    assert result.tokens_out == 15
+    assert result.completed is True
+    assert result.final_response == "готово"
+    pairs = [(m.role, m.content) for m in result.messages]
+    assert ("assistant", "частично") in pairs
+    assert ("user", "правка") in pairs
+    assert ("assistant", "готово") in pairs
+    assert all(m.role != "tool" for m in result.messages)
+
+
 def test_turn_interrupt_stops_loop():
     responses = [ModelResponse(tool_calls=[{"id": "c1", "name": "echo", "arguments": {}}])] * 5
     control = TurnControl()
