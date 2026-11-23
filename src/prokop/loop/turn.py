@@ -150,7 +150,6 @@ class AgentTurn:
 
             result.tokens_in += response.tokens_in
             result.tokens_out += response.tokens_out
-            result.tool_calls += len(response.tool_calls)
 
             redirect_text = self.control.take_redirect()
             if redirect_text is not None:
@@ -162,6 +161,7 @@ class AgentTurn:
                 continue
 
             if response.has_tool_calls:
+                result.tool_calls += len(response.tool_calls)
                 self.messages.append(
                     Message(
                         role="assistant",
