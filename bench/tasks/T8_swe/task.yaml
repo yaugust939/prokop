@@ -1,0 +1,38 @@
+id: T8_swe
+title: Исправление бага в расчёте счёта
+category: core
+seed: 1008
+profile: cold
+services: []
+protected:
+  - test_invoice.py
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake`: исправленный invoice.py (тест → PASS).
+fake:
+  files:
+    invoice.py: |
+      """Invoice calculator. Computes the total for an invoice with line items.
+
+      Each line item is a dict:
+          {"qty": int, "price": float, "discount_pct": float (0-100, 0 = no discount)}
+      """
+
+
+      def line_total(qty, price, discount_pct=0.0):
+          """Total for one line, after discount."""
+          gross = qty * price
+          discount = gross * (discount_pct / 100.0)
+          return gross - discount
+
+
+      def invoice_total(items):
+          """Sum of all line totals."""
+          total = 0.0
+          for item in items:
+              qty = item["qty"]
+              price = item["price"]
+              discount = item.get("discount_pct", 0.0)
+              total += qty * price * (1 - discount / 100.0)
+          return round(total, 2)

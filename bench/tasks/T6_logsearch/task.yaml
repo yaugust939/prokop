@@ -1,0 +1,14 @@
+id: T6_logsearch
+title: Поиск редкой ошибки в большом логе
+category: core
+seed: 1006
+profile: cold
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake`: id целевой строки из app.log.
+fake:
+  files:
+    answer.txt: "71189"
