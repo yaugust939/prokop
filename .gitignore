@@ -29,3 +29,7 @@ venv/
 # === Эксперименты: рабочие копии и логи не публикуются ===
 experiments/*/work/
 experiments/*/logs/
+
+# === Бенчмарк: результаты прогонов не публикуются ===
+bench/results/*
+!bench/results/published/

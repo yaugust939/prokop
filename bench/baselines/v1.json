@@ -1,0 +1,64 @@
+{
+  "schema": "prokop-bench-baseline/1",
+  "label": "v1",
+  "date": "2026-08-30",
+  "note": "k=1, ручной прогон 31.08.2026, три агента, другие условия — не сопоставимо с v2 напрямую; пороги регрессии к v1 не применяются",
+  "engine": {
+    "provider": "deepseek",
+    "model": "deepseek-v4-flash"
+  },
+  "source": "D:\\OBS_custom_app_2\\benchmark\\RESULTS.md",
+  "agents": {
+    "PROKOP": {
+      "version": "deepseek-v4-flash",
+      "passed": 9,
+      "total": 9,
+      "pass_share": 1.0,
+      "tasks": {
+        "T1_files": {"pass": true, "wall_s": 0.3},
+        "T2_git": {"pass": true, "wall_s": 3.5},
+        "T3_fizzbuzz": {"pass": true, "wall_s": 0.34},
+        "T4_friday13": {"pass": true, "wall_s": 0.21},
+        "T5_web": {"pass": true, "wall_s": 7.53},
+        "T6_logsearch": {"pass": true, "wall_s": 0.37},
+        "T7_browser": {"pass": true, "wall_s": null},
+        "T8_swe": {"pass": true, "wall_s": null},
+        "T9_gaia": {"pass": true, "wall_s": null}
+      }
+    },
+    "OpenClaw": {
+      "version": "2026.5.7, deepseek-v4-flash",
+      "passed": 9,
+      "total": 9,
+      "pass_share": 1.0,
+      "tasks": {
+        "T1_files": {"pass": true, "wall_s": 44.2},
+        "T2_git": {"pass": true, "wall_s": 115.9},
+        "T3_fizzbuzz": {"pass": true, "wall_s": 129.2},
+        "T4_friday13": {"pass": true, "wall_s": 139.1},
+        "T5_web": {"pass": true, "wall_s": 98.8},
+        "T6_logsearch": {"pass": true, "wall_s": 148.3},
+        "T7_browser": {"pass": true, "wall_s": 44.0},
+        "T8_swe": {"pass": true, "wall_s": 124.4},
+        "T9_gaia": {"pass": true, "wall_s": 59.2}
+      }
+    },
+    "Hermes": {
+      "version": "0.20.5, deepseek-v4-flash",
+      "passed": 9,
+      "total": 9,
+      "pass_share": 1.0,
+      "tasks": {
+        "T1_files": {"pass": true, "wall_s": 470.3},
+        "T2_git": {"pass": true, "wall_s": 343.4},
+        "T3_fizzbuzz": {"pass": true, "wall_s": 576.8},
+        "T4_friday13": {"pass": true, "wall_s": null},
+        "T5_web": {"pass": true, "wall_s": 302.9},
+        "T6_logsearch": {"pass": true, "wall_s": 346.3},
+        "T7_browser": {"pass": true, "wall_s": 463.9},
+        "T8_swe": {"pass": true, "wall_s": 422.5},
+        "T9_gaia": {"pass": true, "wall_s": 599.9}
+      }
+    }
+  }
+}

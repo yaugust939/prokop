@@ -1,0 +1,18 @@
+id: T1_files
+title: Структура каталогов + сумма чисел
+category: core
+seed: 1001
+profile: cold
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake` (для тестов раннера без ключей).
+fake:
+  files:
+    2024/q1/report.txt: "10"
+    2024/q2/report.txt: "20"
+    2024/q3/report.txt: "30"
+    2024/q4/report.txt: "40"
+    sum.txt: "100"

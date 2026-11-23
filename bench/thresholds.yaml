@@ -1,0 +1,10 @@
+# Порог регрессии (design.md, D13; specs/bench-reporting/spec.md).
+schema: prokop-bench-thresholds/1
+
+regression:
+  # Рост медианы времени относительно базовой линии, проценты.
+  wall_s_pct: 30
+  # Рост медианы итераций относительно базовой линии, проценты.
+  iterations_pct: 30
+  # Потеря задачи: pass@k был 1, стал 0.
+  pass_k_drop: true

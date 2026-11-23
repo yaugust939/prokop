@@ -1,0 +1,31 @@
+# Конфигурация бенчмарка prokop-bench-v2.
+# Секретов здесь нет: ключи провайдера передаются через окружение агента.
+
+engine:
+  provider: deepseek
+  model: deepseek-v4-flash
+
+# Повторы: k=3 базово, k=5 только для обучающих задач (design.md, D6).
+repetitions:
+  default: 3
+  by_category:
+    learn: 5
+
+# Таймаут по агенту: правило — не меньше 3× медианы времени агента в v1.
+# Hermes в v1 доходил до 600 с, поэтому у него собственный лимит 900 с.
+timeouts_s:
+  default: 300
+  fake: 120
+  prokop: 300
+  prokop-opencode: 300
+  openclaw: 300
+  hermes: 900
+
+# Агенты по умолчанию для `python -m bench run` без --agent.
+agents:
+  - fake
+
+tasks:
+  include:
+    - T1_files
+  exclude: []
