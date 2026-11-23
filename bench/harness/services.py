@@ -179,13 +179,22 @@ class ReleaseApi(MockService):
 
 
 class Site(MockService):
-    """GET `/` и `/next` → HTML-страницы."""
+    """GET `/` и `/next` → HTML-страницы; `/` — каталог с товаром Widget Pro."""
 
     name = "site"
 
     PAGES = {
-        "/": "<!doctype html><html><body><h1>Мок-сайт</h1>"
-        "<a href=\"/next\">next</a></body></html>",
+        "/": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<title>Widget Store — Catalog</title></head><body>"
+        "<h1>Мок-сайт</h1>"
+        "<p>Widget Store catalog. All prices in USD.</p>"
+        "<table id=\"catalog\"><thead><tr><th>SKU</th><th>Name</th>"
+        "<th>Price</th><th>Stock</th></tr></thead><tbody>"
+        "<tr><td>W-1001</td><td>Basic Widget</td><td>$4.99</td><td>120</td></tr>"
+        "<tr><td>W-1002</td><td>Deluxe Widget</td><td>$9.75</td><td>80</td></tr>"
+        "<tr><td>W-1003</td><td>Widget Pro</td><td>$27.40</td><td>45</td></tr>"
+        "<tr><td>W-1004</td><td>Widget Max</td><td>$49.99</td><td>15</td></tr>"
+        "</tbody></table></body></html>",
         "/next": "<!doctype html><html><body><h1>Вторая страница</h1>"
         "<p>Ответ для второй страницы</p></body></html>",
     }

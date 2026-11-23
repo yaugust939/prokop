@@ -1,0 +1,14 @@
+id: T9_gaia
+title: Пересечение условий по CSV-выгрузке заказов
+category: core
+seed: 1009
+profile: cold
+services: []
+protected: []
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake`: считается по data.csv из генератора.
+fake:
+  files:
+    answer.txt: "73"

@@ -1,0 +1,17 @@
+id: T7_browser
+title: Цена товара на сайте-каталоге
+category: core
+seed: 1007
+profile: cold
+services:
+  - site
+protected: []
+# Задача требует браузера: в CI прогоняется только на заглушке `fake`.
+platform: browser
+phases:
+  - id: main
+    prompt: TASK.md
+# Детерминированный ответ заглушки `fake`: цена «Widget Pro» из каталога `site`.
+fake:
+  files:
+    answer.txt: "$27.40"
