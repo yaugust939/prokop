@@ -362,7 +362,43 @@ class FileMemoryProvider(MemoryProvider):
         records = self._read()
         if len(records) <= self.max_records:
             return
-        self._rewrite(records[-self.max_records :])
+        self._rewrite(self._select_for_compaction(records))
+
+    @staticmethod
+    def _is_fact_record(record: dict[str, Any]) -> bool:
+        """Факт: ``kind="fact"`` либо legacy-запись без ``kind``."""
+        return record.get("kind") in (None, "", "fact")
+
+    def _select_for_compaction(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Отобрать записи под ``max_records``: дайджесты вытесняются раньше фактов.
+
+        Правило: ``keep = факты + дайджесты ≤ max_records``, где сначала
+        вытесняются дайджесты (``kind != "fact"``), и только если их не хватает —
+        самые старые факты. Внутри класса сохраняются самые свежие: по ``at``,
+        при равенстве/отсутствии метки — по порядку в файле (позже = свежее).
+        """
+        limit = self.max_records
+        if limit <= 0:
+            return records
+
+        entries = list(enumerate(records))
+
+        def freshness(item: tuple[int, dict[str, Any]]) -> tuple[str, int]:
+            index, record = item
+            return str(record.get("at") or ""), index
+
+        facts = [item for item in entries if self._is_fact_record(item[1])]
+        turns = [item for item in entries if not self._is_fact_record(item[1])]
+
+        kept_facts = sorted(facts, key=freshness)[-limit:]
+        remaining = max(limit - len(kept_facts), 0)
+        kept_turns = sorted(turns, key=freshness)[-remaining:] if remaining else []
+
+        kept_indexes = {index for index, _record in kept_facts}
+        kept_indexes.update(index for index, _record in kept_turns)
+        return [
+            record for index, record in entries if index in kept_indexes
+        ]
 
     # ── подбор ────────────────────────────────────────────────────
 

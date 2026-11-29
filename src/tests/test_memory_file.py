@@ -39,6 +39,16 @@ def make_provider(tmp_path: Path, **kwargs: Any) -> FileMemoryProvider:
     return FileMemoryProvider(tmp_path / "profile", **kwargs)
 
 
+def write_records(provider: FileMemoryProvider, records: list[dict[str, Any]]) -> None:
+    """Записать записи в файл напрямую (без пошаговых уплотнений)."""
+    provider.path.parent.mkdir(parents=True, exist_ok=True)
+    provider.path.write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
+        encoding="utf-8",
+    )
+
+
+
 def save(provider: FileMemoryProvider, key: str, value: str) -> dict[str, Any]:
     return json.loads(
         run(provider.handle_tool_call("memory_save", {"key": key, "value": value}))
@@ -524,6 +534,76 @@ def test_max_records_compaction(tmp_path):
     keys = {fact["key"] for fact in provider.facts()}
     assert "ключ11" in keys
     assert "ключ0" not in keys
+
+
+def test_compaction_keeps_facts_over_digests(tmp_path):
+    """2000 дайджестов + 5 фактов: факты целы, дайджесты усечены до лимита."""
+    provider = make_provider(tmp_path, max_records=2000)
+    records = [{"kind": "turn", "value": f"ход {index}"} for index in range(2000)]
+    records += [{"kind": "fact", "key": f"факт{index}", "value": f"v{index}"} for index in range(5)]
+    write_records(provider, records)
+
+    provider._compact_if_needed()
+    stored = provider._read()
+
+    assert len(stored) == 2000
+    facts = {record["key"] for record in stored if record.get("kind") == "fact"}
+    assert facts == {f"факт{index}" for index in range(5)}
+    assert len([record for record in stored if record.get("kind") == "turn"]) == 1995
+
+
+def test_compaction_keeps_newest_facts_and_drops_all_digests(tmp_path):
+    """2000 фактов + 500 дайджестов: остаются 2000 фактов, дайджестов 0."""
+    provider = make_provider(tmp_path, max_records=2000)
+    records = [{"kind": "fact", "key": f"ф{index}", "value": "v"} for index in range(2000)]
+    records += [{"kind": "turn", "value": f"ход {index}"} for index in range(500)]
+    write_records(provider, records)
+
+    provider._compact_if_needed()
+    stored = provider._read()
+
+    assert len(stored) == 2000
+    assert [record.get("kind") for record in stored] == ["fact"] * 2000
+    assert {record["key"] for record in stored} == {f"ф{index}" for index in range(2000)}
+
+
+def test_compaction_keeps_newest_facts_by_time_not_file_order(tmp_path):
+    """Лимит меньше числа фактов: выживают свежие по времени, а не последние в файле."""
+    provider = make_provider(tmp_path, max_records=2)
+    write_records(
+        provider,
+        [
+            {"kind": "fact", "key": "f3", "value": "v3", "at": "2026-01-03T00:00:00"},
+            {"kind": "fact", "key": "f1", "value": "v1", "at": "2026-01-01T00:00:00"},
+            {"kind": "fact", "key": "f4", "value": "v4", "at": "2026-01-04T00:00:00"},
+            {"kind": "fact", "key": "f2", "value": "v2", "at": "2026-01-02T00:00:00"},
+        ],
+    )
+
+    provider._compact_if_needed()
+    stored = provider._read()
+
+    assert [record["key"] for record in stored] == ["f3", "f4"]  # две свежие, порядок файла
+
+
+def test_compaction_treats_legacy_record_without_kind_as_fact(tmp_path):
+    """Legacy-запись без `kind` считается фактом и не вытесняется как дайджест."""
+    provider = make_provider(tmp_path, max_records=2)
+    write_records(
+        provider,
+        [
+            {"kind": "turn", "value": "старый ход"},
+            {"key": "legacy", "value": "без kind"},
+            {"kind": "turn", "value": "новый ход"},
+        ],
+    )
+
+    provider._compact_if_needed()
+    stored = provider._read()
+
+    assert len(stored) == 2
+    assert any(record.get("key") == "legacy" for record in stored)
+    assert "старый ход" not in [record.get("value") for record in stored]
 
 
 def test_compaction_keeps_single_backup(tmp_path):
