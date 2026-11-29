@@ -102,3 +102,32 @@
 - `benchmark/README.md` — полное описание набора и процедуры прогона.
 - `benchmark/RESULTS.md` — таблица результатов и бланк под OpenClaw.
 - `benchmark/T*/work/validate.py` — валидаторы задач.
+
+---
+
+## 5. Из внешних ревью (2026-11-25)
+
+Источник — `docs/reviews/2026-11-25/` (GPT-разбор Prokop vs Hermes + roadmap фаз 0–5).
+Разбор по существу и сверка с кодом — `docs/ANALYSIS_2026-11-25_external_review.md`.
+
+**Главный вывод разбора:** приоритет ревью инвертирован. Память, навыки, progressive
+disclosure, компрессия контекста и FTS-индекс **написаны, но не подключены к циклу хода**
+(`cli/commands.py:190` создаёт `AgentTurn` без `memory`/`tool_registry`;
+`build_manager` не вызывается нигде; `apply_disclosure` — только в тесте;
+`add_message` не индексирует). Сначала wire-up, потом Memory 2.0.
+
+| ID | Задача | Статус | Приоритет |
+|---|---|---|---|
+| W1 | M-1: включить память, навыки и инструменты в ход (`prokop-memory-learning-mvp`) | **сделано 25.11**: 607 passed (было 549), приёмка фактом, ждёт коммита | **P0** |
+| W2 | M-2: индекс памяти SQLite+FTS5, гибридный recall, дедуп/TTL/полное забывание | открыта | P1 |
+| W3 | M-3: Learning Loop — nudge, кандидаты в навыки, куратор по метрикам (не mtime) | открыта | P1 |
+| W4 | Подключить `compress_context` и инкрементальный `index_message` (написаны, не вызваны) | открыта | P1 |
+| W5 | Security: командная политика привязана к незарегистрированному `run_command` — зарегистрировать и покрыть тестом | открыта | P1 |
+| W6 | После MVP: Docker/SSH backends, gateway Discord/Slack, model router, Task Engine, embeddings | очередь | P2 |
+
+**Отклонено:** пять типов памяти как отдельные подсистемы + Knowledge Graph; vector search
+в MVP; автопубликация навыков без приёмки; Benchmark Suite 2.0 с нуля (дублирует
+`openspec/changes/prokop-bench-v2` — H1–H6, L1–L5); копирование Hermes целиком (ADR-0002/0003).
+
+**Требует решения владельца:** кандидат+`promote` или автопубликация навыков; включать ли
+файловую память по умолчанию; разрешены ли платные embeddings и с каким лимитом.
