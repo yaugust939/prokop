@@ -3,12 +3,18 @@
 Перечисление — только метаданные (экономно по токенам); просмотр — полный
 текст ``SKILL.md`` или связанного файла; управление — создание,
 редактирование, патч, удаление и запись/удаление связанных файлов.
+
+Имя навыка и категория приходят из аргументов модели, поэтому валидируются
+до сборки пути: только буквы/цифры/``_``/``-`` (без слэшей, ``..``, ``:``,
+``*``, ``.``), а итоговый путь проверяется на вложенность в корень навыков.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,6 +30,62 @@ from prokop.skills.model import (
 log = get_logger("skills.access")
 
 MANAGE_ACTIONS = ("create", "edit", "patch", "delete", "write_file", "remove_file")
+
+#: Допустимое имя навыка/категории: без разделителей пути и спецсимволов.
+_NAME_RE = re.compile(r"^[\w-]{1,64}$", re.UNICODE)
+
+#: Зарезервированные имена устройств Windows: каталог с таким именем недоступен.
+DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)}
+    # Надстрочные варианты: NFKC обычно сводит их к цифрам, но проверяем и так.
+    | {f"COM{superscript}" for superscript in "¹²³"}
+    | {f"LPT{superscript}" for superscript in "¹²³"}
+)
+
+
+def _validate_slug(value: Any, prefix: str) -> str:
+    """Слаг без разделителей пути и без имён устройств Windows.
+
+    Имя нормализуется по NFKC до проверки: полноширинные и надстрочные формы
+    (``ＣＯＮ``, ``COM¹``) не должны обходить denylist, а ответ возвращает
+    уже нормализованное имя.
+    """
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not _NAME_RE.match(text):
+        raise SkillError(
+            f"{prefix}: {value!r} — разрешены буквы, цифры, «_» и «-», "
+            "до 64 символов, без разделителей пути"
+        )
+    if text.upper() in DEVICE_NAMES:
+        raise SkillError(
+            f"{prefix}: {value!r} — зарезервированное имя устройства Windows"
+        )
+    return text
+
+
+def validate_name(value: Any) -> str:
+    """Проверить имя навыка: слаг без разделителей пути (``SkillError`` иначе)."""
+    return _validate_slug(value, "Недопустимое имя навыка")
+
+
+def validate_category(value: Any) -> Optional[str]:
+    """Проверить категорию (``None``/пусто — без категории)."""
+    if value is None:
+        return None
+    if not str(value).strip():
+        return None
+    return _validate_slug(value, "Недопустимая категория")
+
+
+def ensure_inside(root: Path, target: Path) -> Path:
+    """Гарантировать, что ``target`` лежит внутри ``root`` (иначе ``SkillError``)."""
+    root_resolved = Path(root).resolve()
+    target_resolved = Path(target).resolve()
+    if target_resolved != root_resolved and root_resolved not in target_resolved.parents:
+        raise SkillError(f"Путь вне корня навыков: {target}")
+    return Path(target)
 
 
 class SkillsAccess:
@@ -81,31 +143,46 @@ class SkillsAccess:
         new_string: Optional[str] = None,
         replace_all: bool = False,
     ) -> str:
-        """Выполнить операцию управления навыком."""
+        """Выполнить операцию управления навыком.
+
+        Имя нормализуется один раз: в путь и в ответ попадает ``safe_name``,
+        а не сырая строка с пробелами/переводами строк.
+        """
         if action not in MANAGE_ACTIONS:
             raise SkillError(f"Неизвестное действие: {action}")
+        safe_name = validate_name(name)
         if action == "create":
-            return self._create(name, content or "", category)
+            return self._create(safe_name, content or "", category)
         if action == "edit":
-            return self._edit(name, content or "")
+            return self._edit(safe_name, content or "")
         if action == "patch":
-            return self._patch(name, old_string or "", new_string or "", replace_all)
+            return self._patch(safe_name, old_string or "", new_string or "", replace_all)
         if action == "delete":
-            return self._delete(name)
+            return self._delete(safe_name)
         if action == "write_file":
-            return self._write_file(name, file_path or "", file_content or "")
+            return self._write_file(safe_name, file_path or "", file_content or "")
         if action == "remove_file":
-            return self._remove_file(name, file_path or "")
+            return self._remove_file(safe_name, file_path or "")
 
     # --- реализация операций ------------------------------------------------
 
     def _dir_for(self, name: str, category: Optional[str]) -> Path:
-        base = self.root / category if category else self.root
-        return base / name
+        """Каталог навыка: имя и категория валидированы, путь внутри корня."""
+        safe_name = validate_name(name)
+        safe_category = validate_category(category)
+        base = self.root
+        if safe_category is not None:
+            base = ensure_inside(self.root, self.root / safe_category)
+        return ensure_inside(self.root, base / safe_name)
 
     def _find_dir(self, name: str) -> Path:
-        for candidate in self.root.glob(f"**/{name}/{SKILL_FILENAME}"):
-            return candidate.parent
+        """Найти каталог навыка по имени, не выходя за пределы корня."""
+        safe_name = validate_name(name)
+        root_resolved = self.root.resolve()
+        for candidate in self.root.glob(f"**/{safe_name}/{SKILL_FILENAME}"):
+            resolved = candidate.resolve()
+            if root_resolved in resolved.parents:
+                return candidate.parent
         raise SkillError(f"Навык не найден: {name}")
 
     def _create(self, name: str, content: str, category: Optional[str]) -> str:

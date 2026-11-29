@@ -232,6 +232,55 @@ def test_doctor_reports_checks(tmp_path):
     assert "профиль" in out(ctx)
 
 
+def test_doctor_reports_memory_provider_and_size(tmp_path):
+    """doctor показывает провайдера памяти, путь файла и его размер."""
+    memory_dir = tmp_path / "home" / "memory"
+    memory_dir.mkdir(parents=True)
+    memory_file = memory_dir / "memory.jsonl"
+    memory_file.write_text(
+        '{"kind": "fact", "key": "стек", "value": "Python"}\n', encoding="utf-8"
+    )
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "память" in text
+    assert "file" in text
+    assert str(memory_file) in text
+    assert "Б" in text  # размер файла в байтах
+    assert "отключить: memory.provider: builtin" in text
+
+
+def test_doctor_warns_unknown_memory_provider(tmp_path):
+    def loader(home: Path) -> Config:
+        config = Config()
+        config.memory.provider = "нет-такого"
+        return config
+
+    ctx = make_ctx(tmp_path, config_loader=loader)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "неизвестен" in out(ctx)
+
+
+def test_doctor_survives_unreadable_memory_file(tmp_path, monkeypatch):
+    """Ошибка stat файла памяти не роняет doctor: размер помечается недоступным."""
+    memory_dir = tmp_path / "home" / "memory"
+    memory_dir.mkdir(parents=True)
+    (memory_dir / "memory.jsonl").write_text('{"kind": "fact"}\n', encoding="utf-8")
+
+    real_stat = Path.stat
+
+    def failing_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "memory.jsonl":
+            raise OSError("нет доступа")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "размер недоступен" in out(ctx)
+
+
 def test_sessions_show_unknown_is_usage_error(tmp_path):
     ctx = make_ctx(tmp_path)
     assert main(["sessions", "show", "нет-такой"], context=ctx) == EXIT_USAGE

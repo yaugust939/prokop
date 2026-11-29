@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import re
@@ -19,8 +20,14 @@ from prokop.memory.factory import (
     available_providers,
     build_manager,
     build_provider,
+    resolve_provider_name,
 )
-from prokop.memory.file_provider import FileMemoryProvider
+from prokop.memory.file_provider import (
+    KEY_MAX_LENGTH,
+    VALUE_MAX_LENGTH,
+    FileMemoryProvider,
+)
+from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import BuiltinMemoryProvider
 
 
@@ -83,11 +90,41 @@ def test_factory_options(tmp_path):
     assert provider.path.name == "m.jsonl"
 
 
-def test_build_manager_without_provider(tmp_path):
+def test_build_manager_without_provider_uses_file(tmp_path):
+    """Без `memory.provider` подключается файловая память профиля."""
     manager = build_manager(Config(), tmp_path)
+    assert isinstance(manager.external, FileMemoryProvider)
+    providers = manager.providers()
+    assert len(providers) == 2
+    assert isinstance(providers[0], BuiltinMemoryProvider)  # встроенный всегда первый
+
+
+@pytest.mark.parametrize("name", ["builtin", "none", "off"])
+def test_build_manager_opt_out(tmp_path, name):
+    """Явный opt-out: внешний провайдер не подключается."""
+    config = Config()
+    config.memory.provider = name
+    manager = build_manager(config, tmp_path)
     assert manager.external is None
     assert len(manager.providers()) == 1
     assert isinstance(manager.providers()[0], BuiltinMemoryProvider)
+
+
+def test_build_manager_unknown_provider_warns(tmp_path, caplog):
+    config = Config()
+    config.memory.provider = "нет-такого"
+    with caplog.at_level("WARNING"):
+        manager = build_manager(config, tmp_path)
+    assert manager.external is None
+    assert "неизвестен" in caplog.text
+
+
+def test_build_manager_default_passes_options(tmp_path):
+    config = Config()
+    config.memory.options = {"max_records": 3, "filename": "default.jsonl"}
+    manager = build_manager(config, tmp_path)
+    assert manager.external.max_records == 3
+    assert manager.external.path.name == "default.jsonl"
 
 
 def test_build_manager_with_file_provider(tmp_path):
@@ -105,6 +142,87 @@ def test_available_providers_lists_builtin():
     names = available_providers()
     assert BUILTIN in names
     assert "file" in names
+
+
+def test_resolve_provider_name():
+    config = Config()
+    assert resolve_provider_name(config) == "file"  # дефолт
+    for alias in ("builtin", "none", "off", " OFF "):
+        config.memory.provider = alias
+        assert resolve_provider_name(config) == BUILTIN
+    config.memory.provider = "FILE"
+    assert resolve_provider_name(config) == "file"
+    config.memory.provider = "нет-такого"
+    assert resolve_provider_name(config) == "нет-такого"
+
+
+# --- переключение и откат --------------------------------------------------
+
+
+async def sync_and_shutdown(manager: Any, text: str = "запрос") -> None:
+    """Синхронизировать ход и дождаться дренажа очереди записи."""
+    await manager.sync_turn(text, "ответ", [])
+    await manager.shutdown()
+
+
+def test_file_memory_notice_is_logged_once(tmp_path, caplog):
+    """Одноразовое INFO-уведомление о включении файловой памяти (маркер в профиле)."""
+    with caplog.at_level("INFO", logger="prokop.memory.factory"):
+        build_manager(Config(), tmp_path)
+    assert "файловая память включена" in caplog.text
+    assert "memory.provider: builtin" in caplog.text
+    assert (tmp_path / "memory" / ".enabled-notice").exists()
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="prokop.memory.factory"):
+        build_manager(Config(), tmp_path)
+    assert "файловая память включена" not in caplog.text
+
+
+def test_builtin_opt_out_does_not_touch_memory_file(tmp_path):
+    """`builtin`/`none`/`off` не создают и не читают файл памяти."""
+    for alias in ("builtin", "none", "off"):
+        home = tmp_path / alias
+        config = Config()
+        config.memory.provider = alias
+        manager = build_manager(config, home)
+
+        assert manager.external is None
+        assert not (home / "memory").exists(), f"{alias}: каталог памяти создан"
+
+        assert run(manager.prefetch("стек")) == ""
+        asyncio.run(sync_and_shutdown(manager))
+        assert not (home / "memory").exists(), f"{alias}: память записана в файл"
+
+
+def test_switch_file_builtin_file_roundtrip(tmp_path):
+    """Обратимость: дефолт → builtin → дефолт без потери фактов."""
+    # 1. Дефолт: файл создан, факт переживает новый экземпляр.
+    manager = build_manager(Config(), tmp_path)
+    assert isinstance(manager.external, FileMemoryProvider)
+    save(manager.external, "стек", "Python")
+    again = build_manager(Config(), tmp_path).external
+    assert isinstance(again, FileMemoryProvider)
+    assert "Python" in run(again.prefetch("стек"))
+
+    path = again.path
+    assert path.exists()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # 2. builtin: файл не читается и не меняется.
+    opt_out = Config()
+    opt_out.memory.provider = "builtin"
+    manager_builtin = build_manager(opt_out, tmp_path)
+    assert manager_builtin.external is None
+    assert run(manager_builtin.prefetch("стек")) == ""
+    asyncio.run(sync_and_shutdown(manager_builtin, "ход без файловой памяти"))
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    assert [f["key"] for f in again.facts()] == ["стек"]
+
+    # 3. Обратно на дефолт: старые факты видны.
+    restored = build_manager(Config(), tmp_path).external
+    assert isinstance(restored, FileMemoryProvider)
+    assert "Python" in run(restored.prefetch("стек"))
 
 
 # --- хранилище ------------------------------------------------------------
@@ -146,6 +264,81 @@ def test_sync_turn_saves_digest(tmp_path):
     assert records
     assert records[0]["kind"] == "turn"
     assert "вопрос про сборку" in records[0]["value"]
+
+
+def test_sync_turn_digest_is_single_line(tmp_path):
+    """Многострочный ответ хода сплющивается: продолжений-«фактов» не появляется."""
+    provider = make_provider(tmp_path)
+    run(provider.sync_turn('вопрос: "адрес?"', 'ответ: "План:\r\n- адрес: проверить"', []))
+
+    records = provider._read()
+    assert len(records) == 1
+    value = records[0]["value"]
+    assert "\n" not in value and "\r" not in value
+    assert "План: - адрес: проверить" in value
+
+    text = run(provider.prefetch("адрес план"))
+    assert not any(
+        line.strip().startswith("- адрес: проверить") for line in text.splitlines()
+    ), "дайджест дал отдельную строку, похожую на факт"
+
+
+def test_prefetch_keeps_two_digests(tmp_path):
+    """Два дайджеста с одинаковым префиксом не схлопываются."""
+    provider = make_provider(tmp_path)
+    run(provider.sync_turn("первый", "ответ первый", []))
+    run(provider.sync_turn("второй", "ответ второй", []))
+
+    text = run(provider.prefetch("ответ"))
+    assert text.count("- (прошлый ход)") == 2
+
+
+def test_legacy_multiline_fact_is_rendered_one_line(tmp_path):
+    """Legacy-запись с `\\n` в значении: не падаем, ключ не подменён, одна строка."""
+    provider = make_provider(tmp_path)
+    provider.path.parent.mkdir(parents=True, exist_ok=True)
+    provider.path.write_text(
+        json.dumps(
+            {"kind": "fact", "key": "телефон", "value": "+7 999\n- телефон: 000"},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    text = run(provider.prefetch("телефон"))
+    assert "- телефон: +7 999 - телефон: 000" in text
+    assert [fact["key"] for fact in provider.facts()] == ["телефон"]
+
+    manager = MemoryManager()
+    manager.set_external(provider)
+    combined = run(manager.prefetch("телефон"))
+    assert "- телефон: +7 999 - телефон: 000" in combined
+
+
+def test_memory_save_normalizes_key_and_value(tmp_path):
+    """Запись нормализует ключ и значение: одна запись — одна строка."""
+    provider = make_provider(tmp_path)
+    payload = json.loads(
+        run(
+            provider.handle_tool_call(
+                "memory_save", {"key": "  телефон \n", "value": " +7\n999 "}
+            )
+        )
+    )
+    assert payload == {"ok": True, "key": "телефон"}
+
+    facts = provider.facts()
+    assert facts[0]["key"] == "телефон"
+    assert facts[0]["value"] == "+7 999"
+
+
+def test_memory_save_rejects_blank_key(tmp_path):
+    provider = make_provider(tmp_path)
+    payload = json.loads(
+        run(provider.handle_tool_call("memory_save", {"key": " \n ", "value": "x"}))
+    )
+    assert "error" in payload
 
 
 def test_broken_line_is_skipped(tmp_path):
@@ -241,6 +434,42 @@ def test_tool_schemas_cover_three_tools(tmp_path):
     assert names == {"memory_save", "memory_search", "memory_forget"}
 
 
+def test_tool_save_rejects_empty_value(tmp_path):
+    provider = make_provider(tmp_path)
+    payload = json.loads(
+        run(provider.handle_tool_call("memory_save", {"key": "ключ", "value": "  \n "}))
+    )
+    assert "error" in payload
+    assert "пустое значение" in payload["error"]
+
+
+def test_save_limits(tmp_path):
+    provider = make_provider(tmp_path)
+
+    long_key = "к" * (KEY_MAX_LENGTH + 1)
+    payload = json.loads(
+        run(provider.handle_tool_call("memory_save", {"key": long_key, "value": "v"}))
+    )
+    assert "error" in payload
+    assert "ключ длиннее" in payload["error"]
+
+    long_value = "v" * (VALUE_MAX_LENGTH + 1)
+    payload = json.loads(
+        run(provider.handle_tool_call("memory_save", {"key": "ключ", "value": long_value}))
+    )
+    assert "error" in payload
+    assert "значение длиннее" in payload["error"]
+
+
+def test_forget_uses_normalized_key(tmp_path):
+    """`forget("адрес")` удаляет факт `Адрес` (сравнение нормализованных ключей)."""
+    provider = make_provider(tmp_path)
+    save(provider, "Адрес", "Москва")
+
+    assert provider.forget("адрес") is True
+    assert provider.facts() == []
+
+
 def test_tool_save_requires_key(tmp_path):
     provider = make_provider(tmp_path)
     payload = json.loads(run(provider.handle_tool_call("memory_save", {"value": "x"})))
@@ -295,6 +524,22 @@ def test_max_records_compaction(tmp_path):
     keys = {fact["key"] for fact in provider.facts()}
     assert "ключ11" in keys
     assert "ключ0" not in keys
+
+
+def test_compaction_keeps_single_backup(tmp_path):
+    """Первая перезапись файла сохраняет предыдущую версию как ``*.bak``."""
+    provider = make_provider(tmp_path, max_records=3)
+    for index in range(6):
+        save(provider, f"к{index}", "v")
+
+    backup = provider.path.with_name(provider.path.name + ".bak")
+    assert backup.exists()
+    assert "к0" in backup.read_text(encoding="utf-8")
+    digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+
+    # Последующие перезаписи резервную копию не затирают.
+    provider.forget("к1")
+    assert hashlib.sha256(backup.read_bytes()).hexdigest() == digest
 
 
 def test_compaction_keeps_file_valid(tmp_path):
@@ -369,9 +614,19 @@ def test_cli_memory_forget_missing_key(tmp_path):
 
 
 def test_cli_memory_non_file_provider(tmp_path):
-    ctx = make_ctx(tmp_path, None)
+    ctx = make_ctx(tmp_path, "builtin")
     assert main(["memory", "list"], context=ctx) == EXIT_OK
     assert "не поддерживает" in out(ctx)
+
+
+def test_cli_memory_default_is_file(tmp_path):
+    """Без `memory.provider` CLI работает с файловым провайдером профиля."""
+    provider = FileMemoryProvider(tmp_path / "profile")
+    save(provider, "город", "Москва")
+
+    ctx = make_ctx(tmp_path, None)
+    assert main(["memory", "list"], context=ctx) == EXIT_OK
+    assert "Москва" in out(ctx)
 
 
 def test_cli_memory_requires_subcommand(tmp_path):

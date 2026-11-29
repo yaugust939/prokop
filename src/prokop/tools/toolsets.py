@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
+from prokop.config import Config
 from prokop.logging_setup import get_logger
 from prokop.tools.registry import Tool, ToolRegistry, get_registry
 
@@ -17,6 +19,16 @@ log = get_logger("tools.toolsets")
 
 #: Псевдоним «все наборы».
 ALL_ALIASES = ("all", "*")
+
+#: Наборы, включаемые, когда конфигурация не задаёт `toolsets.enabled`.
+DEFAULT_ENABLED = ("core",)
+
+#: Модули инструментов ядра: (модуль, идемпотентная функция регистрации).
+TOOL_REGISTRARS = (
+    ("prokop.computer.tool", "register_tools"),
+    ("prokop.checkpoints.tool", "register_tools"),
+    ("prokop.skills.tools", "register_tools"),
+)
 
 
 @dataclass
@@ -38,6 +50,7 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
     "core": Toolset(
         name="core",
         description="Общее ядро инструментов.",
+        includes=["skills"],
         tools=[],
     ),
     "coding": Toolset(
@@ -50,6 +63,11 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         name="safe",
         description="Минимальный защищённый набор.",
         tools=[],
+    ),
+    "skills": Toolset(
+        name="skills",
+        description="Доступ к навыкам: перечисление, просмотр, управление.",
+        tools=["skills_list", "skill_view", "skill_manage"],
     ),
     "gui": Toolset(
         name="gui",
@@ -172,3 +190,94 @@ def select_toolset_for_source(source: str, *, table: Optional[dict[str, Toolset]
     if platform_name in active:
         return platform_name
     return "core"
+
+
+# --- сборка инструментов хода --------------------------------------------
+
+
+def discover_tools() -> ToolRegistry:
+    """Собрать глобальный реестр: явная идемпотентная регистрация инструментов.
+
+    Модули инструментов регистрируют себя при импорте, но модуль мог быть
+    импортирован раньше, а реестр — пересоздан, поэтому регистрация вызывается
+    явно. Сбой модуля не роняет сборку. Кастомный реестр не поддерживается
+    намеренно: иначе импорт модулей всё равно писал бы в глобальный.
+    """
+    reg = get_registry()
+    for module_name, function_name in TOOL_REGISTRARS:
+        try:
+            module = importlib.import_module(module_name)
+            getattr(module, function_name)(reg)
+        except Exception as exc:  # noqa: BLE001 — пакет инструментов опционален
+            log.warning("Инструменты модуля %s не зарегистрированы: %s", module_name, exc)
+    return reg
+
+
+def _filter_known(names: list[str], *, table: Optional[dict[str, Toolset]] = None) -> list[str]:
+    """Отбросить неизвестные имена наборов с предупреждением."""
+    active = _active_table(table)
+    known: list[str] = []
+    for name in names:
+        if name in ALL_ALIASES or name in active:
+            if name not in known:
+                known.append(name)
+            continue
+        log.warning("Набор инструментов %r неизвестен; пропущен", name)
+    return known
+
+
+def _as_names(value: Any) -> list[str]:
+    """Нормализовать список наборов: скаляр ``"core"`` → ``["core"]``.
+
+    В YAML пользователь может написать ``toolsets: {enabled: core}``; без
+    нормализации строка итерировалась бы посимвольно.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    try:
+        return [str(name) for name in value]
+    except TypeError:
+        return []
+
+
+def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
+    """Собрать реестр и схемы инструментов по конфигурации профиля.
+
+    Наборы берутся из ``toolsets.enabled`` (пусто → ``core``), отключённые
+    вычитаются существующим механизмом. Схемы возвращаются упорядоченно и
+    только для доступных инструментов. Схемы инструментов памяти добавляет
+    вызывающий: они живут в менеджере памяти, а не в реестре.
+    """
+    reg = discover_tools()
+    requested = _as_names(config.toolsets.enabled)
+    enabled = _filter_known(requested) if requested else list(DEFAULT_ENABLED)
+    if requested and not enabled:
+        # Ошибка конфигурации: ни один из наборов не известен. Ход без
+        # инструментов хуже дефолтного ядра, поэтому откатываемся на core.
+        log.warning(
+            "Ошибка конфигурации: наборы %r не найдены; используется core", requested
+        )
+        enabled = list(DEFAULT_ENABLED)
+    disabled = _as_names(config.toolsets.disabled)
+    schemas = get_tool_definitions(enabled, disabled, registry=reg)
+    return reg, schemas
+
+
+def restrict_registry(registry: ToolRegistry, schemas: list[dict[str, Any]]) -> ToolRegistry:
+    """Реестр только из разрешённых наборов.
+
+    Схемы фильтруют то, что видит модель, но не то, что может быть вызвано:
+    без этого ограничения инструмент отключённого набора (``computer_use``,
+    ``checkpoint``) исполняется по прямому вызову. Возвращается отдельный
+    реестр, глобальный не мутируется.
+    """
+    allowed = {schema["function"]["name"] for schema in schemas}
+    subset = ToolRegistry()
+    for name in sorted(allowed):
+        tool = registry.get(name)
+        if tool is not None:
+            subset.register(tool)
+    return subset

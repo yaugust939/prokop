@@ -25,6 +25,16 @@ def make_store(tmp_path: Path, **kwargs: Any) -> CheckpointStore:
     return CheckpointStore(tmp_path / "home", **kwargs)
 
 
+def test_register_tools_type_hints_resolve():
+    """Аннотации `register_tools` разрешаются (`Optional` импортирован)."""
+    from typing import get_type_hints
+
+    from prokop.checkpoints.tool import register_tools
+
+    hints = get_type_hints(register_tools)
+    assert "registry" in hints
+
+
 def write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")

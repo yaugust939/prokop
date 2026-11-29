@@ -14,13 +14,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from prokop.logging_setup import get_logger
-from prokop.memory.provider import MemoryProvider
+from prokop.memory.provider import MemoryProvider, normalize_key, one_line, render_parts
 
 log = get_logger("memory.file")
 
@@ -38,6 +39,12 @@ DEFAULT_PREFETCH_LIMIT = 5
 
 #: Сколько символов стороны хода попадает в дайджест.
 DEFAULT_TURN_LIMIT = 600
+
+#: Максимальная длина ключа факта (символы).
+KEY_MAX_LENGTH = 256
+
+#: Максимальная длина значения факта (символы).
+VALUE_MAX_LENGTH = 4000
 
 #: Минимальная длина токена, учитываемого при подборе.
 MIN_TOKEN_LENGTH = 3
@@ -58,6 +65,10 @@ def _positive_int(value: Any, default: int) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     return int(value) if value > 0 else default
+
+
+#: Повторные пробельные символы (включая переводы строк) в дайджесте.
+#: (реализация — ``prokop.memory.provider.one_line``)
 
 
 class FileMemoryProvider(MemoryProvider):
@@ -107,16 +118,30 @@ class FileMemoryProvider(MemoryProvider):
         )
 
     async def prefetch(self, query: str) -> str:
-        records = self._relevant(query, limit=self.prefetch_limit)
-        if not records:
-            return ""
-        lines = ["Из постоянной памяти:"]
-        for record in records:
+        """Готовый текст предзагрузки (рендер структурных частей)."""
+        return render_parts(self.prefetch_parts(query))
+
+    def prefetch_parts(self, query: str = "") -> list[dict[str, Any]]:
+        """Структурные части предзагрузки: факты с настоящим ключом и дайджесты."""
+        parts: list[dict[str, Any]] = []
+        for record in self._relevant(query, limit=self.prefetch_limit):
             if record.get("kind") == "fact":
-                lines.append(f"- {record.get('key')}: {record.get('value')}")
+                parts.append(
+                    {
+                        "kind": "fact",
+                        "key": str(record.get("key") or ""),
+                        "text": str(record.get("value") or ""),
+                    }
+                )
             else:
-                lines.append(f"- (прошлый ход) {record.get('value')}")
-        return "\n".join(lines)
+                parts.append(
+                    {
+                        "kind": "digest",
+                        "key": None,
+                        "text": str(record.get("value") or ""),
+                    }
+                )
+        return parts
 
     async def sync_turn(
         self,
@@ -177,14 +202,29 @@ class FileMemoryProvider(MemoryProvider):
     async def handle_tool_call(self, name: str, args: dict[str, Any]) -> str:
         try:
             if name == "memory_save":
-                key = str(args.get("key") or "").strip()
+                # Ключ — одна строка без переводов строк; значение тоже одной
+                # строкой: одна запись = одна строка предзагрузки.
+                key = one_line(args.get("key"))
                 if not key:
                     return json.dumps({"error": "не задан ключ"}, ensure_ascii=False)
+                if len(key) > KEY_MAX_LENGTH:
+                    return json.dumps(
+                        {"error": f"ключ длиннее {KEY_MAX_LENGTH} символов"},
+                        ensure_ascii=False,
+                    )
+                value = one_line(args.get("value"))
+                if not value:
+                    return json.dumps({"error": "пустое значение"}, ensure_ascii=False)
+                if len(value) > VALUE_MAX_LENGTH:
+                    return json.dumps(
+                        {"error": f"значение длиннее {VALUE_MAX_LENGTH} символов"},
+                        ensure_ascii=False,
+                    )
                 self._append(
                     {
                         "kind": "fact",
                         "key": key,
-                        "value": str(args.get("value") or ""),
+                        "value": value,
                         "session": self.session_id,
                     }
                 )
@@ -230,15 +270,18 @@ class FileMemoryProvider(MemoryProvider):
         )
 
     def forget(self, key: str) -> bool:
-        """Удалить факт по ключу. Возвращает, был ли факт."""
-        key = str(key or "").strip()
-        if not key:
+        """Удалить факт по ключу (сравнение через ``normalize_key``)."""
+        wanted = normalize_key(key)
+        if not wanted:
             return False
         records = self._read()
         kept = [
             record
             for record in records
-            if not (record.get("kind") == "fact" and str(record.get("key")) == key)
+            if not (
+                record.get("kind") == "fact"
+                and normalize_key(record.get("key")) == wanted
+            )
         ]
         if len(kept) == len(records):
             return False
@@ -282,9 +325,10 @@ class FileMemoryProvider(MemoryProvider):
         self._compact_if_needed()
 
     def _rewrite(self, records: list[dict[str, Any]]) -> None:
-        """Атомарно перезаписать хранилище."""
+        """Атомарно перезаписать хранилище (с одноразовой резервной копией)."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._backup_once()
             fd, tmp_name = tempfile.mkstemp(dir=str(self.path.parent), suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -296,6 +340,21 @@ class FileMemoryProvider(MemoryProvider):
                     os.unlink(tmp_name)
         except OSError as exc:
             log.warning("Не удалось перезаписать память: %s", exc)
+
+    def _backup_once(self) -> None:
+        """Одна резервная копия ``*.bak`` перед первой перезаписью в профиле.
+
+        Включение файловой памяти ничего не удаляет и не перезаписывает: первая
+        же перезапись (уплотнение или ``forget``) сохраняет предыдущую версию
+        файла рядом. Повторные перезаписи копию не затирают.
+        """
+        backup = self.path.with_name(self.path.name + ".bak")
+        if backup.exists() or not self.path.exists():
+            return
+        try:
+            shutil.copyfile(self.path, backup)
+        except OSError as exc:
+            log.warning("Резервная копия памяти не создана: %s", exc)
 
     def _compact_if_needed(self) -> None:
         if self.max_records <= 0:
@@ -313,18 +372,31 @@ class FileMemoryProvider(MemoryProvider):
 
         Свежесть определяется порядком в файле (запись только дописывается),
         а не меткой времени: метки имеют секундную точность и могут совпасть.
+        Ключи сравниваются нормализованно (``normalize_key``).
         """
         seen: set[str] = set()
         out: list[dict[str, Any]] = []
         for record in reversed(records):
             if record.get("kind") != "fact":
                 continue
-            key = str(record.get("key") or "")
+            key = normalize_key(record.get("key"))
             if not key or key in seen:
                 continue
             seen.add(key)
             out.append(record)
         return out
+
+    @staticmethod
+    def _latest_fact_indexes(records: list[dict[str, Any]]) -> dict[str, int]:
+        """Индекс самой свежей записи факта по нормализованному ключу."""
+        latest: dict[str, int] = {}
+        for index, record in enumerate(records):
+            if record.get("kind") != "fact":
+                continue
+            key = normalize_key(record.get("key"))
+            if key:
+                latest[key] = index
+        return latest
 
     def _relevant(self, query: str, *, limit: int) -> list[dict[str, Any]]:
         records = self._read()
@@ -345,22 +417,27 @@ class FileMemoryProvider(MemoryProvider):
                 scored.append((score, index, record))
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-        seen_keys: set[str] = set()
+        latest = self._latest_fact_indexes(records)
         out: list[dict[str, Any]] = []
-        for _score, _index, record in scored:
+        for _score, index, record in scored:
             if record.get("kind") == "fact":
-                key = str(record.get("key") or "")
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
+                key = normalize_key(record.get("key"))
+                if key and latest.get(key) != index:
+                    continue  # устаревшее значение того же факта
             out.append(record)
             if len(out) >= limit:
                 break
         return out
 
     def _digest(self, user_message: str, assistant_message: str) -> str:
-        user = (user_message or "").strip()[: self.turn_limit]
-        assistant = (assistant_message or "").strip()[: self.turn_limit]
+        """Дайджест хода одной строкой: без переводов строк и повторных пробелов.
+
+        Многострочный дайджест при печати в предзагрузке давал строки-продолжения
+        вида ``- адрес: …``, которые неотличимы от фактов. Поэтому текст хода
+        сплющивается до одной строки до обрезки по лимиту.
+        """
+        user = one_line(user_message, self.turn_limit)
+        assistant = one_line(assistant_message, self.turn_limit)
         parts = []
         if user:
             parts.append(f"запрос: {user}")

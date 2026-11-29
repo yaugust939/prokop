@@ -22,7 +22,7 @@ from prokop.computer.backend import (
 from prokop.computer.capture import make_capture_result, make_multimodal
 from prokop.computer.schema import ACTIONS, get_computer_use_schema
 from prokop.logging_setup import get_logger
-from prokop.tools.registry import register
+from prokop.tools.registry import ToolRegistry, get_registry, register
 
 log = get_logger("computer.tool")
 
@@ -213,11 +213,24 @@ def _json(payload: dict[str, Any]) -> str:
 
 
 #: Регистрация инструмента при импорте модуля.
-register(
-    name="computer_use",
-    toolset="gui",
-    schema=get_computer_use_schema(),
-    handler=handle_computer_use,
-    check_fn=check_computer_use_requirements,
-    result_limit=RESULT_LIMIT,
-)
+def register_tools(registry: Optional[ToolRegistry] = None) -> None:
+    """Зарегистрировать ``computer_use`` в реестре (идемпотентно).
+
+    Явная функция нужна сборке хода: модуль может быть импортирован раньше, а
+    реестр — пересоздан, поэтому одной регистрации на импорте недостаточно.
+    """
+    reg = registry or get_registry()
+    if reg.get("computer_use") is not None:
+        return
+    register(
+        name="computer_use",
+        toolset="gui",
+        schema=get_computer_use_schema(),
+        handler=handle_computer_use,
+        check_fn=check_computer_use_requirements,
+        result_limit=RESULT_LIMIT,
+        registry=reg,
+    )
+
+
+register_tools()

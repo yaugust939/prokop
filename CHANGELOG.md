@@ -17,6 +17,11 @@
   `resolve_tracker` с `PROKOP_TRACKER` и с проектной `.prokop/`).
 
 ### Добавлено
+- **Wire-up памяти и навыков в ходе** (`cli`, `memory`, `skills`, `tools`): `run_turn_once`
+  собирает менеджер памяти (по умолчанию файловый провайдер профиля) и наборы
+  инструментов по `toolsets.enabled` (по умолчанию `core`), схемы `memory_*` и `skill_*`
+  уходят модели; `memory.provider: builtin` возвращает прежнее поведение, а `doctor`
+  показывает провайдера, путь и размер файла памяти.
 - **Адаптер MAX** (`gateway/max.py`): полноценная реализация контракта
   `PlatformAdapter` для российского мессенджера поверх Bot API
   (`platform-api2.max.ru`) через `httpx`, без новых зависимостей —

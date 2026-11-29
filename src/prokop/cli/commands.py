@@ -18,6 +18,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, TextIO
+from uuid import uuid4
 
 from prokop.checkpoints.store import CheckpointError, CheckpointStore
 from prokop.config import Config, config_path, load_config
@@ -26,11 +27,20 @@ from prokop.cron.schedule import parse_schedule
 from prokop.cron.store import JobStore
 from prokop.cron.ticker import Ticker, add_job
 from prokop.home import home_dir, profile_name
+from prokop.logging_setup import get_logger
 from prokop.loop.turn import AgentTurn
 from prokop.mcp.client import McpClient
 from prokop.mcp.config import McpServerConfig, parse_servers
 from prokop.mcp.runtime import tool_name
+from prokop.memory.factory import (
+    BUILTIN,
+    available_providers,
+    build_default_provider,
+    build_manager,
+    resolve_provider_name,
+)
 from prokop.memory.file_provider import FileMemoryProvider
+from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
 from prokop.paths import DATABASE_NAME
 from prokop.providers.registry import ProviderRegistry
@@ -39,6 +49,8 @@ from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.store.search import ensure_fts, search_sessions
 from prokop.store.sessions import SessionStore
+from prokop.tools.registry import ToolRegistry
+from prokop.tools.toolsets import build_toolbelt, restrict_registry
 from prokop.transport.http_transport import ChatCompletionsTransport
 
 #: Код возврата: ошибка пользователя или конфигурации.
@@ -54,6 +66,8 @@ SKILLS_DIR = "skills"
 
 #: Команды выхода в интерактивном режиме.
 _EXIT_WORDS = frozenset({"exit", "quit", ":q", ":quit"})
+
+log = get_logger("cli.commands")
 
 
 class CliError(Exception):
@@ -175,6 +189,47 @@ def resolve_credentials(
     return profile, api_key, model_name
 
 
+def build_turn_memory(ctx: Context, config: Config) -> Optional[MemoryManager]:
+    """Менеджер памяти хода; сбой сборки — предупреждение и ``None``."""
+    try:
+        return build_manager(config, ctx.home)
+    except Exception as exc:  # noqa: BLE001 — память не должна отменять ход
+        log.warning("Память не собрана; ход без памяти: %s", exc)
+        return None
+
+
+def build_turn_tools(config: Config) -> tuple[Optional[ToolRegistry], list[dict[str, Any]]]:
+    """Реестр и схемы инструментов хода; сбой сборки — предупреждение и пусто."""
+    try:
+        return build_toolbelt(config)
+    except Exception as exc:  # noqa: BLE001 — инструменты не должны отменять ход
+        log.warning("Инструменты не собраны; ход без инструментов: %s", exc)
+        return None, []
+
+
+def _bind_skills_root(home: Path) -> Any:
+    """Привязать корень навыков к контексту хода (fallback в инструменте — home_dir)."""
+    try:
+        from prokop.skills.tools import set_skills_root
+
+        return set_skills_root(Path(home) / SKILLS_DIR)
+    except Exception as exc:  # noqa: BLE001 — привязка не отменяет ход
+        log.warning("Корень навыков не привязан к ходу: %s", exc)
+        return None
+
+
+def _unbind_skills_root(token: Any) -> None:
+    """Вернуть корень навыков к прежнему значению."""
+    if token is None:
+        return
+    try:
+        from prokop.skills.tools import reset_skills_root
+
+        reset_skills_root(token)
+    except Exception:  # noqa: BLE001 — сброс не роняет команду
+        pass
+
+
 async def run_turn_once(
     ctx: Context,
     profile: Any,
@@ -185,22 +240,56 @@ async def run_turn_once(
     history: Optional[list[Any]] = None,
     callbacks: Any = None,
 ) -> Any:
-    """Один ход через транспорт ядра."""
-    transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
-    turn = ctx.turn_factory(
-        transport=transport,
-        model=model_name,
-        provider=profile.name,
-        identity=DEFAULT_IDENTITY,
-        history=history,
-        callbacks=callbacks,
-    )
+    """Один ход через транспорт ядра с памятью и инструментами профиля."""
+    config = ctx.config_loader(ctx.home)
+
+    # Корень навыков привязывается ДО сборки наборов: от него зависят
+    # обработчики навыков (чтение/запись профиля хода), а не включение
+    # инструментов в схемы.
+    skills_token = _bind_skills_root(ctx.home)
+    manager: Optional[MemoryManager] = None
+    transport: Any = None
     try:
+        manager = build_turn_memory(ctx, config)
+        registry, schemas = build_turn_tools(config)
+        if registry is not None:
+            # Исполнение ограничено разрешёнными наборами: схемы фильтруют только
+            # то, что видит модель, а вызов инструмента — отдельная граница.
+            registry = restrict_registry(registry, schemas)
+
+        if manager is not None:
+            try:
+                await manager.init(session_id=f"turn-{uuid4().hex[:12]}")
+            except Exception as exc:  # noqa: BLE001 — инициализация не отменяет ход
+                log.warning("Память не инициализирована: %s", exc)
+            try:
+                schemas = [*schemas, *manager.tool_schemas()]
+            except Exception as exc:  # noqa: BLE001 — сбой схем не отменяет ход
+                log.warning("Схемы инструментов памяти недоступны: %s", exc)
+
+        transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
+        turn = ctx.turn_factory(
+            transport=transport,
+            model=model_name,
+            provider=profile.name,
+            identity=DEFAULT_IDENTITY,
+            history=history,
+            callbacks=callbacks,
+            memory=manager,
+            tool_registry=registry,
+            tool_schemas=schemas,
+        )
         return await turn.run(prompt)
     finally:
+        _unbind_skills_root(skills_token)
         close = getattr(transport, "close", None)
         if close is not None:
             await close()
+        if manager is not None:
+            try:
+                await manager.shutdown()
+            except Exception as exc:  # noqa: BLE001 — остановка не роняет команду
+                log.warning("Память не остановлена штатно: %s", exc)
 
 
 # --- команды -------------------------------------------------------------
@@ -247,6 +336,45 @@ def doctor(ctx: Context) -> Result:
         str(path) if path.exists() else f"{path} (нет — значения по умолчанию)",
     )
     add("модель", True, f"{config.model.provider or '—'} / {config.model.model or '—'}")
+
+    memory_name = resolve_provider_name(config)
+    if memory_name == BUILTIN:
+        add("память", True, "builtin — только встроенная, внешний провайдер отключён")
+    elif memory_name not in available_providers():
+        log.warning(
+            "Провайдер памяти %r неизвестен; используется встроенная память", memory_name
+        )
+        known = ", ".join(available_providers())
+        add(
+            "память",
+            False,
+            f"предупреждение: провайдер {memory_name!r} неизвестен, "
+            f"используется встроенная (доступны: {known})",
+        )
+    else:
+        provider = build_default_provider(config, ctx.home)
+        if isinstance(provider, FileMemoryProvider):
+            try:
+                exists = provider.path.exists()
+                size_text = f"{provider.path.stat().st_size} Б" if exists else "0 Б"
+            except OSError:
+                exists = False
+                size_text = "размер недоступен"
+            state = "есть" if exists else "ещё нет"
+            add(
+                "память",
+                True,
+                f"{memory_name} — {provider.path} ({size_text}, {state}); "
+                "отключить: memory.provider: builtin",
+            )
+        elif provider is not None:
+            add("память", True, memory_name)
+        else:
+            add(
+                "память",
+                False,
+                f"{memory_name} — не инициализирован, используется встроенная",
+            )
 
     registry = ctx.registry_factory()
     registry.discover()
@@ -511,14 +639,12 @@ def cron_tick(ctx: Context) -> Result:
 
 
 def memory_provider(ctx: Context) -> Optional[MemoryProvider]:
-    """Внешний провайдер памяти профиля (или ``None``)."""
-    from prokop.memory.factory import build_provider
-
-    return build_provider(ctx.config_loader(ctx.home), ctx.home)
+    """Внешний провайдер памяти профиля с учётом значения по умолчанию."""
+    return build_default_provider(ctx.config_loader(ctx.home), ctx.home)
 
 
 def _memory_provider_name(ctx: Context) -> str:
-    return (ctx.config_loader(ctx.home).memory.provider or "builtin").strip() or "builtin"
+    return resolve_provider_name(ctx.config_loader(ctx.home))
 
 
 def _file_memory(ctx: Context) -> Optional[FileMemoryProvider]:

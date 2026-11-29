@@ -8,14 +8,14 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Optional
 
 from prokop.checkpoints.store import CheckpointError, CheckpointStore
 from prokop.config import load_config
 from prokop.home import home_dir
 from prokop.security.audit import get_audit
 from prokop.security.policy import Decision, get_policy
-from prokop.tools.registry import register
+from prokop.tools.registry import ToolRegistry, get_registry, register
 
 #: Имя набора инструментов.
 TOOLSET = "checkpoints"
@@ -128,4 +128,12 @@ def _enabled() -> bool:
         return False
 
 
-register(TOOL_NAME, TOOLSET, SCHEMA, handle_checkpoint, check_fn=_enabled)
+def register_tools(registry: Optional[ToolRegistry] = None) -> None:
+    """Зарегистрировать ``checkpoint`` в реестре (идемпотентно)."""
+    reg = registry or get_registry()
+    if reg.get(TOOL_NAME) is not None:
+        return
+    register(TOOL_NAME, TOOLSET, SCHEMA, handle_checkpoint, check_fn=_enabled, registry=reg)
+
+
+register_tools()

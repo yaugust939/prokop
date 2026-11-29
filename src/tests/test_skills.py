@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 
 from prokop.skills.model import parse_skill_file, SkillError, validate_related_path
-from prokop.skills.access import SkillsAccess
+from prokop.skills.access import SkillsAccess, ensure_inside, validate_name
 from prokop.skills.discovery import discover_skills, SkillStore
 from prokop.skills.index import SkillsIndex
 from prokop.skills.curator import Curator
@@ -135,3 +137,306 @@ def test_curator_protects_builtin_and_pinned(tmp_path):
     assert curator._protected(builtin)
     assert curator._protected(pinned)
     assert curator.delete(pinned) is False
+
+
+# --- инструменты доступа (набор `skills`) ---------------------------------
+
+
+def _skill_tools_registry():
+    """Свежий реестр с зарегистрированными инструментами навыков."""
+    from prokop.skills import tools as skill_tools
+    from prokop.tools.registry import get_registry, reset_registry
+
+    reset_registry()
+    registry = get_registry()
+    skill_tools.register_tools(registry)
+    return registry
+
+
+@pytest.fixture()
+def skill_registry():
+    from prokop.tools.registry import reset_registry
+
+    registry = _skill_tools_registry()
+    yield registry
+    reset_registry()
+
+
+def test_skill_tools_registered_in_skills_toolset(home, skill_registry):
+    from prokop.tools.toolsets import resolve_toolset
+
+    for name in ("skills_list", "skill_view", "skill_manage"):
+        tool = skill_registry.get(name)
+        assert tool is not None, f"инструмент {name} не зарегистрирован"
+        assert tool.toolset == "skills"
+
+    names = set(resolve_toolset("skills"))
+    assert {"skills_list", "skill_view", "skill_manage"} <= names
+    # ядро включает набор навыков
+    assert {"skills_list", "skill_view", "skill_manage"} <= set(resolve_toolset("core"))
+
+
+def test_skill_tools_create_and_view(home, skill_registry):
+    from prokop import paths
+
+    created = json.loads(
+        skill_registry.get("skill_manage").handler(
+            action="create", name="demo-skill", content=SKILL_TEXT
+        )
+    )
+    assert created["ok"] is True
+    assert (paths.resolve_home() / "skills" / "demo-skill" / "SKILL.md").exists()
+
+    viewed = json.loads(skill_registry.get("skill_view").handler(name="demo-skill"))
+    assert "Демо" in viewed["content"]
+
+    listing = json.loads(skill_registry.get("skills_list").handler())
+    assert [item["name"] for item in listing] == ["demo-skill"]
+
+
+def test_skill_tool_path_traversal_returns_json_error(home, skill_registry):
+    skill_registry.get("skill_manage").handler(
+        action="create", name="demo-skill", content=SKILL_TEXT
+    )
+
+    payload = json.loads(
+        skill_registry.get("skill_view").handler(
+            name="demo-skill", file_path="../../secret.txt"
+        )
+    )
+    assert "error" in payload
+    assert "content" not in payload
+
+    written = json.loads(
+        skill_registry.get("skill_manage").handler(
+            action="write_file",
+            name="demo-skill",
+            file_path="../../../escape.txt",
+            file_content="нет",
+        )
+    )
+    assert "error" in written
+
+
+def test_skill_tool_unknown_skill_returns_json_error(home, skill_registry):
+    payload = json.loads(skill_registry.get("skill_view").handler(name="нет-такого"))
+    assert "error" in payload
+
+
+def test_skill_tool_manage_unknown_action_returns_json_error(home, skill_registry):
+    payload = json.loads(
+        skill_registry.get("skill_manage").handler(action="переименовать", name="x")
+    )
+    assert "error" in payload
+
+
+# --- путь: обход каталога навыков (B1) ------------------------------------
+
+BAD_NAMES = ["../../escape", "a/b", "a\\b", r"C:\Windows\temp", "/etc/passwd", "..", "*", "a.b"]
+
+
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_create_rejects_unsafe_name(name, tmp_path):
+    access = SkillsAccess(tmp_path / "skills")
+    with pytest.raises(SkillError):
+        access.manage("create", name, content=SKILL_TEXT)
+    assert not (tmp_path / "escape").exists()
+    assert not (tmp_path / "etc").exists()
+
+
+def test_create_rejects_category_traversal(tmp_path):
+    access = SkillsAccess(tmp_path / "skills")
+    with pytest.raises(SkillError):
+        access.manage("create", "ok-name", content=SKILL_TEXT, category="../outside")
+    assert not (tmp_path / "outside").exists()
+
+
+def test_skill_tools_reject_unsafe_names(home, skill_registry, tmp_path):
+    """Инструменты отвечают JSON-ошибкой и не создают файлов вне корня навыков."""
+    for name in BAD_NAMES:
+        payload = json.loads(
+            skill_registry.get("skill_manage").handler(
+                action="create", name=name, content=SKILL_TEXT
+            )
+        )
+        assert "error" in payload, name
+
+    for candidate in (tmp_path / "escape", Path(home) / "escape", tmp_path / "etc"):
+        assert not candidate.exists()
+
+
+def test_skill_tools_do_not_read_or_delete_skill_outside_root(home, skill_registry):
+    """view/edit/delete/write_file по имени с ``..`` не трогают навык вне корня."""
+    from prokop import paths
+
+    root = paths.resolve_home() / "skills"
+    victim = root.parent / "victim"  # <профиль>/victim — рядом с корнем, но вне его
+    victim.mkdir(parents=True)
+    (victim / "SKILL.md").write_text(SKILL_TEXT, encoding="utf-8")
+
+    viewed = json.loads(skill_registry.get("skill_view").handler(name="../victim"))
+    assert "error" in viewed
+
+    # edit получает валидный SKILL.md: падение возможно только на гарде пути,
+    # а не на разборе frontmatter («подмена» без метаданных падала бы иначе).
+    for action, extra in (
+        ("edit", {"content": SKILL_TEXT}),
+        ("delete", {}),
+        ("write_file", {"file_path": "scripts/run.sh", "file_content": "rm -rf /"}),
+        ("remove_file", {"file_path": "SKILL.md"}),
+    ):
+        payload = json.loads(
+            skill_registry.get("skill_manage").handler(
+                action=action, name="../victim", **extra
+            )
+        )
+        assert "error" in payload, action
+
+    assert (victim / "SKILL.md").read_text(encoding="utf-8") == SKILL_TEXT
+    assert not (victim / "scripts").exists()
+
+    # Причина отказа — именно гард имени, а не «навык не найден»/frontmatter.
+    access = SkillsAccess(root)
+    for call in (
+        lambda: access.view("../victim"),
+        lambda: access.manage("edit", "../victim", content=SKILL_TEXT),
+        lambda: access.manage("delete", "../victim"),
+        lambda: access.manage("write_file", "../victim", file_path="scripts/x", file_content="x"),
+    ):
+        with pytest.raises(SkillError, match="Недопустимое имя"):
+            call()
+
+
+# --- второй слой: containment ---------------------------------------------
+
+
+def test_ensure_inside_rejects_outside_path(tmp_path):
+    with pytest.raises(SkillError):
+        ensure_inside(tmp_path, tmp_path.parent)
+
+
+def test_ensure_inside_accepts_nested_path(tmp_path):
+    target = tmp_path / "a" / "b"
+    assert ensure_inside(tmp_path, target) == target
+
+
+def test_valid_name_outside_root_is_not_found(tmp_path):
+    """Имя проходит `validate_name`, но навык вне корня всё равно не находится."""
+    root = tmp_path / "skills"
+    access = SkillsAccess(root)
+    assert validate_name("valid-name") == "valid-name"
+
+    outside = tmp_path / "outer" / "valid-name"
+    outside.mkdir(parents=True)
+    (outside / "SKILL.md").write_text(SKILL_TEXT, encoding="utf-8")
+
+    with pytest.raises(SkillError):
+        access.view("valid-name")
+    with pytest.raises(SkillError):
+        ensure_inside(root, outside)
+
+
+def test_symlink_in_root_does_not_expose_outside_skill(home, skill_registry, tmp_path):
+    """Симлинк внутри корня на внешний каталог: view/edit → JSON error, файл цел."""
+    from prokop import paths
+
+    root = paths.resolve_home() / "skills"
+    root.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text(SKILL_TEXT, encoding="utf-8")
+
+    link = root / "linked"
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"симлинки недоступны: {exc}")
+
+    viewed = json.loads(skill_registry.get("skill_view").handler(name="linked"))
+    assert "error" in viewed, "view через симлинк не должен отдавать файл снаружи"
+
+    edited = json.loads(
+        skill_registry.get("skill_manage").handler(
+            action="edit", name="linked", content=SKILL_TEXT
+        )
+    )
+    assert "error" in edited, "edit через симлинк не должен писать файл снаружи"
+
+    assert (outside / "SKILL.md").read_text(encoding="utf-8") == SKILL_TEXT
+
+
+# --- зарезервированные имена устройств Windows ----------------------------
+
+
+@pytest.mark.parametrize("name", ["NUL", "con", "PRN", "aux", "COM1", "lpt9"])
+def test_device_names_rejected(name, tmp_path):
+    access = SkillsAccess(tmp_path / "skills")
+    with pytest.raises(SkillError, match="устройства"):
+        access.manage("create", name, content=SKILL_TEXT)
+    # «NUL» на Windows отвечает на stat как устройство, поэтому проверяем листинг.
+    assert name not in {path.name for path in (tmp_path / "skills").iterdir()}
+
+
+def test_device_name_tool_returns_json_error(home, skill_registry):
+    from prokop import paths
+
+    root = paths.resolve_home() / "skills"
+    payload = json.loads(
+        skill_registry.get("skill_manage").handler(
+            action="create", name="NUL", content=SKILL_TEXT
+        )
+    )
+    assert "error" in payload
+    assert "NUL" not in {path.name for path in root.iterdir()}
+
+
+@pytest.mark.parametrize("name", ["COM¹", "LPT²", "ＣＯＮ", "ＣＯＭ１"])
+def test_superscript_and_fullwidth_device_names_rejected(name, tmp_path):
+    """NFKC-нормализация не даёт обойти denylist устройств Windows."""
+    access = SkillsAccess(tmp_path / "skills")
+    with pytest.raises(SkillError, match="устройства"):
+        access.manage("create", name, content=SKILL_TEXT)
+
+
+@pytest.mark.parametrize("name", ["console", "null", "COM0", "lpt10", "com10"])
+def test_similar_names_are_allowed(name, tmp_path):
+    """Ложных отказов нет: похожие, но не зарезервированные имена проходят."""
+    access = SkillsAccess(tmp_path / "skills")
+    payload = json.loads(access.manage("create", name, content=SKILL_TEXT.replace("demo-skill", "ok")))
+    assert payload["ok"] is True
+    assert payload["created"] == name
+
+
+# --- нормализованное имя в ответе -----------------------------------------
+
+
+def test_manage_response_returns_normalized_name(tmp_path):
+    """Ответ инструмента содержит нормализованное имя, а не сырую строку."""
+    access = SkillsAccess(tmp_path / "skills")
+    payload = json.loads(access.manage("create", "  demo-norm \n", content=SKILL_TEXT))
+    assert payload["ok"] is True
+    assert payload["created"] == "demo-norm"
+    assert (tmp_path / "skills" / "demo-norm" / "SKILL.md").exists()
+
+    deleted = json.loads(access.manage("delete", " demo-norm\t"))
+    assert deleted["deleted"] == "demo-norm"
+
+
+def test_skill_view_returns_normalized_name(home, skill_registry):
+    """`skill_view` отдаёт нормализованное имя, как и `skill_manage`."""
+    created = json.loads(
+        skill_registry.get("skill_manage").handler(
+            action="create",
+            name="demo-view",
+            content=SKILL_TEXT.replace("demo-skill", "demo-view"),
+        )
+    )
+    assert created["ok"] is True
+
+    payload = json.loads(skill_registry.get("skill_view").handler(name="  demo-view \n"))
+    assert payload["name"] == "demo-view"
+    assert "Демо" in payload["content"]
+
+
+
+

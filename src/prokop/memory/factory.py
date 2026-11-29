@@ -4,9 +4,10 @@
 влиял: имя превращается в реализацию и подключается к менеджеру памяти как
 внешний провайдер.
 
-Правила: пустое имя и ``builtin`` означают «только встроенная память»;
-неизвестное имя даёт предупреждение и тоже оставляет встроенную память —
-опечатка в конфигурации не должна ломать запуск агента.
+Правила: имя не задано → файловый провайдер профиля (память переживает
+перезапуск процесса); ``builtin``, ``none`` и ``off`` означают «только
+встроенная память»; неизвестное имя даёт предупреждение и тоже оставляет
+встроенную память — опечатка в конфигурации не должна ломать запуск агента.
 """
 
 from __future__ import annotations
@@ -29,6 +30,15 @@ log = get_logger("memory.factory")
 
 #: Имя, означающее «только встроенная память».
 BUILTIN = "builtin"
+
+#: Провайдер, подключаемый, когда имя в конфигурации не задано.
+DEFAULT_PROVIDER = "file"
+
+#: Имена-псевдонимы, отключающие внешний провайдер (opt-out).
+BUILTIN_ALIASES = (BUILTIN, "none", "off")
+
+#: Маркер одноразового уведомления о включении файловой памяти.
+NOTICE_FILENAME = ".enabled-notice"
 
 ProviderFactory = Callable[[Path, Mapping[str, Any]], MemoryProvider]
 
@@ -59,12 +69,42 @@ def available_providers() -> list[str]:
     return [BUILTIN, *sorted(PROVIDERS)]
 
 
-def build_provider(config: Config, home: Path) -> Optional[MemoryProvider]:
-    """Внешний провайдер по конфигурации профиля (или ``None``)."""
-    name = (config.memory.provider or "").strip().lower()
-    if not name or name == BUILTIN:
-        return None
+def resolve_provider_name(config: Config) -> str:
+    """Эффективное имя провайдера с учётом значения по умолчанию.
 
+    Пустое имя означает файловую память профиля; ``builtin``/``none``/``off``
+    сводятся к встроенной. Неизвестное имя возвращается как есть — предупреждение
+    и откат к встроенной памяти делает :func:`build_default_provider`.
+    """
+    name = (config.memory.provider or "").strip().lower()
+    if not name:
+        return DEFAULT_PROVIDER
+    if name in BUILTIN_ALIASES:
+        return BUILTIN
+    return name
+
+
+def _notify_file_memory(provider: MemoryProvider) -> None:
+    """Одно INFO-уведомление о включении файловой памяти (маркер в профиле)."""
+    path = getattr(provider, "path", None)
+    if path is None:
+        return
+    marker = Path(path).parent / NOTICE_FILENAME
+    try:
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("файловая память включена\n", encoding="utf-8")
+    except OSError as exc:  # noqa: BLE001 — уведомление не должно ломать ход
+        log.debug("Маркер уведомления о памяти не создан: %s", exc)
+        return
+    log.info(
+        "файловая память включена (%s); отключить: memory.provider: builtin", path
+    )
+
+
+def _make_provider(name: str, config: Config, home: Path) -> Optional[MemoryProvider]:
+    """Создать провайдер по имени; неизвестное имя — предупреждение и ``None``."""
     factory = PROVIDERS.get(name)
     if factory is None:
         log.warning(
@@ -81,10 +121,38 @@ def build_provider(config: Config, home: Path) -> Optional[MemoryProvider]:
         return None
 
 
+def build_provider(config: Config, home: Path) -> Optional[MemoryProvider]:
+    """Внешний провайдер строго по имени из конфигурации (или ``None``).
+
+    Deprecated: точка входа без дефолта, оставлена для обратной совместимости.
+    Пустое имя и ``builtin`` означают отсутствие внешнего провайдера. Решение о
+    значении по умолчанию принимает :func:`build_default_provider` — его и
+    должен вызывать код хода.
+    """
+    name = (config.memory.provider or "").strip().lower()
+    if not name or name == BUILTIN:
+        return None
+    return _make_provider(name, config, home)
+
+
+def build_default_provider(config: Config, home: Path) -> Optional[MemoryProvider]:
+    """Внешний провайдер с учётом значения по умолчанию (пусто → файловый)."""
+    name = resolve_provider_name(config)
+    if name == BUILTIN:
+        return None
+    return _make_provider(name, config, home)
+
+
 def build_manager(config: Config, home: Path) -> MemoryManager:
-    """Менеджер памяти с подключённым внешним провайдером (если задан)."""
+    """Менеджер памяти с подключённым внешним провайдером.
+
+    По умолчанию подключается файловый провайдер профиля; ``builtin``/``none``/
+    ``off`` оставляют только встроенную память в пределах процесса.
+    """
     manager = MemoryManager()
-    provider = build_provider(config, home)
+    provider = build_default_provider(config, home)
     if provider is not None:
         manager.set_external(provider)
+        if getattr(provider, "name", "") == DEFAULT_PROVIDER:
+            _notify_file_memory(provider)
     return manager

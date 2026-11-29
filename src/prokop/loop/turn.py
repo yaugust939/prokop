@@ -21,6 +21,7 @@ from prokop.loop.errors import classify_error, retry_transient
 from prokop.loop.messages import Message, clone_messages, sanitize_text, to_api_messages
 from prokop.loop.streaming import StreamCallbacks
 from prokop.loop.system_prompt import SystemPromptState, build_system_prompt, is_stale
+from prokop.logging_setup import get_logger
 from prokop.memory.injection import inject_into_user_message
 from prokop.memory.manager import MemoryManager
 from prokop.tools.dispatcher import handle_function_call
@@ -29,6 +30,8 @@ from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
 #: Максимум ходов цикла на один вызов (защита от бесконечности).
 DEFAULT_MAX_ITERATIONS = 50
+
+log = get_logger("loop.turn")
 
 
 @dataclass
@@ -107,7 +110,8 @@ class AgentTurn:
         if self.memory is not None:
             try:
                 memory_context = await self.memory.prefetch(text)
-            except Exception:  # noqa: BLE001 — сбой памяти не блокирует ход
+            except Exception as exc:  # noqa: BLE001 — сбой памяти не блокирует ход
+                log.warning("Контекст памяти не получен; ход без памяти: %s", exc)
                 memory_context = ""
 
         # Контекст памяти впрыскивается в пользовательское сообщение,

@@ -2,21 +2,63 @@
 
 from __future__ import annotations
 
-from prokop.tools.registry import reset_registry, get_registry
-from prokop.tools.toolsets import resolve_toolset, get_tool_definitions
+from prokop.tools.registry import Tool, ToolRegistry, get_registry, reset_registry
+from prokop.tools.toolsets import (
+    DEFAULT_TOOLSETS,
+    Toolset,
+    get_tool_definitions,
+    resolve_toolset,
+)
+
+#: Точный состав набора `gui`: наследование `core` (включая набор `skills`) + computer_use.
+GUI_COMPOSITION = {"skills_list", "skill_view", "skill_manage", "computer_use"}
 
 
-def test_gui_toolset_resolves_to_computer_use():
-    reset_registry()
-    try:
-        assert resolve_toolset("gui") == ["computer_use"]
-    finally:
-        reset_registry()
+def test_gui_toolset_resolves_to_exact_composition():
+    """Строгая проверка состава: равенство множества, лишний инструмент ломает тест."""
+    names = resolve_toolset("gui")
+    assert set(names) == GUI_COMPOSITION
+    assert len(names) == len(GUI_COMPOSITION), "в наборе есть дубли"
 
 
-def test_gui_toolset_includes_core():
-    # композиция: gui наследует core без цикла
-    assert "core" in resolve_toolset("gui") or resolve_toolset("gui")  # не падает
+def test_gui_toolset_rejects_injected_tool():
+    """Негатив: инъекция постороннего инструмента в набор ловится проверкой на равенство."""
+    gui = DEFAULT_TOOLSETS["gui"]
+    mutated = Toolset(
+        name=gui.name,
+        description=gui.description,
+        tools=[*gui.tools, "rm_rf"],
+        includes=list(gui.includes),
+    )
+    table = {**DEFAULT_TOOLSETS, "gui": mutated}
+
+    names = resolve_toolset("gui", table=table)
+    assert "rm_rf" in names
+    assert set(names) != GUI_COMPOSITION, "проверка на равенство должна ловить лишний инструмент"
+
+
+def test_gui_toolset_includes_core_composition():
+    # gui наследует core без цикла: состав ядра целиком входит в gui
+    assert set(resolve_toolset("core")) <= set(resolve_toolset("gui"))
+
+
+def test_disabling_skills_subtracts_only_its_delta():
+    """Отключение набора, включённого в `core`: вычитается только его дельта.
+
+    Своего состава у `core` нет (только `includes=["skills"]`), поэтому после
+    вычитания `skills` ядро пусто — поведение зафиксировано здесь. Инструменты
+    других наборов при этом не затрагиваются.
+    """
+    registry = ToolRegistry()
+    for name in ("skills_list", "skill_view", "skill_manage"):
+        registry.register(
+            Tool(name=name, toolset="skills", schema={"description": name}, handler=lambda **_: "{}")
+        )
+
+    assert get_tool_definitions(["core"], ["skills"], registry=registry) == []
+
+    enabled = get_tool_definitions(["core"], [], registry=registry)
+    assert {schema["function"]["name"] for schema in enabled} == set(resolve_toolset("skills"))
 
 
 def test_computer_use_registered_in_gui_toolset():

@@ -154,3 +154,43 @@ def test_disclosure_keeps_small_surface(registry):
     schemas = [registry.get("small").openai_schema()]
     reduced = apply_disclosure(schemas, context_window_chars=10**9, core_tools=set())
     assert reduced == schemas
+
+
+def test_build_toolbelt_accepts_scalar_toolsets():
+    """`toolsets.enabled: checkpoints` (скаляр из YAML) не итерируется посимвольно."""
+    from prokop.config import Config
+    from prokop.tools.toolsets import build_toolbelt
+
+    config = Config()
+    config.toolsets.enabled = "checkpoints"
+    _, schemas = build_toolbelt(config)
+    names = {schema["function"]["name"] for schema in schemas}
+    # При посимвольной итерации набор стал бы неизвестен и fallback на core
+    # вернул бы навыки — здесь это сразу видно.
+    assert "checkpoint" in names
+    assert "skills_list" not in names
+
+
+def test_build_toolbelt_falls_back_to_core_on_unknown_toolsets():
+    """Непустой, но целиком неизвестный `enabled` → WARNING и откат на core."""
+    from prokop.config import Config
+    from prokop.tools.toolsets import build_toolbelt
+
+    config = Config()
+    config.toolsets.enabled = ["нет-такого", "и-такого"]
+    _, schemas = build_toolbelt(config)
+    names = {schema["function"]["name"] for schema in schemas}
+    assert {"skills_list", "skill_view", "skill_manage"} <= names
+
+
+def test_build_toolbelt_empty_enabled_means_core():
+    from prokop.config import Config
+    from prokop.tools.toolsets import build_toolbelt
+
+    config = Config()
+    config.toolsets.enabled = ""
+    _, schemas = build_toolbelt(config)
+    names = {schema["function"]["name"] for schema in schemas}
+    assert {"skills_list", "skill_view", "skill_manage"} <= names
+
+

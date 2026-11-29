@@ -6,6 +6,9 @@ from prokop.skills.discovery import discover_skills, SkillStore
 from prokop.skills.index import SkillsIndex
 from prokop.skills.curator import Curator
 
+# Регистрация инструментов доступа в реестре ядра (набор `skills`).
+from prokop.skills import tools as skill_tools  # noqa: F401
+
 __all__ = [
     "Skill",
     "SkillMeta",
@@ -16,4 +19,5 @@ __all__ = [
     "SkillStore",
     "SkillsIndex",
     "Curator",
+    "skill_tools",
 ]
