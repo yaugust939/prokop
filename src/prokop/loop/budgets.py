@@ -29,11 +29,15 @@ class Budgets:
     iteration_budget: int | None = None
     #: Лимит настенных секунд (None = без лимита).
     run_budget_seconds: float | None = None
+    #: Потолок себестоимости запроса в рублях (None = без лимита). Вторая
+    #: линия защиты: даже при недоборе сообщений запрос обрывается по деньгам.
+    cost_budget: float | None = None
 
     _iterations_used: int = field(default=0, init=False)
     _started_at: float | None = field(default=None, init=False)
     _grace_used: bool = field(default=False, init=False)
     _note_injected: bool = field(default=False, init=False)
+    _cost_used: float = field(default=0.0, init=False)
 
     def start(self) -> None:
         """Отметить начало хода."""
@@ -43,6 +47,8 @@ class Budgets:
 
     def can_call_model(self) -> bool:
         """Разрешён ли следующий вызов модели."""
+        if self.cost_exceeded():
+            return False
         if self.iteration_budget is None:
             return True
         if self._iterations_used < self.iteration_budget:
@@ -68,6 +74,28 @@ class Budgets:
         if self.iteration_budget is None:
             return False
         return self._iterations_used >= self.iteration_budget and not self._grace_used
+
+    # --- деньги -----------------------------------------------------------
+
+    def consume_cost(self, amount: float) -> None:
+        """Учесть фактическую себестоимость шага/запроса."""
+        self._cost_used += max(0.0, float(amount))
+
+    @property
+    def cost_used(self) -> float:
+        return self._cost_used
+
+    def cost_remaining(self) -> float | None:
+        """Сколько рублей осталось до потолка запроса (``None`` — без лимита)."""
+        if self.cost_budget is None:
+            return None
+        return max(0.0, self.cost_budget - self._cost_used)
+
+    def cost_exceeded(self) -> bool:
+        """Исчерпан ли потолок себестоимости запроса."""
+        if self.cost_budget is None:
+            return False
+        return self._cost_used >= self.cost_budget
 
     # --- настенные часы ---------------------------------------------------
 

@@ -230,6 +230,13 @@ def _unbind_skills_root(token: Any) -> None:
         pass
 
 
+def _turn_pricing() -> Any:
+    """Тарифы токенов из политики квот (конфиг, а не константы в коде)."""
+    from prokop.quota.policy import load_policy
+
+    return load_policy().pricing
+
+
 async def run_turn_once(
     ctx: Context,
     profile: Any,
@@ -239,8 +246,14 @@ async def run_turn_once(
     *,
     history: Optional[list[Any]] = None,
     callbacks: Any = None,
+    budgets: Any = None,
+    pricing: Any = None,
 ) -> Any:
-    """Один ход через транспорт ядра с памятью и инструментами профиля."""
+    """Один ход через транспорт ядра с памятью и инструментами профиля.
+
+    ``budgets`` (``Budgets``) и ``pricing`` (``PriceTable``) приходят из
+    обвязки доступа: потолок запроса — из плана, тарифы — из политики.
+    """
     config = ctx.config_loader(ctx.home)
 
     # Корень навыков привязывается ДО сборки наборов: от него зависят
@@ -268,17 +281,23 @@ async def run_turn_once(
                 log.warning("Схемы инструментов памяти недоступны: %s", exc)
 
         transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
-        turn = ctx.turn_factory(
-            transport=transport,
-            model=model_name,
-            provider=profile.name,
-            identity=DEFAULT_IDENTITY,
-            history=history,
-            callbacks=callbacks,
-            memory=manager,
-            tool_registry=registry,
-            tool_schemas=schemas,
-        )
+        tariffs = pricing if pricing is not None else _turn_pricing()
+        turn_kwargs: dict[str, Any] = {
+            "transport": transport,
+            "model": model_name,
+            "provider": profile.name,
+            "identity": DEFAULT_IDENTITY,
+            "history": history,
+            "callbacks": callbacks,
+            "memory": manager,
+            "tool_registry": registry,
+            "tool_schemas": schemas,
+            "cost_per_1k_in": tariffs.input_per_1k,
+            "cost_per_1k_out": tariffs.output_per_1k,
+        }
+        if budgets is not None:
+            turn_kwargs["budgets"] = budgets
+        turn = ctx.turn_factory(**turn_kwargs)
         return await turn.run(prompt)
     finally:
         _unbind_skills_root(skills_token)

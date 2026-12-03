@@ -73,6 +73,8 @@ class AgentTurn:
         callbacks: Optional[StreamCallbacks] = None,
         max_tokens: Optional[int] = None,
         history: Optional[list[Message]] = None,
+        cost_per_1k_in: float = 0.0,
+        cost_per_1k_out: float = 0.0,
     ) -> None:
         self.transport = transport
         self.tool_registry = tool_registry
@@ -88,6 +90,10 @@ class AgentTurn:
         self.control = control or TurnControl()
         self.callbacks = callbacks or StreamCallbacks()
         self.max_tokens = max_tokens
+        #: Тарифы токенов (₽ за 1 000): ими пополняется денежный бюджет хода,
+        #: чтобы потолок ``Budgets.cost_budget`` работал по фактическим вызовам.
+        self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
+        self.cost_per_1k_out = max(0.0, float(cost_per_1k_out))
         self.messages: list[Message] = list(history or [])
 
     # --- пролог ---------------------------------------------------------
@@ -154,6 +160,9 @@ class AgentTurn:
 
             result.tokens_in += response.tokens_in
             result.tokens_out += response.tokens_out
+            # Факт списывается в бюджет сразу после вызова: следующий
+            # ``can_call_model`` увидит потолок себестоимости запроса.
+            self.budgets.consume_cost(self._response_cost(response))
 
             redirect_text = self.control.take_redirect()
             if redirect_text is not None:
@@ -209,6 +218,13 @@ class AgentTurn:
 
         response, error = await retry_transient(factory)
         return response, error
+
+    def _response_cost(self, response: ModelResponse) -> float:
+        """Себестоимость одного вызова модели в рублях по тарифам хода."""
+        return (
+            max(0, int(response.tokens_in)) * self.cost_per_1k_in / 1000.0
+            + max(0, int(response.tokens_out)) * self.cost_per_1k_out / 1000.0
+        )
 
     def _api_messages(self) -> list[dict[str, Any]]:
         """История для API: системный промпт + клонированные сообщения."""

@@ -102,6 +102,35 @@ def test_wind_down_note_once():
     assert budgets.wind_down_note() is None  # только один раз
 
 
+def test_turn_consumes_cost_and_stops_at_request_budget():
+    """Ход считает рубли по фактическим токенам и обрывается по ``cost_budget``."""
+    responses = [
+        ModelResponse(
+            content=None,
+            tool_calls=[{"id": "c1", "name": "missing_tool", "arguments": {}}],
+            tokens_in=1000,
+            tokens_out=1000,
+        ),
+        ModelResponse(content="второй ответ", tokens_in=1000, tokens_out=1000),
+    ]
+    budgets = Budgets(iteration_budget=10, cost_budget=1.5)
+
+    turn = AgentTurn(
+        transport=FakeTransport(responses),
+        budgets=budgets,
+        model="m1",
+        provider="fake",
+        cost_per_1k_in=1.0,
+        cost_per_1k_out=1.0,
+    )
+    result = asyncio.run(turn.run("вопрос"))
+
+    # Один вызов стоил 2 ₽: потолок 1,5 ₽ исчерпан, второго вызова нет.
+    assert result.api_calls == 1
+    assert budgets.cost_used == 2.0
+    assert budgets.cost_exceeded()
+
+
 def test_steer_merges_and_redirect():
     control = TurnControl()
     control.steer_text("первая подсказка")

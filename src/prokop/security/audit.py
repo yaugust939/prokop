@@ -55,6 +55,34 @@ class AuditLog:
             "source": source,
             **decision.to_dict(),
         }
+        self._append(payload)
+
+    def record_action(
+        self,
+        action: str,
+        *,
+        actor: str = "",
+        subject: str = "",
+        details: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Записать действие (``/grant``, отзыв партии) — best-effort.
+
+        Формат строки: ``action``/``actor``/``subject``/``details``. Ошибка
+        журнала не прерывает операцию, как и у решений политики.
+        """
+        if not self.enabled:
+            return
+        payload = {
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "kind": "action",
+            "action": action,
+            "actor": actor,
+            "subject": subject,
+            "details": details or {},
+        }
+        self._append(payload)
+
+    def _append(self, payload: dict[str, Any]) -> None:
         try:
             target = self.path()
             target.parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,49 @@
+# Политика квот и предохранителей кампании.
+#
+# Единый источник чисел: лимиты по планам, бюджеты и пороги кампании.
+# Код (``prokop.quota.policy``) читает файл и не хранит числа у себя, кроме
+# резервной копии на случай отсутствия/порчи файла.
+version: 1
+timezone: Europe/Moscow
+
+plans:
+  free:
+    msg: {hour: 4, day: 12, week: 55, month: 200}
+    heavy: {hour: 0, day: 0, week: 1, month: 1}
+    doc: {hour: 1, day: 1, week: 3, month: 10}
+    cost: {month: 100, per_request: 5}
+
+  pro_beta:
+    msg: {hour: 5, day: 10, week: 60, month: 200}
+    heavy: {hour: 1, day: 1, week: 2, month: 5}
+    doc: {hour: 2, day: 2, week: 8, month: 20}
+    cost: {month: 135, per_request: 15}
+
+  pro:
+    msg: {hour: 15, day: 60, week: 250, month: 600}
+    heavy: {hour: 2, day: 6, week: 20, month: 40}
+    doc: {hour: 10, day: 20, week: 60, month: 150}
+    cost: {month: 1500, per_request: 40}
+
+campaign:
+  # Бюджет кампании pro_beta, ₽ на весь период.
+  budget: 50000
+  period_days: 180
+  # Алерты владельцу при пересечении порогов, ₽.
+  alerts: [30000, 40000, 45000]
+  # Новые активации промокодов останавливаются.
+  stop_activations: 45000
+  # Все pro_beta переводятся на free-класс до конца периода.
+  freeze: 50000
+  # Начало периода кампании (ISO-8601); пусто — считать по всему журналу.
+  start:
+
+# Тарифы пересчёта токенов в рубли: единственный источник чисел для ``cost``.
+# Ими пользуются бюджет хода (обрыв запроса по деньгам) и движок гейтвея
+# (факт списания в журнал). В коде значения не дублируются.
+pricing:
+  input_per_1k: 0.4
+  output_per_1k: 1.2
+
+# Ключи ``platform:user_id``, которым доступны владельческие команды.
+owners: []

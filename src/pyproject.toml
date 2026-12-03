@@ -34,5 +34,8 @@ build-backend = "setuptools.build_meta"
 where = ["."]
 include = ["prokop*"]
 
+[tool.setuptools.package-data]
+prokop = ["quota/quotas.yaml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

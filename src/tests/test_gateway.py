@@ -396,7 +396,7 @@ async def _echo(session, text):
 
 def test_gateway_responds_via_run_turn():
     async def run():
-        gw = Gateway(_echo, authorizer=SenderGate(allow_all=True))
+        gw = Gateway(_echo, authorizer=SenderGate(allow_all=True), require_quota=False)
         result = await gw.handle(_make_event("привет"))
         return result
 
@@ -407,7 +407,7 @@ def test_gateway_responds_via_run_turn():
 
 def test_gateway_ignores_unauthorized():
     async def run():
-        gw = Gateway(_echo, authorizer=SenderGate())
+        gw = Gateway(_echo, authorizer=SenderGate(), require_quota=False)
         result = await gw.handle(_make_event("привет"))
         return result
 
@@ -419,7 +419,7 @@ def test_gateway_ignores_unauthorized():
 def test_gateway_pairing_for_unauthorized():
     async def run():
         gate = SenderGate(policy=UnauthorizedPolicy.PAIR)
-        gw = Gateway(_echo, authorizer=gate)
+        gw = Gateway(_echo, authorizer=gate, require_quota=False)
         result = await gw.handle(_make_event("привет"))
         return result
 
@@ -430,7 +430,7 @@ def test_gateway_pairing_for_unauthorized():
 
 def test_gateway_control_command_bypasses_guard():
     async def run():
-        gw = Gateway(_echo, authorizer=SenderGate(allow_all=True))
+        gw = Gateway(_echo, authorizer=SenderGate(allow_all=True), require_quota=False)
         result = await gw.handle(_make_event("/stop"))
         return result
 
@@ -442,7 +442,10 @@ def test_gateway_control_command_bypasses_guard():
 def test_gateway_queue_mode_queues_during_active_turn():
     async def run():
         guard = SessionGuard(mode=TurnMode.QUEUE)
-        gw = Gateway(_echo, guard=guard, authorizer=SenderGate(allow_all=True))
+        gw = Gateway(
+        _echo, guard=guard, authorizer=SenderGate(allow_all=True),
+        require_quota=False,
+    )
         guard.start("telegram:dm:100", "active")
         result = await gw.handle(_make_event("привет"))
         return result, guard
@@ -466,6 +469,7 @@ def test_gateway_reuses_agent_across_turns():
             cache=cache,
             agent_factory=factory,
             authorizer=SenderGate(allow_all=True),
+            require_quota=False,
         )
         await gw.handle(_make_event("один"))
         await gw.handle(_make_event("два"))
@@ -480,7 +484,10 @@ def test_gateway_new_control_evicts_agent():
     async def run():
         cache = AgentCache(max_size=4)
         cache.put("telegram:dm:100", _Agent())
-        gw = Gateway(_echo, cache=cache, authorizer=SenderGate(allow_all=True))
+        gw = Gateway(
+        _echo, cache=cache, authorizer=SenderGate(allow_all=True),
+        require_quota=False,
+    )
         result = await gw.handle(_make_event("/new"))
         return result, cache
 
@@ -491,7 +498,10 @@ def test_gateway_new_control_evicts_agent():
 
 def test_gateway_trims_response_to_limit():
     async def run():
-        gw = Gateway(_echo, max_response_length=5, authorizer=SenderGate(allow_all=True))
+        gw = Gateway(
+        _echo, max_response_length=5, authorizer=SenderGate(allow_all=True),
+        require_quota=False,
+    )
         result = await gw.handle(_make_event("привет"))
         return result
 
@@ -504,7 +514,7 @@ def test_gateway_masks_secret_in_response():
         async def leak(session, text):
             return "секрет sk-abcdefghijklmnopqrstuvwxyz123456"
 
-        gw = Gateway(leak, authorizer=SenderGate(allow_all=True))
+        gw = Gateway(leak, authorizer=SenderGate(allow_all=True), require_quota=False)
         result = await gw.handle(_make_event("дай ключ"))
         return result
 

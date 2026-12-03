@@ -97,3 +97,54 @@ class AgentCache:
 
     def __contains__(self, session: str) -> bool:
         return session in self._items
+
+
+class ResponseCache:
+    """LRU-кэш готовых ответов: ключ — пользователь + текст запроса.
+
+    Попадание в кэш — бонус за повтор: гейтвей возвращает ответ, не
+    открывая модельный ход, поэтому ``msg`` и ``cost`` не списываются.
+    Область кэша — пользователь: ответ по делу одного клиента не должен
+    уйти другому, даже если текст совпал дословно.
+    """
+
+    def __init__(
+        self,
+        max_size: int = 128,
+        ttl_seconds: float = 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_size = max(1, int(max_size))
+        self.ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._items: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+
+    @staticmethod
+    def key(text: str, *, user_key: str = "") -> tuple[str, str]:
+        """Ключ кэша: сначала пользователь, затем нормализованный текст."""
+        return (str(user_key or ""), " ".join((text or "").split()))
+
+    def get(self, text: str, *, user_key: str = "") -> Optional[str]:
+        key = self.key(text, user_key=user_key)
+        entry = self._items.get(key)
+        if entry is None:
+            return None
+        value, stored_at = entry
+        if self._clock() - stored_at > self.ttl_seconds:
+            del self._items[key]
+            return None
+        self._items.move_to_end(key)
+        return value
+
+    def put(self, text: str, response: str, *, user_key: str = "") -> None:
+        key = self.key(text, user_key=user_key)
+        self._items[key] = (response, self._clock())
+        self._items.move_to_end(key)
+        while len(self._items) > self.max_size:
+            self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)

@@ -39,6 +39,9 @@ class Toolset:
     description: str = ""
     tools: list[str] = field(default_factory=list)
     includes: list[str] = field(default_factory=list)
+    #: Возможности набора, не привязанные к конкретному инструменту
+    #: (например, ``heavy`` — право на тяжёлые операции).
+    capabilities: tuple[str, ...] = ()
 
 
 class ToolsetError(Exception):
@@ -87,7 +90,48 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         description="Снимки состояния и откат.",
         tools=["checkpoint"],
     ),
+    #: Набор Pro-класса. Тяжёлые операции (`heavy`) выдаются только им:
+    #: `pro_beta` — это Pro с квотой беты (`03_ПРОМОКОДЫ.md` §1), `free` —
+    #: без права на `heavy`. Список инструментов наполняется по мере
+    #: появления самих тяжёлых инструментов; право живёт в `capabilities`.
+    "pro": Toolset(
+        name="pro",
+        description="Набор Pro-класса: тяжёлые операции и полный доступ.",
+        includes=["core"],
+        capabilities=("heavy",),
+    ),
 }
+
+#: Планы Pro-класса: им доступна возможность `heavy`.
+PRO_CLASS_PLANS = ("pro_beta", "pro")
+
+#: Наборы по плану: free — только ядро, Pro-класс — набор `pro`.
+PLAN_TOOLSETS: dict[str, tuple[str, ...]] = {
+    "free": ("core",),
+    "pro_beta": ("pro",),
+    "pro": ("pro",),
+}
+
+
+def toolsets_for_plan(plan: str) -> list[str]:
+    """Наборы инструментов плана; неизвестный план — как ``free``."""
+    return list(PLAN_TOOLSETS.get(plan, ("core",)))
+
+
+def plan_capabilities(plan: str, *, table: Optional[dict[str, Toolset]] = None) -> set[str]:
+    """Возможности, которые дают наборы плана (например, ``heavy``)."""
+    active = _active_table(table)
+    result: set[str] = set()
+    for name in toolsets_for_plan(plan):
+        toolset = active.get(name)
+        if toolset is not None:
+            result.update(toolset.capabilities)
+    return result
+
+
+def allows_heavy(plan: str, *, table: Optional[dict[str, Toolset]] = None) -> bool:
+    """Разрешены ли плану тяжёлые операции."""
+    return "heavy" in plan_capabilities(plan, table=table)
 
 
 def register_toolset(toolset: Toolset, *, table: Optional[dict[str, Toolset]] = None) -> None:
