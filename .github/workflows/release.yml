@@ -1,5 +1,9 @@
 name: release
 
+# Релиз создаётся через GitHub CLI и github.token — это API GitHub.
+# На GitVerse этих возможностей нет, поэтому job включается только на GitHub
+# (`github.server_url == 'https://github.com'`); на GitVerse он пропускается,
+# а не падает. Если поле не определено — сравнение ложно, job тоже пропускается.
 on:
   push:
     tags:
@@ -10,6 +14,7 @@ permissions:
 
 jobs:
   release:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

@@ -1,19 +1,20 @@
 name: tests
 
+# Базовый контур проверки. Гоняется на всех площадках (GitVerse — главный репо,
+# GitHub — зеркало), поэтому здесь только ubuntu: у GitVerse облачный раннер
+# один — ubuntu-latest, а windows/macos job'ы там висят в waiting и красят
+# пайплайн. Полная матрица 3 ОС живёт в tests-full.yml и запускается только
+# на GitHub (guard по github.server_url).
 on:
   push:
   pull_request:
 
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # Ядро обязано быть платформенно-нейтральным: гоняем все три ОС,
-        # иначе Windows-ветки (taskkill, CREATE_NO_WINDOW, фолбэк блокировки)
-        # не покрыты вообще.
-        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - name: Checkout
