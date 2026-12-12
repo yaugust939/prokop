@@ -371,6 +371,48 @@ def test_memory_forget_all_without_profile_is_ok(tmp_path):
     assert payload["removed"] == {"jsonl": 0, "index": 0, "messages": 0}
 
 
+def test_memory_list_json_has_no_index_id(tmp_path):
+    """Служебный ``id`` индекса не протекает в CLI-вывод."""
+    import asyncio
+
+    from prokop.memory.file_provider import FileMemoryProvider
+
+    home = tmp_path / "home"
+    provider = FileMemoryProvider(home)
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "город", "value": "Москва"})
+    )
+    asyncio.run(provider.shutdown())
+
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "memory", "list"], context=ctx) == EXIT_OK
+    facts = json.loads(out(ctx))["facts"]
+    assert facts and facts[0]["key"] == "город"
+    assert "id" not in facts[0]
+    assert "superseded_by" not in facts[0]
+
+    ctx2 = make_ctx(tmp_path)
+    assert main(["--json", "memory", "search", "город"], context=ctx2) == EXIT_OK
+    records = json.loads(out(ctx2))["records"]
+    assert records and "id" not in records[0]
+
+
+def test_doctor_does_not_create_memory_index(tmp_path):
+    """doctor читает индекс только на чтение и не создаёт его при отсутствии."""
+    home = tmp_path / "home"
+    path = home / "memory" / "memory.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"kind": "fact", "key": "стек", "value": "Python"}\n', encoding="utf-8"
+    )
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "memory.db" in out(ctx)
+    assert "ещё нет" in out(ctx)
+    assert not (home / "memory" / "memory.db").exists(), "doctor не создаёт индекс"
+
+
 def test_memory_forget_requires_key_or_all(tmp_path):
     """Без ключа и без --all — ошибка использования, а не разрушающее действие."""
     ctx = make_ctx(tmp_path)

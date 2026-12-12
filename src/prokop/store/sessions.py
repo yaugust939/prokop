@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import shutil
 import sqlite3
 import uuid
@@ -20,12 +22,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from prokop import paths
 from prokop.logging_setup import get_logger
 from prokop.timeutil import utcnow
 
 log = get_logger("store.sessions")
 
-DB_FILENAME = "state.db"
+DB_FILENAME = paths.DATABASE_NAME
 
 #: Имя прежней базы профиля (источник разовой миграции, не удаляется).
 LEGACY_DB_FILENAME = "sessions.db"
@@ -104,22 +107,40 @@ CREATE TABLE IF NOT EXISTS leases (
 """
 
 
+def _is_usable_db(path: Path) -> bool:
+    """Есть ли по пути читаемая база SQLite (пустой/битый файл — не база)."""
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute("PRAGMA schema_version").fetchone()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return False
+    return True
+
+
 def migrate_legacy_db(home: Path, db_name: str = DB_FILENAME) -> bool:
     """Скопировать ``sessions.db`` профиля в ``state.db``, один раз.
 
-    Миграция неразрушающая:
+    Миграция неразрушающая и атомарная:
 
-    - выполняется только когда нового файла ещё нет, а прежний есть;
+    - выполняется только когда нового файла нет (или он пустой/битый), а
+      прежний есть — иначе недописанный ``state.db`` навсегда закрыл бы путь
+      к данным пользователя;
+    - копия кладётся в ``state.db.tmp`` и подменяет цель ``os.replace``:
+      падение на любом шаге не оставляет частичный ``state.db``;
     - источник остаётся на месте (откат — удалить ``state.db``);
-    - повторный вызов ничего не делает, поэтому ``state.db`` никогда
-      не перезаписывается данными источника.
+    - повторный вызов ничего не делает.
 
     Возвращает ``True``, если копия создана этим вызовом.
     """
     home = Path(home)
     target = home / db_name
     legacy = home / LEGACY_DB_FILENAME
-    if target == legacy or target.exists() or not legacy.exists():
+    if target == legacy or not legacy.exists() or _is_usable_db(target):
         return False
     wal = legacy.with_name(legacy.name + "-wal")
     if wal.exists() and wal.stat().st_size > 0:
@@ -127,10 +148,16 @@ def migrate_legacy_db(home: Path, db_name: str = DB_FILENAME) -> bool:
             "%s содержит незафиксированный WAL: копия может не включать последние записи",
             legacy.name,
         )
+    tmp = target.with_name(target.name + ".tmp")
     try:
-        shutil.copyfile(legacy, target)
+        home.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(legacy, tmp)
+        os.replace(tmp, target)
     except OSError as exc:
         log.warning("Миграция %s не удалась: %s", legacy.name, exc)
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
         return False
     log.info("%s → %s: копия создана, источник сохранён", legacy, target)
     return True

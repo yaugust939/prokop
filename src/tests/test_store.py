@@ -156,3 +156,47 @@ def test_state_db_schema_version(home):
     finally:
         second.close()
 
+
+def test_migration_is_atomic_on_copy_failure(home, monkeypatch):
+    """Сбой копирования не оставляет частичный ``state.db`` и ``*.tmp``."""
+    home.mkdir(parents=True, exist_ok=True)
+    legacy = SessionStore(home, db_name=LEGACY_DB_FILENAME)
+    legacy.create_session(model="legacy-model")
+    legacy.close()
+
+    def broken_copy(*args, **kwargs):
+        raise OSError("диск недоступен")
+
+    monkeypatch.setattr("prokop.store.sessions.shutil.copyfile", broken_copy)
+    assert migrate_legacy_db(home) is False
+    assert not (home / "state.db").exists(), "частичная копия не должна появляться"
+    assert list(home.glob("*.tmp")) == []
+
+
+def test_migration_replaces_empty_or_broken_state_db(home):
+    """Пустой или битый ``state.db`` считается отсутствующим и заменяется копией."""
+    home.mkdir(parents=True, exist_ok=True)
+    legacy = SessionStore(home, db_name=LEGACY_DB_FILENAME)
+    sid = legacy.create_session(model="legacy-model")
+    legacy.close()
+
+    # Пустой файл — как после прерванного копирования.
+    (home / "state.db").write_bytes(b"")
+    store = SessionStore(home)
+    try:
+        assert store.get_session(sid)["model"] == "legacy-model"
+    finally:
+        store.close()
+    assert list(home.glob("*.tmp")) == []
+
+    # Битый файл — тоже не преграда данным пользователя.
+    (home / "state.db").unlink()
+    (home / "state.db").write_bytes(b"not a sqlite database")
+    assert migrate_legacy_db(home) is True
+    store = SessionStore(home)
+    try:
+        assert store.get_session(sid)["model"] == "legacy-model"
+    finally:
+        store.close()
+    assert list(home.glob("*.tmp")) == []
+

@@ -70,6 +70,16 @@ def resolve_database_path(profile: str | None = None) -> Path:
     return resolve_home(profile) / DATABASE_NAME
 
 
+def database_path(home: Path | str) -> Path:
+    """Путь к базе состояния в конкретном домашнем каталоге профиля.
+
+    Единственная точка, где имя базы соединяется с каталогом: профиль может
+    быть передан и именем (:func:`resolve_database_path`), и готовым каталогом
+    (CLI-контекст, тесты) — имя файла в обоих случаях одно.
+    """
+    return Path(home) / DATABASE_NAME
+
+
 def resolve_memory_index_path(profile: str | None = None) -> Path:
     """Возвращает путь к индексу памяти профиля (``<дом>/memory/memory.db``)."""
     return resolve_home(profile) / MEMORY_DIR / MEMORY_INDEX_NAME

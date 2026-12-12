@@ -42,8 +42,7 @@ from prokop.memory.factory import (
 from prokop.memory.file_provider import FileMemoryProvider
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
-from prokop.memory.store import MemoryStore
-from prokop.paths import DATABASE_NAME
+from prokop.paths import database_path
 from prokop.providers.registry import ProviderRegistry
 from prokop.security.audit import DEFAULT_TAIL, AuditLog
 from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
@@ -69,11 +68,6 @@ SKILLS_DIR = "skills"
 _EXIT_WORDS = frozenset({"exit", "quit", ":q", ":quit"})
 
 log = get_logger("cli.commands")
-
-
-def database_path(home: Path) -> Path:
-    """Путь к базе состояния профиля (``state.db``), без угадывания имени."""
-    return Path(home) / DATABASE_NAME
 
 
 class CliError(Exception):
@@ -386,7 +380,11 @@ def _database_check(home: Path) -> tuple[bool, str]:
 
 
 def _memory_index_detail(provider: FileMemoryProvider) -> str:
-    """Строка о режиме и индексе памяти для ``doctor``."""
+    """Строка о режиме и индексе памяти для ``doctor``.
+
+    Индекс читается только на чтение (``SELECT``/``PRAGMA``): проверка
+    окружения не должна создавать таблицы и менять базу.
+    """
     if provider.retrieval != "index":
         return "режим legacy (индекс не используется)"
     path = provider.index_path
@@ -397,13 +395,19 @@ def _memory_index_detail(provider: FileMemoryProvider) -> str:
     except OSError:
         return f"{path.name}: размер недоступен"
     try:
-        with MemoryStore(path) as store:
-            counts = store.counts()
+        conn = sqlite3.connect(str(path))
+        try:
+            records = int(
+                conn.execute("SELECT COUNT(*) FROM memory_records").fetchone()[0]
+            )
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            conn.close()
     except sqlite3.Error as exc:
         return f"{path.name}: не читается ({exc})"
     return (
-        f"{path.name} ({size} Б, {counts['records']} записей, "
-        f"schema_version={counts['schema_version']}, режим index)"
+        f"{path.name} ({size} Б, {records} записей, "
+        f"schema_version={version}, режим index)"
     )
 
 
