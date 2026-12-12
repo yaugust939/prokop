@@ -29,6 +29,7 @@ from prokop.memory.file_provider import (
 )
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import BuiltinMemoryProvider
+from prokop.memory.store import JSONL_WATERMARK_KEY, MemoryStore
 
 
 def run(coro: Any) -> Any:
@@ -728,6 +729,39 @@ def test_forget_keeps_other_records(tmp_path):
     save(provider, "b", "2")
     provider.forget("a")
     assert [f["key"] for f in provider.facts()] == ["b"]
+
+
+def test_forget_report_uses_custom_filename(tmp_path):
+    """Нестандартное имя файла памяти забывается, отчёт не врёт."""
+    provider = make_provider(tmp_path, filename="custom.jsonl")
+    save(provider, "город", "Москва")
+
+    report = provider.forget_report("город")
+
+    assert report.jsonl == 1, "jsonl по фактическому пути"
+    assert report.index == 1, "индекс по фактическому пути"
+    assert provider.facts() == []
+    assert provider.path.name == "custom.jsonl"
+    assert provider.path.exists() and provider.path.read_text(encoding="utf-8") == ""
+
+    with MemoryStore(provider.index_path) as store:
+        assert store.counts()["records"] == 0
+
+
+def test_forget_updates_index_watermark(tmp_path):
+    """После забывания watermark соответствует файлу: лишней пересборки нет."""
+    provider = make_provider(tmp_path)
+    save(provider, "город", "Москва")
+    provider.forget("город")
+
+    store = provider._index()
+    try:
+        assert store is not None
+        assert store.get_meta(JSONL_WATERMARK_KEY) == provider._file_stats()
+        assert store.counts()["records"] == 0
+    finally:
+        provider._close_store()
+
 
 
 # --- CLI ------------------------------------------------------------------

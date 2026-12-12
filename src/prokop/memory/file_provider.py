@@ -339,11 +339,22 @@ class FileMemoryProvider(MemoryProvider):
         return self.forget_report(key, all=all).total > 0
 
     def forget_report(self, key: str, *, all: bool = False) -> ForgetReport:
-        """Полное забывание через :func:`prokop.memory.resolver.forget`."""
-        report = forget_memory(self.home, key, all=all)
+        """Полное забывание через :func:`prokop.memory.resolver.forget`.
+
+        Пути передаются фактические: провайдер может работать с нестандартным
+        именем файла памяти или расположением индекса.
+        """
+        report = forget_memory(
+            self.home,
+            key,
+            all=all,
+            jsonl=self.path,
+            index_db=self.index_path,
+        )
         # Индекс пересобран резолвером в отдельном соединении: закрываем своё,
-        # чтобы следующий доступ открыл его заново и синхронизировался с файлом.
+        # ставим watermark по факту — следующий доступ не будет пересобирать.
         self._close_store()
+        self._sync_watermark()
         return report
 
     # ── индекс ────────────────────────────────────────────────────
@@ -409,6 +420,24 @@ class FileMemoryProvider(MemoryProvider):
             return
         with contextlib.suppress(sqlite3.Error):
             store.set_meta(JSONL_WATERMARK_KEY, "")
+
+    def _sync_watermark(self) -> None:
+        """Поставить watermark по текущему файлу (после внешней пересборки).
+
+        Резолвер пересобирает индекс в своём соединении и файл не меняет,
+        поэтому watermark можно выставить сразу — без лишней пересборки при
+        следующем доступе.
+        """
+        if self.retrieval != "index" or self._index_broken:
+            return
+        stats = self._file_stats()
+        if stats is None or not self.index_path.exists():
+            return
+        try:
+            with MemoryStore(self.index_path) as store:
+                store.set_meta(JSONL_WATERMARK_KEY, stats)
+        except sqlite3.Error as exc:
+            log.warning("Watermark индекса не обновлён: %s", exc)
 
     def _file_stats(self) -> Optional[str]:
         """Отпечаток JSONL для watermark: размер и ``mtime_ns``."""

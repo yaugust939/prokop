@@ -61,10 +61,26 @@ MIN_TERM_LENGTH = 3
 #: Сколько термов запроса попадает в OR-запрос (ограничение стоимости).
 MAX_QUERY_TERMS = 12
 
+#: Минимальная длина основы: короче не отсекаем окончания, чтобы не склеить слова.
+MIN_STEM_LENGTH = 3
+
 #: Ключ метаданных с отпечатком JSONL: ``(размер, mtime_ns)``.
 JSONL_WATERMARK_KEY = "jsonl_watermark"
 
+#: Русские окончания для грубой основы: длинные раньше коротких.
+#: Без словарей: этого достаточно, чтобы «договор»/«договором» и
+#: «отопление»/«отопления» сошлись, а «город»/«городская» и
+#: «дом»/«домашний» — нет. Двухбуквенные «-ие/-ые/-ая» не отсекаем: они
+#: расходятся с падежными «-е/-я» у той же лексемы.
+_ENDINGS = (
+    "ыми", "ими", "ами", "ями", "ого", "его", "ому", "ему",
+    "ей", "ой", "ый", "ий", "ов", "ев", "ам", "ям", "ах", "ях",
+    "ом", "ем", "ую", "юю",
+    "а", "я", "ы", "и", "у", "ю", "е", "о", "ь",
+)
+
 _FTS_TERM_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory_records (
@@ -133,22 +149,68 @@ def _parse_line(text: str) -> Optional[dict[str, Any]]:
     return data
 
 
-def or_query(text: str) -> str:
-    """Широкий запрос FTS5: любой терм (OR), каждое слово — литеральная фраза.
+def fold(text: Any) -> str:
+    """Нормализация сравнения памяти: нижний регистр и ``ё`` → ``е``."""
+    return str(text or "").lower().replace("ё", "е")
 
-    Неявный AND (:func:`prokop.store.search.sanitize_query`) годится для
-    короткого запроса, но естественная фраза («какие условия договора») под
-    него не подходит: в одной записи памяти редко есть все слова сразу, и
-    кандидатов не остаётся. Поэтому память ищет по любому терму, а точность
-    обеспечивает ранжирование (:mod:`prokop.memory.retrieval`).
-    """
-    terms = [
-        term
-        for term in _FTS_TERM_RE.findall(str(text or "").lower())
-        if len(term) >= MIN_TERM_LENGTH
+
+def tokens_of(text: Any, *, min_length: int = 1) -> list[str]:
+    """Слова текста после :func:`fold` (порядок сохраняется)."""
+    return [
+        token
+        for token in _FTS_TERM_RE.findall(fold(text))
+        if len(token) >= min_length
     ]
-    unique = list(dict.fromkeys(terms))[:MAX_QUERY_TERMS]
-    return " OR ".join(f'"{term}"' for term in unique)
+
+
+def lexeme(token: str) -> str:
+    """Грубая основа слова: отсечение частых русских окончаний без словарей.
+
+    Даёт совпадение словоформ («договор»/«договором» → ``договор``,
+    «смета»/«сметой» → ``смет``) и при этом не склеивает разные слова
+    («город» ≠ «городская», «дом» ≠ «домашний», «потолок» ≠ «ок»).
+    Единая основа для поиска кандидатов и для ранжирования.
+    """
+    word = fold(token)
+    for ending in _ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= MIN_STEM_LENGTH:
+            return word[: -len(ending)]
+    return word
+
+
+def or_query(text: str) -> str:
+    """Широкий запрос FTS5: OR по основам слов, каждая — префиксный поиск.
+
+    Запрос и запись редко совпадают словоформой («поставка» в запросе —
+    «поставки» в памяти), а подстрочный поиск тут не спасает: слово запроса
+    длиннее записи. Поэтому каждое слово сводится к основе (:func:`lexeme`) и
+    ищется как префикс — ``"поставк"*`` найдёт «поставка», «поставки»,
+    «поставку». Термы короче :data:`MIN_TERM_LENGTH` и число термов ограничены;
+    точность обеспечивает ранжирование (:mod:`prokop.memory.retrieval`).
+    """
+    stems = list(
+        dict.fromkeys(
+            lexeme(term) for term in tokens_of(text, min_length=MIN_TERM_LENGTH)
+        )
+    )
+    return " OR ".join(f'"{stem}"*' for stem in stems[:MAX_QUERY_TERMS])
+
+
+def _interleave(*groups: list[int]) -> list[int]:
+    """Честное объединение ids из нескольких индексов: по одному из каждого."""
+    seen: set[int] = set()
+    merged: list[int] = []
+    for position in range(max((len(group) for group in groups), default=0)):
+        for group in groups:
+            if position >= len(group):
+                continue
+            record_id = group[position]
+            if record_id in seen:
+                continue
+            seen.add(record_id)
+            merged.append(record_id)
+    return merged
+
 
 
 class MemoryStore:
@@ -352,16 +414,23 @@ class MemoryStore:
         return self._insert(record, source_line=source_line)
 
     def _index_record(self, record_id: int, key_display: str, value: str) -> None:
-        """Записать строку в FTS-индексы с ``rowid == memory_records.id``."""
+        """Записать строку в FTS-индексы с ``rowid == memory_records.id``.
+
+        В индекс идёт нормализованный текст (:func:`fold`: ``ё`` → ``е``),
+        чтобы запрос «елка» находил «ёлка», а выдача берётся из базовой
+        таблицы — исходное написание не теряется.
+        """
+        index_key = fold(key_display)
+        index_value = fold(value)
         if self.fts_enabled:
             self._conn.execute(
                 "INSERT INTO memory_fts(rowid, key_display, value) VALUES (?, ?, ?)",
-                (record_id, key_display, value),
+                (record_id, index_key, index_value),
             )
         if self.fts_trigram:
             self._conn.execute(
                 "INSERT INTO memory_fts_tri(rowid, key_display, value) VALUES (?, ?, ?)",
-                (record_id, key_display, value),
+                (record_id, index_key, index_value),
             )
 
     # ── дедупликация ─────────────────────────────────────────────
@@ -400,11 +469,16 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Записи, совпавшие с запросом по FTS (обычный + триграммный индекс).
 
-        Отбор широкий — по любому терму запроса (:func:`or_query`), иначе
-        естественная фраза пользователя не давала бы кандидатов. Возвращаются и
-        устаревшие значения (``superseded_by``) — отбор актуальных оставлен
-        вызывающему (:meth:`iter_active`). Пустой запрос — свежие актуальные
-        записи.
+        Отбор широкий: OR по основам слов с префиксным поиском
+        (:func:`or_query`), поэтому словоформа запроса находит запись, даже
+        если она длиннее слова запроса («поставка» → «поставки»). Результаты
+        обоих индексов объединяются по очереди, без потери триграммных
+        совпадений. Пришедшие записи помечаются ``fts_hit = True`` — это
+        слагаемое оценки в :func:`prokop.memory.retrieval.score`.
+
+        Возвращаются и устаревшие значения (``superseded_by``) — отбор
+        актуальных оставлен вызывающему (:meth:`iter_active`). Пустой запрос —
+        свежие актуальные записи (без признака FTS).
         """
         text = (query or "").strip()
         if not text:
@@ -413,11 +487,9 @@ class MemoryStore:
         wanted = max(int(limit), 0)
         if not fts or not wanted:
             return []
-        ids = self._fts_ids("memory_fts", fts, wanted)
-        for extra in self._fts_ids("memory_fts_tri", fts, wanted):
-            if extra not in ids:
-                ids.append(extra)
-        return self._fetch(ids[:wanted])
+        main_ids = self._fts_ids("memory_fts", fts, wanted)
+        trigram_ids = self._fts_ids("memory_fts_tri", fts, wanted)
+        return self._fetch(_interleave(main_ids, trigram_ids)[:wanted], fts_hit=True)
 
     def iter_active(self, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
         """Актуальные записи (без устаревших и истёкших), свежие первыми."""
@@ -448,7 +520,8 @@ class MemoryStore:
             return []
         return [int(row[0]) for row in rows]
 
-    def _fetch(self, ids: list[int]) -> list[dict[str, Any]]:
+    def _fetch(self, ids: list[int], *, fts_hit: bool = False) -> list[dict[str, Any]]:
+        """Записи по ids в заданном порядке; ``fts_hit`` — признак источника."""
         if not ids:
             return []
         placeholders = ", ".join("?" for _ in ids)
@@ -456,7 +529,14 @@ class MemoryStore:
             f"SELECT * FROM memory_records WHERE id IN ({placeholders})", ids
         ).fetchall()
         by_id = {int(row["id"]): dict(row) for row in rows}
-        return [by_id[record_id] for record_id in ids if record_id in by_id]
+        found: list[dict[str, Any]] = []
+        for record_id in ids:
+            row = by_id.get(record_id)
+            if row is None:
+                continue
+            row["fts_hit"] = bool(fts_hit)
+            found.append(row)
+        return found
 
     # ── удаление ─────────────────────────────────────────────────
 

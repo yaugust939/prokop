@@ -55,11 +55,12 @@ MESSAGES = [
 ]
 
 
-def write_memory(home: Path) -> Path:
+def write_memory(home: Path, records: list[dict] | None = None) -> Path:
     path = home / "memory" / "memory.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
+    lines = MEMORY_LINES if records is None else records
     path.write_text(
-        "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in MEMORY_LINES),
+        "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines),
         encoding="utf-8",
     )
     return path
@@ -242,8 +243,7 @@ def test_forget_all_clears_everything(home_with_stores):
     assert message_count(state_db) == len(MESSAGES)
 
     backup = home / "memory" / "memory.jsonl.bak"
-    assert backup.exists()
-    assert len([line for line in backup.read_text(encoding="utf-8").splitlines() if line]) == 4
+    assert not backup.exists(), "полное забывание не оставляет копию открытым текстом"
 
     # Повтор после полной очистки — нули.
     again = forget(home, "", all=True)
@@ -254,3 +254,131 @@ def test_forget_empty_key_without_all_is_noop(home_with_stores):
     home = home_with_stores
     assert forget(home, "   ").total == 0
     assert len(read_memory(home)) == 4
+
+
+def test_forget_short_key_does_not_remove_unrelated_words(home):
+    """Короткий ключ не цепляет слова, где он только подстрока."""
+    write_memory(
+        home,
+        [
+            {
+                "at": "2026-12-01T10:00:00",
+                "kind": "fact",
+                "key": "дом",
+                "value": "адрес дома",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:01:00",
+                "kind": "fact",
+                "key": "окно",
+                "value": "окно на кухне",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:02:00",
+                "kind": "turn",
+                "value": "запрос: домашка | ответ: проверена",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:03:00",
+                "kind": "turn",
+                "value": "запрос: потолок | ответ: покрашен",
+                "session": "s1",
+            },
+        ]
+    )
+
+    assert forget(home, "ок").total == 0, "«ок» не должен трогать «потолок»"
+    assert forget(home, "дом").jsonl == 1, "уходит только факт с ключом «дом»"
+
+    values = [line["value"] for line in read_memory(home)]
+    assert "запрос: домашка | ответ: проверена" in values
+    assert "запрос: потолок | ответ: покрашен" in values
+
+
+def test_forget_matches_word_forms_but_not_other_words(home):
+    """Дайджест с другой словоформой того же слова удаляется, соседние — нет."""
+    write_memory(
+        home,
+        [
+            {
+                "at": "2026-12-01T10:00:00",
+                "kind": "turn",
+                "value": "запрос: что с договором | ответ: подписан",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:01:00",
+                "kind": "turn",
+                "value": "запрос: город | ответ: Тверь",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:02:00",
+                "kind": "turn",
+                "value": "запрос: городская свалка | ответ: закрыта",
+                "session": "s1",
+            },
+        ]
+    )
+
+    assert forget(home, "договор").jsonl == 1
+    assert forget(home, "город").jsonl == 1, "«город» не трогает «городская»"
+
+    values = [line["value"] for line in read_memory(home)]
+    assert values == ["запрос: городская свалка | ответ: закрыта"]
+
+
+def test_forget_ignores_yo_vs_e(home):
+    """``ё`` и ``е`` не различаются: forget("елка") удаляет запись про «ёлку»."""
+    write_memory(
+        home,
+        [
+            {
+                "at": "2026-12-01T10:00:00",
+                "kind": "fact",
+                "key": "ёлка",
+                "value": "нарядили",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:01:00",
+                "kind": "turn",
+                "value": "запрос: ёлки | ответ: стоят",
+                "session": "s1",
+            },
+        ]
+    )
+
+    report = forget(home, "елка")
+    assert report.jsonl == 2
+    assert read_memory(home) == []
+
+
+def test_forget_uses_given_paths_and_index(home):
+    """Нестандартные пути JSONL/индекса учитываются, а не угадываются."""
+    from prokop.memory.store import MemoryStore
+
+    jsonl = home / "memory" / "custom.jsonl"
+    index_db = home / "memory" / "custom-index.db"
+    jsonl.parent.mkdir(parents=True)
+    jsonl.write_text(
+        json.dumps(
+            {"at": "2026-12-01T10:00:00", "kind": "fact", "key": "город", "value": "Тверь"},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with MemoryStore(index_db) as store:
+        store.migrate_jsonl(jsonl)
+        assert store.counts()["records"] == 1
+
+    report = forget(home, "город", jsonl=jsonl, index_db=index_db)
+    assert (report.jsonl, report.index) == (1, 1)
+    assert jsonl.read_text(encoding="utf-8").strip() == ""
+    with MemoryStore(index_db) as store:
+        assert store.counts()["records"] == 0
+

@@ -18,7 +18,6 @@ JSONL-фолбэк; отбор — здесь: оценка записи скл�
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
@@ -26,14 +25,12 @@ from typing import Any, Iterable, Mapping, Optional
 from prokop.logging_setup import get_logger
 from prokop.memory.provider import render_parts
 from prokop.memory.resolver import Record, digest_fingerprint, parse_timestamp
+from prokop.memory.store import lexeme, tokens_of
 
 log = get_logger("memory.retrieval")
 
 #: Минимальная длина токена, учитываемого при подборе (как в file_provider).
 MIN_TOKEN_LENGTH = 3
-
-#: Длина основы для сравнения словоформ: «договор»/«договора»/«договором».
-STEM_LENGTH = 4
 
 #: Вес признака «запись пришла из FTS».
 FTS_HIT_WEIGHT = 1.0
@@ -50,8 +47,6 @@ RECENCY_WEIGHT = 0.1
 #: Допустимые режимы отбора: ``legacy`` — гибрид выключен вызывающим слоем.
 MODES = ("index", "legacy")
 
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-
 #: Метка времени-заглушки: записи без ``at`` считаются самыми старыми.
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -67,22 +62,13 @@ class RetrievalConfig:
 
 
 def tokens(text: Any) -> set[str]:
-    """Токены текста: регистр не учитывается, кириллица поддерживается."""
-    return {
-        token
-        for token in _TOKEN_RE.findall(str(text or "").lower())
-        if len(token) >= MIN_TOKEN_LENGTH
-    }
+    """Токены текста: нижний регистр, ``ё`` → ``е``, кириллица поддерживается."""
+    return set(tokens_of(text, min_length=MIN_TOKEN_LENGTH))
 
 
 def stems(text: Any) -> set[str]:
     """Основы токенов текста — для устойчивости к русской морфологии."""
-    return {_stem(token) for token in tokens(text)}
-
-
-def _stem(token: str) -> str:
-    """Грубая основа: первые :data:`STEM_LENGTH` символа (без словарей)."""
-    return token[:STEM_LENGTH]
+    return {lexeme(token) for token in tokens(text)}
 
 
 def overlap_ratio(query_stems: set[str], text: str) -> float:
@@ -131,7 +117,7 @@ def rank(
     if not query_tokens:
         return [(0.0, record) for record in _recent_facts(records, limit)]
 
-    query_stems = {_stem(token) for token in query_tokens}
+    query_stems = {lexeme(token) for token in query_tokens}
     weights = _recency_weights(records)
 
     scored: dict[tuple[str, str], tuple[float, float, Record]] = {}

@@ -25,6 +25,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,7 +34,7 @@ from typing import Any, Iterable, Mapping, Optional
 from prokop.logging_setup import get_logger
 from prokop.memory.provider import normalize_key, one_line
 from prokop.memory.store import DB_FILENAME as INDEX_FILENAME
-from prokop.memory.store import FACT_KIND, MemoryStore
+from prokop.memory.store import FACT_KIND, MemoryStore, fold, lexeme, tokens_of
 from prokop.paths import DATABASE_NAME, MEMORY_DIR
 from prokop.store.search import sanitize_query
 from prokop.timeutil import utcnow
@@ -93,7 +94,11 @@ class Record:
         )
 
     def as_mapping(self) -> dict[str, Any]:
-        """Обратное представление: словарь в формате JSONL (без пустых полей)."""
+        """Обратное представление: словарь в формате JSONL.
+
+        Без служебных полей индекса (``id``, ``superseded_by``): они нужны
+        только внутри хранилища и не попадают в CLI/инструменты.
+        """
         data: dict[str, Any] = {"kind": self.kind, "value": self.value}
         if self.key_display:
             data["key"] = self.key_display
@@ -103,10 +108,6 @@ class Record:
             data["at"] = self.at
         if self.expires_at:
             data["expires_at"] = self.expires_at
-        if self.superseded_by is not None:
-            data["superseded_by"] = self.superseded_by
-        if self.id is not None:
-            data["id"] = self.id
         return data
 
 
@@ -229,27 +230,42 @@ def forget(
     *,
     all: bool = False,
     sessions_db: Path | str | None = None,
+    jsonl: Path | str | None = None,
+    index_db: Path | str | None = None,
 ) -> ForgetReport:
     """Забыть ключ в трёх хранилищах профиля (или всё при ``all=True``).
 
-    Удаляются: факты с этим ключом **и** дайджесты, содержащие фразу ключа
-    (после нормализации); совпадающие строки ``messages_fts``/``_tri`` в
-    ``state.db``. Перед первой перезаписью JSONL рядом кладётся одноразовая
-    ``.bak`` (решение D8: повторные перезаписи её не затирают). Текст сообщений
-    (``messages.content``) не меняется.
+    Удаляются: факты с этим ключом **и** дайджесты, в которых есть то же слово
+    (по основе, а не по подстроке: ``город`` не тронет «городская», ``дом`` —
+    «домашний»); совпадающие строки ``messages_fts``/``_tri`` в ``state.db``.
+    Вхождения слова в другие факты не трогаются — это уровень «следов» W2.
+
+    Перед перезаписью JSONL рядом кладётся одноразовая ``.bak`` (решение D8:
+    повторные перезаписи её не затирают) — страховка для ``forget(key)``.
+    ``all=True`` — полное стирание: ``.bak`` удаляется, чтобы забытое не
+    оставалось открытым текстом. Текст сообщений (``messages.content``) не
+    меняется: надгробия — W4.
+
+    ``jsonl``/``index_db``/``sessions_db`` передаёт вызывающий, знающий
+    фактические пути профиля (нестандартное имя файла памяти и т. п.).
     """
     home = Path(home)
-    wanted = normalize_key(key)
+    wanted = fold(normalize_key(key))
     everything = bool(all)
-    jsonl = home / MEMORY_DIR / MEMORY_FILENAME
+    jsonl_path = Path(jsonl) if jsonl else home / MEMORY_DIR / MEMORY_FILENAME
+    index_path = Path(index_db) if index_db else home / MEMORY_DIR / INDEX_FILENAME
     state_db = Path(sessions_db) if sessions_db else home / DATABASE_NAME
 
     if not everything and not wanted:
         return ForgetReport(key=str(key or ""), all=everything)
 
-    jsonl_removed = _forget_jsonl(jsonl, wanted, everything)
-    index_removed = _sync_index(home, jsonl)
-    messages_removed = _forget_messages(state_db, wanted, everything)
+    jsonl_removed = _forget_jsonl(jsonl_path, wanted, everything)
+    if everything:
+        _drop_backup(jsonl_path)
+    index_removed = _sync_index(index_path, jsonl_path)
+    messages_removed = _forget_messages(
+        state_db, _messages_query(key, wanted), everything
+    )
 
     report = ForgetReport(
         key=str(key or ""),
@@ -278,20 +294,36 @@ def _forget_jsonl(path: Path, wanted: str, everything: bool) -> int:
     removed = len(records) - len(kept)
     if not removed:
         return 0
-    if not _rewrite_jsonl(path, kept):
-        return 0
     if broken:
-        log.info("При перезаписи памяти пропущено нечитаемых строк: %s", broken)
+        log.warning(
+            "В %s нечитаемых строк: %s — они сохраняются в %s и не переносятся",
+            path.name,
+            broken,
+            path.name + BACKUP_SUFFIX,
+        )
+    if not _rewrite_jsonl(path, kept, keep_backup=not everything, force_backup=broken > 0):
+        return 0
     return removed
 
 
 def _matches(record: Mapping[str, Any], wanted: str) -> bool:
-    """Совпадает ли запись с ключом: факт — по ключу, дайджест — по тексту."""
+    """Совпадает ли запись с ключом.
+
+    Факт — по нормализованному ключу (``ё``/``е`` не различаются). Дайджест —
+    по **основам слов**: «договор» находит «договором», но «город» не находит
+    «городская», а «дом» — «домашний» (иначе короткий ключ удалял лишнее).
+    """
     raw_key = record.get("key")
     kind = str(record.get("kind") or (FACT_KIND if raw_key else ""))
     if kind == FACT_KIND:
-        return normalize_key(raw_key) == wanted
-    return wanted in normalize_key(record.get("value"))
+        return fold(normalize_key(raw_key)) == wanted
+    wanted_stems = {lexeme(token) for token in tokens_of(wanted)}
+    if not wanted_stems:
+        return False
+    value_stems = {
+        lexeme(token) for token in tokens_of(record.get("value"), min_length=1)
+    }
+    return wanted_stems <= value_stems
 
 
 def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -319,24 +351,45 @@ def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
     return records, broken
 
 
-def _rewrite_jsonl(path: Path, records: list[dict[str, Any]]) -> bool:
+def _replace(tmp_name: str, target: Path, *, attempts: int = 3) -> None:
+    """Подменить файл атомарно; на Windows дескриптор бывает занят мгновение."""
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp_name, target)
+            return
+        except OSError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05)
+
+
+def _rewrite_jsonl(
+    path: Path,
+    records: list[dict[str, Any]],
+    *,
+    keep_backup: bool = True,
+    force_backup: bool = False,
+) -> bool:
     """Атомарно перезаписать JSONL, оставив ``.bak`` с прежним содержимым.
 
     Копия одноразовая (как в ``file_provider`` и в решении D8): первая же
     перезапись в профиле сохраняет исходный файл, повторные её не затирают —
     поэтому точкой восстановления остаётся самое раннее состояние.
+    ``keep_backup=False`` — полное стирание без копии (``forget --all``);
+    ``force_backup=True`` — обновить копию, потому что в файле есть нечитаемые
+    строки и иначе они бы пропали без следа.
     """
     backup = path.with_name(path.name + BACKUP_SUFFIX)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not backup.exists():
+        if keep_backup and (force_backup or not backup.exists()):
             shutil.copyfile(path, backup)
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 for record in records:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-            os.replace(tmp_name, path)
+            _replace(tmp_name, path)
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
@@ -346,13 +399,22 @@ def _rewrite_jsonl(path: Path, records: list[dict[str, Any]]) -> bool:
     return True
 
 
-def _sync_index(home: Path, jsonl: Path) -> int:
+def _drop_backup(path: Path) -> None:
+    """Удалить одноразовую копию: при полном забывании она хранит стёртое."""
+    backup = path.with_name(path.name + BACKUP_SUFFIX)
+    try:
+        if backup.exists():
+            backup.unlink()
+    except OSError as exc:
+        log.warning("Резервная копия не удалена: %s", exc)
+
+
+def _sync_index(db_path: Path, jsonl: Path) -> int:
     """Пересобрать индекс памяти из JSONL; возвращает число ушедших записей.
 
     Индекс производный: после правки файла он собирается заново, поэтому база
     и оба FTS гарантированно совпадают с источником истины.
     """
-    db_path = home / MEMORY_DIR / INDEX_FILENAME
     if not db_path.exists():
         return 0
     try:
@@ -374,7 +436,17 @@ def _sync_index(home: Path, jsonl: Path) -> int:
         store.close()
 
 
-def _forget_messages(db_path: Path, wanted: str, everything: bool) -> int:
+def _messages_query(key: str, wanted: str) -> str:
+    """FTS-запрос по сообщениям: нормализованная фраза и вариант с ``ё``.
+
+    ``ё`` и ``е`` в FTS5 — разные буквы, поэтому оба варианта идут через OR:
+    ключ «ёлка» находит и «елку», и «ёлку».
+    """
+    variants = [sanitize_query(wanted), sanitize_query(normalize_key(key))]
+    return " OR ".join(dict.fromkeys(variant for variant in variants if variant))
+
+
+def _forget_messages(db_path: Path, fts_query: str, everything: bool) -> int:
     """Убрать совпадающие строки из ``messages_fts`` и ``_tri`` в ``state.db``.
 
     Совпадение определяется по объединению обоих индексов: обычный токенизатор
@@ -382,6 +454,8 @@ def _forget_messages(db_path: Path, wanted: str, everything: bool) -> int:
     «договором»). Иначе в одном из индексов остался бы след забытого ключа.
     """
     if not db_path.exists():
+        return 0
+    if not everything and not fts_query:
         return 0
     try:
         conn = sqlite3.connect(str(db_path))
@@ -406,9 +480,6 @@ def _forget_messages(db_path: Path, wanted: str, everything: bool) -> int:
             conn.commit()
             return removed
 
-        fts_query = sanitize_query(wanted)
-        if not fts_query:
-            return 0
         ids: set[int] = set()
         for table in present:
             ids.update(

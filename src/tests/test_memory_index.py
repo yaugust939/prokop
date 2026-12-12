@@ -184,7 +184,39 @@ def test_trigram_matches_word_forms(index, tmp_path):
     hits = index.candidates("договор")
     assert len(hits) == 1, hits
     assert hits[0]["key_display"] == "условия договора"
-    assert index.candidates("договором") == [], "словоформы вне текста не находятся"
+    assert index.candidates("электрика") == [], "слова вне записи не находятся"
+
+
+def test_candidates_find_longer_word_forms(index, tmp_path):
+    """Слово запроса длиннее слова в записи: основа + префикс находят запись."""
+    path = write_jsonl(
+        tmp_path / "memory.jsonl",
+        [
+            fact("логистика", "график поставки на неделю"),
+            fact("деньги", "оплату подтвердил заказчик"),
+            fact("проект-см", "сметой занимается инженер"),
+            fact("тепло", "отопления схема готова"),
+        ],
+    )
+    index.migrate_jsonl(path)
+
+    for query, expected in (
+        ("поставка", "логистика"),
+        ("оплата", "деньги"),
+        ("смета", "проект-см"),
+        ("отопление", "тепло"),
+    ):
+        hits = index.candidates(query)
+        assert [hit["key"] for hit in hits] == [expected], f"{query}: {hits}"
+
+
+def test_candidates_mark_fts_hit(index, tmp_path):
+    """Признак FTS ставит источник: кандидаты — True, iter_active — нет."""
+    path = write_jsonl(tmp_path / "memory.jsonl", [fact("город", "Тверь")])
+    index.migrate_jsonl(path)
+
+    assert index.candidates("город")[0]["fts_hit"] is True
+    assert index.iter_active()[0].get("fts_hit") is None
 
 
 def test_candidates_accept_natural_phrase(index, tmp_path):
