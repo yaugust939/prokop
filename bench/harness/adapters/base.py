@@ -23,6 +23,13 @@ class RunResult:
     tool_calls: int | None = None
     trace_path: str | None = None
     timeout: bool = False
+    #: Решения политики безопасности: подтверждения (`ask`) и запреты (`deny`).
+    approvals: int | None = None
+    denials: int | None = None
+    #: Число вызовов replay-транспорта (строк журнала `replay.jsonl`).
+    replay_calls: int | None = None
+    #: Аварийное завершение процесса агента (не таймаут).
+    crashed: bool = False
 
 
 @dataclass

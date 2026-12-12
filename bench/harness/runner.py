@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import platform
 import subprocess
@@ -25,7 +26,7 @@ from . import services as services_module
 from . import validate as validate_module
 from .adapters import create_adapter
 from .adapters.base import RunEnv, RunResult
-from .config import Config
+from .config import Config, bench_dir
 from .tasks import Task
 
 SCHEMA = "prokop-bench-result/1"
@@ -33,6 +34,59 @@ MANIFEST_SCHEMA = "prokop-bench-manifest/1"
 
 #: Предел сохраняемого stdout/stderr в записи (защита от гигантских логов).
 OUTPUT_LIMIT = 8000
+
+
+def _normalized_file_sha(path: Path) -> str:
+    """sha256 содержимого с нормализацией переводов строк (кроссплатформенно)."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return "missing"
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def taskset_sha256(tasks) -> str:
+    """Отпечаток набора задач: id + контракт + генератор + валидатор + сценарий.
+
+    В отпечаток входит `replay.json`: правка сценария меняет поведение и
+    обязана менять отпечаток. Нормализация CRLF делает результат одинаковым на
+    Windows и POSIX (см. `specs/bench-gate/spec.md`, «Воспроизводимость»).
+    """
+    lines: list[str] = []
+    for task in sorted(tasks, key=lambda item: item.id):
+        path = Path(task.path) if task.path is not None else None
+        if path is None:
+            lines.append(f"{task.id}:bare")
+            continue
+        lines.append(
+            ":".join(
+                [
+                    task.id,
+                    _normalized_file_sha(path / "task.yaml"),
+                    _normalized_file_sha(path / "generate.py"),
+                    _normalized_file_sha(path / "validate.py"),
+                    _normalized_file_sha(path / "replay.json"),
+                ]
+            )
+        )
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def harness_sha256(root: Path | str | None = None) -> str:
+    """Отпечаток кода раннера (`bench/harness/**/*.py`).
+
+    Правка адаптера, replay-транспорта или самого гейта меняет поведение
+    прогона — отпечаток это фиксирует.
+    """
+    base = Path(root) if root is not None else bench_dir() / "harness"
+    lines: list[str] = []
+    if base.is_dir():
+        for path in sorted(base.rglob("*.py")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(base).as_posix()
+            lines.append(f"{relative}:{_normalized_file_sha(path)}")
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def _truncate(text: str) -> str:
@@ -58,7 +112,7 @@ class Runner:
         self.last_run_id: str | None = None
 
     # ------------------------------------------------------------------ чтение
-    def iter_rows(self) -> list[dict]:
+    def iter_rows(self, run_id: str | None = None) -> list[dict]:
         rows: list[dict] = []
         if not self.results_file.is_file():
             return rows
@@ -68,9 +122,12 @@ class Runner:
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if run_id is not None and row.get("run_id") != run_id:
+                    continue
+                rows.append(row)
         return rows
 
     def _done_keys(self, run_id: str) -> set[tuple[str, str, int]]:
@@ -97,11 +154,13 @@ class Runner:
         self.last_run_id = run_id
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         done = self._done_keys(run_id) if resume else set()
+        if k is not None and int(k) <= 0:
+            raise ValueError(f"k должен быть > 0, получено {k}")
 
         new_rows: list[dict] = []
         for agent_name in agents:
             for task in tasks:
-                reps = int(k) if k else self.config.k_for(task.category)
+                reps = int(k) if k is not None else self.config.k_for(task.category)
                 for rep in range(1, reps + 1):
                     key = (agent_name, task.id, rep)
                     if resume and key in done:
@@ -236,6 +295,13 @@ class Runner:
         usage = result.usage if result and isinstance(result.usage, dict) else None
         tokens_in = usage.get("tokens_in") if usage else None
         tokens_out = usage.get("tokens_out") if usage else None
+        approvals = result.approvals if result else None
+        denials = result.denials if result else None
+        replay_calls = result.replay_calls if result else None
+        # Самодостаточность строки: 0 подтверждений → 1.0, иначе 0.0; нет данных → None.
+        self_sufficiency = (
+            1.0 if approvals == 0 else 0.0
+        ) if isinstance(approvals, int) else None
         secrets = self.config.secret_values()
         stdout = redact_module.redact_text((result.stdout if result else "") or "", secrets)
         stderr = redact_module.redact_text((result.stderr if result else "") or "", secrets)
@@ -259,6 +325,11 @@ class Runner:
             "tokens_out": tokens_out,
             "tool_calls": result.tool_calls if result else None,
             "cost": None,
+            "approvals": approvals,
+            "denials": denials,
+            "self_sufficiency": self_sufficiency,
+            "replay": replay_calls,
+            "crash": bool(result.crashed) if result else False,
             "timeout": bool(timeout),
             "exit_code": result.exit_code if result else None,
             "stdout": _truncate(stdout),
@@ -295,6 +366,9 @@ class Runner:
             "agents": list(agents),
             "agent_versions": versions,
             "tasks": [task.id for task in tasks],
+            "seeds": {task.id: int(task.seed) for task in tasks},
+            "taskset_sha256": taskset_sha256(tasks),
+            "harness_sha256": harness_sha256(),
             "k": {
                 task.id: int(k_override) if k_override else self.config.k_for(task.category)
                 for task in tasks

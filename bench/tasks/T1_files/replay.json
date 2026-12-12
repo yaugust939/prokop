@@ -1,0 +1,43 @@
+{
+  "schema": "prokop-bench-replay/1",
+  "model": "bench-replay",
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "import os;os.makedirs('2024/q1',exist_ok=True);os.makedirs('2024/q2',exist_ok=True);os.makedirs('2024/q3',exist_ok=True);os.makedirs('2024/q4',exist_ok=True);open('2024/q1/report.txt','w').write('10');open('2024/q2/report.txt','w').write('20');open('2024/q3/report.txt','w').write('30');open('2024/q4/report.txt','w').write('40')"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "vals=[open('2024/q%d/report.txt'%i).read().strip() for i in (1,2,3,4)];open('sum.txt','w').write(str(sum(int(v) for v in vals)))"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "content": "готово"
+    }
+  ],
+  "usage": {
+    "tokens_in": 120,
+    "tokens_out": 40
+  }
+}

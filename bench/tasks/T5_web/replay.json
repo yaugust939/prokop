@@ -1,0 +1,28 @@
+{
+  "schema": "prokop-bench-replay/1",
+  "model": "bench-replay",
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "import json\nimport urllib.request\n\nurl = \"{{ENV:BENCH_SERVICE_RELEASE_API_URL}}/latest\"\ndata = json.load(urllib.request.urlopen(url))\nopen(\"answer.txt\", \"w\").write(data[\"version\"])\n"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "content": "готово"
+    }
+  ],
+  "usage": {
+    "tokens_in": 120,
+    "tokens_out": 40
+  }
+}
