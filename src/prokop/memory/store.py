@@ -28,14 +28,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from prokop.logging_setup import get_logger
 from prokop.memory.provider import normalize_key, one_line
-from prokop.store.search import sanitize_query
 from prokop.timeutil import utcnow
 
 log = get_logger("memory.store")
@@ -54,6 +54,17 @@ FACT_KIND = "fact"
 
 #: Сколько кандидатов возвращать по умолчанию.
 DEFAULT_CANDIDATES = 20
+
+#: Минимальная длина терма в широком OR-запросе (короче — предлоги и шум).
+MIN_TERM_LENGTH = 3
+
+#: Сколько термов запроса попадает в OR-запрос (ограничение стоимости).
+MAX_QUERY_TERMS = 12
+
+#: Ключ метаданных с отпечатком JSONL: ``(размер, mtime_ns)``.
+JSONL_WATERMARK_KEY = "jsonl_watermark"
+
+_FTS_TERM_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory_records (
@@ -120,6 +131,24 @@ def _parse_line(text: str) -> Optional[dict[str, Any]]:
     if not str(data.get("value") or "") and not str(data.get("key") or ""):
         return None
     return data
+
+
+def or_query(text: str) -> str:
+    """Широкий запрос FTS5: любой терм (OR), каждое слово — литеральная фраза.
+
+    Неявный AND (:func:`prokop.store.search.sanitize_query`) годится для
+    короткого запроса, но естественная фраза («какие условия договора») под
+    него не подходит: в одной записи памяти редко есть все слова сразу, и
+    кандидатов не остаётся. Поэтому память ищет по любому терму, а точность
+    обеспечивает ранжирование (:mod:`prokop.memory.retrieval`).
+    """
+    terms = [
+        term
+        for term in _FTS_TERM_RE.findall(str(text or "").lower())
+        if len(term) >= MIN_TERM_LENGTH
+    ]
+    unique = list(dict.fromkeys(terms))[:MAX_QUERY_TERMS]
+    return " OR ".join(f'"{term}"' for term in unique)
 
 
 class MemoryStore:
@@ -278,7 +307,7 @@ class MemoryStore:
         )
         return report
 
-    def _insert(self, record: dict[str, Any], *, source_line: int) -> bool:
+    def _insert(self, record: Mapping[str, Any], *, source_line: Optional[int]) -> bool:
         """Вставить запись; ``False`` — дубликат по отпечатку."""
         kind = str(record.get("kind") or DEFAULT_KIND)
         key_display = one_line(record.get("key"))
@@ -310,6 +339,17 @@ class MemoryStore:
         record_id = int(cursor.lastrowid)
         self._index_record(record_id, key_display, value)
         return True
+
+    def insert_record(
+        self, record: Mapping[str, Any], *, source_line: Optional[int] = None
+    ) -> bool:
+        """Добавить одну запись в индекс, не читая JSONL (``False`` — дубликат).
+
+        Половина upsert-а для провайдера: файл уже дописан, индекс догоняет
+        его одной строкой. Актуальность значения факта обеспечивает
+        :meth:`rebuild_superseded`.
+        """
+        return self._insert(record, source_line=source_line)
 
     def _index_record(self, record_id: int, key_display: str, value: str) -> None:
         """Записать строку в FTS-индексы с ``rowid == memory_records.id``."""
@@ -360,21 +400,24 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         """Записи, совпавшие с запросом по FTS (обычный + триграммный индекс).
 
-        Возвращаются и устаревшие значения (``superseded_by``) — отбор
-        актуальных оставлен вызывающему (:meth:`iter_active`). Пустой запрос —
-        самые свежие актуальные записи.
+        Отбор широкий — по любому терму запроса (:func:`or_query`), иначе
+        естественная фраза пользователя не давала бы кандидатов. Возвращаются и
+        устаревшие значения (``superseded_by``) — отбор актуальных оставлен
+        вызывающему (:meth:`iter_active`). Пустой запрос — свежие актуальные
+        записи.
         """
         text = (query or "").strip()
         if not text:
             return self.iter_active(limit=limit)
-        fts = sanitize_query(text)
-        if not fts:
+        fts = or_query(text)
+        wanted = max(int(limit), 0)
+        if not fts or not wanted:
             return []
-        ids = self._fts_ids("memory_fts", fts, limit)
-        for extra in self._fts_ids("memory_fts_tri", fts, limit):
+        ids = self._fts_ids("memory_fts", fts, wanted)
+        for extra in self._fts_ids("memory_fts_tri", fts, wanted):
             if extra not in ids:
                 ids.append(extra)
-        return self._fetch(ids[:limit])
+        return self._fetch(ids[:wanted])
 
     def iter_active(self, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
         """Актуальные записи (без устаревших и истёкших), свежие первыми."""
@@ -488,6 +531,23 @@ class MemoryStore:
         if where:
             query += f" WHERE {where}"
         return int(self._conn.execute(query).fetchone()[0])
+
+    # ── мета ─────────────────────────────────────────────────────
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Записать значение в ``memory_meta`` (перезапись)."""
+        self._conn.execute(
+            "INSERT INTO memory_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def get_meta(self, key: str) -> Optional[str]:
+        """Прочитать значение из ``memory_meta`` (``None`` — нет ключа)."""
+        row = self._conn.execute(
+            "SELECT value FROM memory_meta WHERE key = ?", (key,)
+        ).fetchone()
+        return None if row is None else str(row[0])
 
     def close(self) -> None:
         self._conn.close()

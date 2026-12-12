@@ -1,4 +1,4 @@
-"""Постоянная память: провайдеры, фабрика и впрыск контекста."""
+"""Постоянная память: провайдеры, индекс, фабрика и впрыск контекста."""
 
 from prokop.memory.file_provider import FileMemoryProvider
 from prokop.memory.injection import (
@@ -8,6 +8,7 @@ from prokop.memory.injection import (
 )
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import BuiltinMemoryProvider, MemoryProvider
+from prokop.memory.store import MemoryStore
 
 __all__ = [
     "MEMORY_CONTEXT_MARKER",
@@ -15,6 +16,7 @@ __all__ = [
     "FileMemoryProvider",
     "MemoryManager",
     "MemoryProvider",
+    "MemoryStore",
     "scrub_memory_context",
     "wrap_memory_context",
 ]

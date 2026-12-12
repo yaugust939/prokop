@@ -162,11 +162,10 @@ def test_unknown_mode_disables_hybrid_selection():
 
 
 def test_index_active_records_rank_without_fts_flag(tmp_path):
-    """Путь «индекс → все активные → ранжирование» работает без FTS-фильтра.
+    """Путь «индекс → все активные → ранжирование» работает без FTS-признака.
 
-    ``MemoryStore.candidates`` строит неявный AND по фразам запроса, поэтому
-    естественная фраза целиком там не находится; передача активных записей в
-    :func:`select_parts` даёт верный ответ уже сейчас (проводка — W2-05).
+    ``MemoryStore.candidates`` теперь ищет по любому терму (OR), но ранжировать
+    умеет и полный набор активных записей: основа+порог отсекают нерелевантное.
     """
     from prokop.memory.store import MemoryStore
 
@@ -193,13 +192,14 @@ def test_index_active_records_rank_without_fts_flag(tmp_path):
     store = MemoryStore(tmp_path / "memory" / "memory.db")
     try:
         store.migrate_jsonl(jsonl)
-        parts = select_parts(
-            store.iter_active(), "какие условия договора", RetrievalConfig()
-        )
+        active = store.iter_active()
+        candidates = store.candidates("какие условия договора")
+        parts = select_parts(active, "какие условия договора", RetrievalConfig())
     finally:
         store.close()
 
     assert [part["text"] for part in parts] == ["условия договора согласованы"]
+    assert [row["key"] for row in candidates] == ["договор"], "OR-поиск нашёл фразу"
 
 
 def _recall_candidates(answer_index: int) -> list[dict]:

@@ -187,6 +187,23 @@ def test_trigram_matches_word_forms(index, tmp_path):
     assert index.candidates("договором") == [], "словоформы вне текста не находятся"
 
 
+def test_candidates_accept_natural_phrase(index, tmp_path):
+    """Естественная фраза даёт кандидатов: широкий OR по термам, не неявный AND."""
+    path = write_jsonl(
+        tmp_path / "memory.jsonl",
+        [
+            fact("договор", "условия договора согласованы"),
+            fact("город", "Тверь"),
+        ],
+    )
+    index.migrate_jsonl(path)
+
+    hits = index.candidates("какие условия договора")
+    assert [hit["key"] for hit in hits] == ["договор"]
+    assert index.candidates("совершенно посторонняя фраза") == []
+    assert index.candidates("и на по") == [], "предлоги термами не считаются"
+
+
 def test_candidates_empty_query_returns_recent_active(index, tmp_path):
     path = write_jsonl(
         tmp_path / "memory.jsonl",

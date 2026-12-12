@@ -190,7 +190,7 @@ def test_file_memory_notice_is_logged_once(tmp_path, caplog):
 
 
 def test_builtin_opt_out_does_not_touch_memory_file(tmp_path):
-    """`builtin`/`none`/`off` не создают и не читают файл памяти."""
+    """`builtin`/`none`/`off` не создают и не читают ни JSONL, ни индекс."""
     for alias in ("builtin", "none", "off"):
         home = tmp_path / alias
         config = Config()
@@ -203,6 +203,7 @@ def test_builtin_opt_out_does_not_touch_memory_file(tmp_path):
         assert run(manager.prefetch("стек")) == ""
         asyncio.run(sync_and_shutdown(manager))
         assert not (home / "memory").exists(), f"{alias}: память записана в файл"
+        assert not (home / "memory" / "memory.db").exists(), f"{alias}: создан индекс"
 
 
 def test_switch_file_builtin_file_roundtrip(tmp_path):
@@ -367,8 +368,98 @@ def test_missing_storage_is_empty(tmp_path):
 
 
 def test_backup_paths(tmp_path):
+    """Снимок профиля включает и JSONL, и индекс: без .db память неполная."""
     provider = make_provider(tmp_path)
-    assert provider.backup_paths() == [str(provider.path)]
+    paths = provider.backup_paths()
+    assert str(provider.path) in paths
+    assert str(provider.index_path) in paths
+    assert paths[-1].endswith("memory.db")
+
+
+def test_index_file_created_after_save(tmp_path):
+    """Индекс появляется рядом с файлом памяти и отдаёт актуальную запись."""
+    from prokop.memory.store import MemoryStore
+
+    provider = make_provider(tmp_path)
+    save(provider, "город", "Москва")
+
+    assert provider.index_path.exists()
+    with MemoryStore(provider.index_path) as store:
+        assert store.counts()["records"] == 1
+        assert store.schema_version() == 1
+
+
+def test_prefetch_uses_index_without_reading_jsonl(tmp_path, monkeypatch):
+    """При актуальном индексе JSONL не читается: prefetch идёт из memory.db."""
+    provider = make_provider(tmp_path)
+    save(provider, "город", "Москва")
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("JSONL прочитан, хотя индекс актуален")
+
+    monkeypatch.setattr(provider, "_read", boom)
+    assert "Москва" in run(provider.prefetch("какой город"))
+    assert [fact["key"] for fact in provider.facts()] == ["город"]
+
+
+def test_index_resyncs_after_external_rewrite(tmp_path):
+    """Внешняя перезапись файла (уплотнение, forget) подхватывается индексом."""
+    provider = make_provider(tmp_path)
+    save(provider, "старый", "значение")
+    save(provider, "город", "Москва")
+
+    write_records(provider, [{"kind": "fact", "key": "город", "value": "Тверь"}])
+
+    assert [fact["value"] for fact in provider.facts()] == ["Тверь"]
+    assert "Тверь" in run(provider.prefetch("город"))
+    assert "значение" not in run(provider.prefetch("старый"))
+
+
+def test_legacy_mode_keeps_file_only_behaviour(tmp_path):
+    """`retrieval="legacy"` — прежний путь: индекс не создаётся."""
+    provider = make_provider(tmp_path, retrieval="legacy")
+    save(provider, "стек", "Python и httpx")
+
+    assert not provider.index_path.exists()
+    assert "Python и httpx" in run(provider.prefetch("какой стек"))
+    assert provider.search("httpx")[0]["key"] == "стек"
+    assert [fact["key"] for fact in provider.facts()] == ["стек"]
+
+
+def test_broken_index_falls_back_to_file(tmp_path):
+    """Испорченный memory.db не роняет память: WARNING и чтение по файлу."""
+    provider = make_provider(tmp_path)
+    save(provider, "город", "Москва")
+
+    provider.index_path.write_bytes(b"not a sqlite database")
+    assert "Москва" in run(provider.prefetch("город"))
+    assert provider.search("Москва")[0]["value"] == "Москва"
+    assert provider.facts()[0]["key"] == "город"
+
+
+def test_factory_index_options(tmp_path):
+    """Опции индекса и режима доходят до провайдера; `index: false` — legacy."""
+    from prokop.paths import resolve_memory_index_path
+
+    config = Config()
+    config.memory.provider = "file"
+
+    provider = build_provider(config, tmp_path)
+    assert provider.retrieval == "index"
+    assert provider.index_path == resolve_memory_index_path(tmp_path)
+
+    config.memory.options = {"retrieval": "legacy"}
+    assert build_provider(config, tmp_path).retrieval == "legacy"
+
+    config.memory.options = {"index": False}
+    assert build_provider(config, tmp_path).retrieval == "legacy"
+
+    config.memory.options = {"budget_chars": 500, "digest_ttl_days": 7, "min_score": 0.5}
+    provider = build_provider(config, tmp_path)
+    assert provider.budget_chars == 500
+    assert provider.digest_ttl_days == 7
+    assert provider.min_score == 0.5
+
 
 
 def test_is_available_and_system_prompt(tmp_path):

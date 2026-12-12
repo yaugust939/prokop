@@ -92,6 +92,23 @@ class Record:
             fts_hit=bool(data.get("fts_hit", False)),
         )
 
+    def as_mapping(self) -> dict[str, Any]:
+        """Обратное представление: словарь в формате JSONL (без пустых полей)."""
+        data: dict[str, Any] = {"kind": self.kind, "value": self.value}
+        if self.key_display:
+            data["key"] = self.key_display
+        if self.session:
+            data["session"] = self.session
+        if self.at:
+            data["at"] = self.at
+        if self.expires_at:
+            data["expires_at"] = self.expires_at
+        if self.superseded_by is not None:
+            data["superseded_by"] = self.superseded_by
+        if self.id is not None:
+            data["id"] = self.id
+        return data
+
 
 @dataclass(frozen=True)
 class ForgetReport:
@@ -139,32 +156,35 @@ def resolve(
     """Оставить актуальные записи: факты по ключу, дайджесты по тексту.
 
     - факты с ``superseded_by`` отбрасываются, из остальных по каждому ключу
-      остаётся самый свежий (``at``, затем ``id``);
+      остаётся самый свежий (``at``, затем ``id``, затем порядок в наборе);
     - дайджесты дедуплицируются по ``sha256(normalize_key(value))``, остаётся
       свежий;
     - ``digest_ttl_days > 0`` выбрасывает дайджесты старше срока (дата — ``at``);
       ``0`` — TTL выключен, значение по умолчанию;
     - явный ``expires_at`` действует всегда и для любого вида записи.
 
-    Порядок детерминирован: факты (свежие первыми), затем дайджесты.
+    Порядок в наборе — последний tie-break: JSONL только дописывается, поэтому
+    при равных ``at`` и отсутствии ``id`` (легаси-файл) свежее то, что позже.
+    Порядок результата детерминирован: факты (свежие первыми), затем дайджесты.
     """
     moment = parse_timestamp(now) or utcnow()
     ttl = max(int(digest_ttl_days or 0), 0)
-    facts: dict[str, Record] = {}
-    digests: dict[str, Record] = {}
+    facts: dict[str, tuple[tuple[datetime, int, int], Record]] = {}
+    digests: dict[str, tuple[tuple[datetime, int, int], Record]] = {}
 
-    for record in records:
-        item = Record.from_mapping(record)
+    for order, raw in enumerate(records):
+        item = Record.from_mapping(raw)
         if not item.value.strip() and not item.key:
             continue
         if _expired(item, moment):
             continue
+        stamp = (*_freshness(item), order)
         if item.kind == FACT_KIND:
             if item.superseded_by is not None or not item.key:
                 continue
             current = facts.get(item.key)
-            if current is None or _fresher(item, current):
-                facts[item.key] = item
+            if current is None or stamp > current[0]:
+                facts[item.key] = (stamp, item)
             continue
         if not item.value.strip():
             continue
@@ -172,20 +192,20 @@ def resolve(
             continue
         fingerprint = digest_fingerprint(item.value)
         current = digests.get(fingerprint)
-        if current is None or _fresher(item, current):
-            digests[fingerprint] = item
+        if current is None or stamp > current[0]:
+            digests[fingerprint] = (stamp, item)
 
-    ordered_facts = sorted(facts.values(), key=_freshness, reverse=True)
-    ordered_digests = sorted(digests.values(), key=_freshness, reverse=True)
+    ordered_facts = [
+        item for _stamp, item in sorted(facts.values(), key=lambda pair: pair[0], reverse=True)
+    ]
+    ordered_digests = [
+        item for _stamp, item in sorted(digests.values(), key=lambda pair: pair[0], reverse=True)
+    ]
     return ordered_facts + ordered_digests
 
 
 def _freshness(record: Record) -> tuple[datetime, int]:
     return (parse_timestamp(record.at) or _EPOCH, record.id or 0)
-
-
-def _fresher(candidate: Record, current: Record) -> bool:
-    return _freshness(candidate) > _freshness(current)
 
 
 def _expired(record: Record, moment: datetime) -> bool:
@@ -214,8 +234,9 @@ def forget(
 
     Удаляются: факты с этим ключом **и** дайджесты, содержащие фразу ключа
     (после нормализации); совпадающие строки ``messages_fts``/``_tri`` в
-    ``state.db``. Перед перезаписью JSONL рядом кладётся ``.bak`` с состоянием
-    «до этого забывания». Текст сообщений (``messages.content``) не меняется.
+    ``state.db``. Перед первой перезаписью JSONL рядом кладётся одноразовая
+    ``.bak`` (решение D8: повторные перезаписи её не затирают). Текст сообщений
+    (``messages.content``) не меняется.
     """
     home = Path(home)
     wanted = normalize_key(key)
@@ -299,11 +320,17 @@ def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
 
 
 def _rewrite_jsonl(path: Path, records: list[dict[str, Any]]) -> bool:
-    """Атомарно перезаписать JSONL, оставив ``.bak`` с прежним содержимым."""
+    """Атомарно перезаписать JSONL, оставив ``.bak`` с прежним содержимым.
+
+    Копия одноразовая (как в ``file_provider`` и в решении D8): первая же
+    перезапись в профиле сохраняет исходный файл, повторные её не затирают —
+    поэтому точкой восстановления остаётся самое раннее состояние.
+    """
     backup = path.with_name(path.name + BACKUP_SUFFIX)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, backup)
+        if not backup.exists():
+            shutil.copyfile(path, backup)
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:

@@ -10,11 +10,10 @@ JSONL-фолбэк; отбор — здесь: оценка записи скл�
 им, фолбэк по токенам — нет. Модуль не знает о системном промпте: он отдаёт
 только части ``{"kind", "key", "text"}``, а впрыск делает вызывающий слой.
 
-Запрос — естественная фраза пользователя. :meth:`MemoryStore.candidates`
-строит неявный AND по фразам, поэтому для длинной фразы он даёт мало
-кандидатов; надёжная проводка — передать сюда актуальные записи
-(``iter_active``/``resolve``) и ранжировать их здесь: основа+порог отсекают
-нерелевантное. OR-режим для ``candidates`` — работа проводки (W2-05).
+Запрос — естественная фраза пользователя. Источник кандидатов
+(:meth:`MemoryStore.candidates`) ищет широко — по любому терму (OR), поэтому
+фраза из нескольких слов даёт набор для ранжирования; этот модуль отбирает из
+него лучшее и держит порог и бюджет.
 """
 
 from __future__ import annotations
@@ -105,16 +104,15 @@ def score(record: Record, query_stems: set[str], recency: float) -> float:
     )
 
 
-def select_parts(
+def rank(
     candidates: Iterable[Mapping[str, Any] | Record],
     query: str,
     cfg: Optional[RetrievalConfig] = None,
-) -> list[dict[str, Any]]:
-    """Отобрать части предзагрузки: порог, дедупликация, лимит, порядок.
+) -> list[tuple[float, Record]]:
+    """Отранжировать кандидатов: ``(score, запись)``, лучшие первыми.
 
-    Пустой запрос — свежие факты (не больше ``prefetch_limit``). Возвращаются
-    части ``{"kind", "key", "text"}`` плюс ``score`` (для логов и shadow-режима;
-    :func:`prokop.memory.provider.render_parts` лишний ключ игнорирует).
+    Порядок детерминирован: оценка, свежесть, ``id``, текст. Пустой запрос —
+    свежие факты (не больше ``prefetch_limit``) с оценкой 0.0.
     """
     config = cfg or RetrievalConfig()
     if config.mode not in MODES:
@@ -131,7 +129,7 @@ def select_parts(
     records = [Record.from_mapping(item) for item in candidates]
     query_tokens = tokens(query)
     if not query_tokens:
-        return [_part(record) for record in _recent_facts(records, limit)]
+        return [(0.0, record) for record in _recent_facts(records, limit)]
 
     query_stems = {_stem(token) for token in query_tokens}
     weights = _recency_weights(records)
@@ -150,7 +148,21 @@ def select_parts(
         scored.values(),
         key=lambda item: (-item[0], -item[1], -(item[2].id or 0), item[2].value),
     )
-    return [_part(record, value) for value, _recency, record in ordered[:limit]]
+    return [(value, record) for value, _recency, record in ordered[:limit]]
+
+
+def select_parts(
+    candidates: Iterable[Mapping[str, Any] | Record],
+    query: str,
+    cfg: Optional[RetrievalConfig] = None,
+) -> list[dict[str, Any]]:
+    """Отобрать части предзагрузки: порог, дедупликация, лимит, порядок.
+
+    Пустой запрос — свежие факты (не больше ``prefetch_limit``). Возвращаются
+    части ``{"kind", "key", "text"}`` плюс ``score`` (для логов и shadow-режима;
+    :func:`prokop.memory.provider.render_parts` лишний ключ игнорирует).
+    """
+    return [_part(record, value) for value, record in rank(candidates, query, cfg)]
 
 
 def render_block(
