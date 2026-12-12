@@ -29,7 +29,7 @@ from prokop.memory.file_provider import (
 )
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import BuiltinMemoryProvider
-from prokop.memory.store import JSONL_WATERMARK_KEY, MemoryStore
+from prokop.memory.store import JSONL_WATERMARK_KEY, SCHEMA_VERSION, MemoryStore
 
 
 def run(coro: Any) -> Any:
@@ -387,7 +387,7 @@ def test_index_file_created_after_save(tmp_path):
     assert provider.index_path.exists()
     with MemoryStore(provider.index_path) as store:
         assert store.counts()["records"] == 1
-        assert store.schema_version() == 1
+        assert store.schema_version() == SCHEMA_VERSION
 
 
 def test_prefetch_uses_index_without_reading_jsonl(tmp_path, monkeypatch):

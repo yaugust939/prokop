@@ -86,17 +86,18 @@ def replace_file(source: Path | str, target: Path | str, *, attempts: int = 3) -
     """Атомарно подменить файл, переживая кратковременную блокировку.
 
     ``os.replace`` на Windows может получить отказ, если свежесозданный файл в
-    этот момент сканирует антивирус или индексатор. Ретрай с короткой паузой
-    снимает такие сбои; после последней попытки ошибка пробрасывается — молча
-    терять данные нельзя.
+    этот момент сканирует антивирус или индексатор. Делается ``attempts``
+    попыток с короткой паузой (значение меньше 1 считается одной попыткой), а
+    после последней ошибка пробрасывается — молча терять данные нельзя.
     """
     src, dst = str(source), Path(target)
-    for attempt in range(max(int(attempts), 1)):
+    tries = max(int(attempts), 1)
+    for attempt in range(tries):
         try:
             os.replace(src, dst)
             return
         except OSError:
-            if attempt == attempts - 1:
+            if attempt == tries - 1:
                 raise
             time.sleep(0.05)
 

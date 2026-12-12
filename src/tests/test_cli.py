@@ -19,6 +19,7 @@ from prokop.cli import commands
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context
 from prokop.cli.main import EXIT_OK, main
 from prokop.config import Config
+from prokop.memory.store import SCHEMA_VERSION
 
 
 # --- вспомогательное ------------------------------------------------------
@@ -328,7 +329,7 @@ def test_doctor_reports_memory_index(tmp_path):
     assert main(["doctor"], context=ctx) == EXIT_OK
     text = out(ctx)
     assert "memory.db" in text
-    assert "schema_version=1" in text
+    assert f"schema_version={SCHEMA_VERSION}" in text
     assert "режим index" in text
 
 

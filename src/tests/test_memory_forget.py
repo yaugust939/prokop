@@ -358,6 +358,52 @@ def test_forget_ignores_yo_vs_e(home):
     assert read_memory(home) == []
 
 
+def test_forget_matches_yo_in_messages(home):
+    """``forget("елка")`` чистит и «ёлку» в индексах сообщений, и «елку»."""
+    from prokop.store.search import ensure_fts
+    from prokop.store.sessions import SessionStore
+
+    sessions = SessionStore(home)
+    try:
+        sid = sessions.create_session(model="m1")
+        sessions.add_message(sid, "user", "ёлка стоит в комнате")
+        sessions.add_message(sid, "assistant", "елка наряжена вчера")
+        ensure_fts(sessions._conn)
+    finally:
+        sessions.close()
+
+    report = forget(home, "елка")
+
+    assert report.messages == 2, "найдены оба написания"
+    state_db = home / "state.db"
+    for table in ("messages_fts", "messages_fts_tri"):
+        for phrase in ("ёлка", "елка"):
+            assert matched_rows(state_db, table, phrase) == 0, f"след в {table}: {phrase}"
+    assert message_count(state_db) == 2, "текст сообщений не тронут"
+
+
+def test_forget_yo_key_finds_plain_form(home):
+    """Обратный случай: ``forget("ёлка")`` находит «елку» без «ё»."""
+    from prokop.store.search import ensure_fts
+    from prokop.store.sessions import SessionStore
+
+    sessions = SessionStore(home)
+    try:
+        sid = sessions.create_session(model="m1")
+        sessions.add_message(sid, "user", "елка наряжена вчера")
+        ensure_fts(sessions._conn)
+    finally:
+        sessions.close()
+
+    report = forget(home, "ёлка")
+
+    assert report.messages == 1
+    state_db = home / "state.db"
+    for table in ("messages_fts", "messages_fts_tri"):
+        for phrase in ("елка", "ёлка"):
+            assert matched_rows(state_db, table, phrase) == 0, f"след в {table}: {phrase}"
+
+
 def test_forget_keeps_other_facts_that_mention_the_word(home):
     """Уровень следов: удаляются записи с ключом, а не вхождения в других фактах."""
     write_memory(

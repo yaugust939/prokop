@@ -34,7 +34,7 @@ from prokop.logging_setup import get_logger
 from prokop.memory.provider import normalize_key, one_line
 from prokop.memory.store import DB_FILENAME as INDEX_FILENAME
 from prokop.memory.store import FACT_KIND, MemoryStore, fold, lexeme, tokens_of
-from prokop.paths import DATABASE_NAME, MEMORY_DIR, replace_file
+from prokop.paths import MEMORY_DIR, database_path, replace_file
 from prokop.store.search import sanitize_query
 from prokop.timeutil import utcnow
 
@@ -253,7 +253,7 @@ def forget(
     everything = bool(all)
     jsonl_path = Path(jsonl) if jsonl else home / MEMORY_DIR / MEMORY_FILENAME
     index_path = Path(index_db) if index_db else home / MEMORY_DIR / INDEX_FILENAME
-    state_db = Path(sessions_db) if sessions_db else home / DATABASE_NAME
+    state_db = Path(sessions_db) if sessions_db else database_path(home)
 
     if not everything and not wanted:
         return ForgetReport(key=str(key or ""), all=everything)
@@ -263,7 +263,7 @@ def forget(
         _drop_backup(jsonl_path)
     index_removed = _sync_index(index_path, jsonl_path)
     messages_removed = _forget_messages(
-        state_db, _messages_query(key, wanted), everything
+        state_db, _messages_query(wanted), everything
     )
 
     report = ForgetReport(
@@ -428,14 +428,33 @@ def _sync_index(db_path: Path, jsonl: Path) -> int:
         store.close()
 
 
-def _messages_query(key: str, wanted: str) -> str:
-    """FTS-запрос по сообщениям: нормализованная фраза и вариант с ``ё``.
+def _spelling_variants(wanted: str, *, limit: int = 16) -> list[str]:
+    """Написания ключа, различающиеся ``е``/``ё`` (по одной подмене).
 
-    ``ё`` и ``е`` в FTS5 — разные буквы, поэтому оба варианта идут через OR:
-    ключ «ёлка» находит и «елку», и «ёлку».
+    ``wanted`` приходит в е-форме (``fold``), а сообщения в ``messages_fts``
+    хранят исходный текст: «ёлка» и «елка» для FTS5 — разные слова. Поэтому к
+    е-форме добавляются варианты с ``ё`` на месте каждой ``е``; для ключа
+    «елка» это даёт «ёлка». Число вариантов ограничено, порядок стабилен.
     """
-    variants = [sanitize_query(wanted), sanitize_query(normalize_key(key))]
-    return " OR ".join(dict.fromkeys(variant for variant in variants if variant))
+    base = fold(wanted)
+    variants = [base]
+    for index, char in enumerate(base):
+        if char != "е" or len(variants) >= limit:
+            continue
+        variants.append(base[:index] + "ё" + base[index + 1 :])
+    return variants
+
+
+def _messages_query(wanted: str) -> str:
+    """FTS-запрос по сообщениям: е- и ё-написания ключа через OR.
+
+    Индексы сообщений хранят исходный текст, поэтому одного ``fold`` мало:
+    ``forget("елка")`` обязан найти и «ёлку» (и наоборот).
+    """
+    queries = [
+        sanitize_query(variant) for variant in _spelling_variants(wanted)
+    ]
+    return " OR ".join(dict.fromkeys(query for query in queries if query))
 
 
 def _forget_messages(db_path: Path, fts_query: str, everything: bool) -> int:

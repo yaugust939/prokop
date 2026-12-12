@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from prokop.memory import store as store_module
-from prokop.memory.store import MemoryStore
+from prokop.memory.store import SCHEMA_VERSION, MemoryStore
 
 
 def fact(
@@ -65,16 +65,51 @@ def test_sqlite_version_reported():
 
 
 def test_schema_created_and_idempotent(db_path):
-    """``ensure_schema`` идемпотентен, версия схемы — 1, повторное открытие тоже."""
+    """``ensure_schema`` идемпотентен, версия схемы — 2, повторное открытие тоже."""
     with MemoryStore(db_path) as store:
-        assert store.schema_version() == 1
-        assert store.ensure_schema() == 1
-        assert store.ensure_schema() == 1
+        assert store.schema_version() == SCHEMA_VERSION == 2
+        assert store.ensure_schema() == SCHEMA_VERSION
+        assert store.ensure_schema() == SCHEMA_VERSION
         assert store.counts()["records"] == 0
         assert store.fts_enabled is True, "FTS5 обязателен на целевых платформах"
 
     with MemoryStore(db_path) as reopened:
-        assert reopened.schema_version() == 1
+        assert reopened.schema_version() == SCHEMA_VERSION
+
+
+def test_schema_upgrade_rebuilds_fts_folded(db_path, tmp_path):
+    """Индекс v1 (без ``fold``) при открытии пересобирается: «елка» находит «ёлку»."""
+    path = write_jsonl(
+        tmp_path / "memory.jsonl", [fact("ёлка", "ёлка стоит в комнате")]
+    )
+    store = MemoryStore(db_path)
+    try:
+        store.migrate_jsonl(path)
+        # Имитируем старый индекс: в FTS исходное написание (с «ё»), версия 1.
+        store._conn.execute("DELETE FROM memory_fts")
+        if store.fts_trigram:
+            store._conn.execute("DELETE FROM memory_fts_tri")
+        row = store._conn.execute(
+            "SELECT id, key_display, value FROM memory_records"
+        ).fetchone()
+        for table in ("memory_fts", "memory_fts_tri"):
+            if table == "memory_fts_tri" and not store.fts_trigram:
+                continue
+            store._conn.execute(
+                f"INSERT INTO {table}(rowid, key_display, value) VALUES (?, ?, ?)",
+                (row[0], row[1], row[2]),
+            )
+        store._conn.execute("PRAGMA user_version = 1")
+        store.set_meta(store_module.JSONL_WATERMARK_KEY, "stale")
+    finally:
+        store.close()
+
+    with MemoryStore(db_path) as reopened:
+        assert reopened.schema_version() == SCHEMA_VERSION
+        hits = reopened.candidates("елка")
+        assert [hit["key_display"] for hit in hits] == ["ёлка"], (
+            "старые строки должны быть переиндексированы в е-форме"
+        )
 
 
 def test_migrate_twice_is_idempotent(index, tmp_path):

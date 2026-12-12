@@ -41,7 +41,9 @@ from prokop.timeutil import utcnow
 log = get_logger("memory.store")
 
 #: Версия схемы индекса (``PRAGMA user_version`` и ``memory_meta``).
-SCHEMA_VERSION = 1
+#: 2 — текст в FTS нормализован (``fold``: ё→е); при апгрейде индекс
+#: пересобирается принудительно, иначе старые строки искались бы иначе.
+SCHEMA_VERSION = 2
 
 #: Имя файла индекса; каталог задаёт вызывающий (``<профиль>/memory``).
 DB_FILENAME = "memory.db"
@@ -230,11 +232,18 @@ class MemoryStore:
     # ── схема ─────────────────────────────────────────────────────
 
     def ensure_schema(self) -> int:
-        """Создать схему и индексы; повторный вызов ничего не меняет."""
+        """Создать схему и индексы; повторный вызов ничего не меняет.
+
+        При повышении версии схемы FTS пересобирается принудительно: текст в
+        индексе нормализуется (``fold``), и старые строки иначе остались бы в
+        прежнем написании (``ё`` вместо ``е``) — поиск по ним не работал бы до
+        первой правки JSONL.
+        """
         self._conn.executescript(_SCHEMA)
         self._ensure_fts()
         version = self._read_user_version()
-        if version < SCHEMA_VERSION:
+        upgraded = version < SCHEMA_VERSION
+        if upgraded:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             version = SCHEMA_VERSION
         self._conn.execute(
@@ -242,7 +251,7 @@ class MemoryStore:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(version),),
         )
-        self._sync_fts()
+        self._sync_fts(force=upgraded)
         return version
 
     def schema_version(self) -> int:
@@ -292,12 +301,16 @@ class MemoryStore:
             )
             return False
 
-    def _sync_fts(self) -> None:
-        """Перестроить индексы, если их содержимое разошлось с записями."""
+    def _sync_fts(self, *, force: bool = False) -> None:
+        """Перестроить индексы, если их содержимое разошлось с записями.
+
+        ``force`` — принудительная пересборка (повышение версии схемы: текст в
+        индексе должен быть нормализован заново).
+        """
         if not self.fts_enabled:
             return
         total = self._count("memory_records")
-        if self._count("memory_fts") != total or (
+        if force or self._count("memory_fts") != total or (
             self.fts_trigram and self._count("memory_fts_tri") != total
         ):
             self.rebuild_fts()
