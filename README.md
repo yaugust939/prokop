@@ -157,6 +157,7 @@ memory:
 категории контракта (`auth`, `rate_limit`, `transient`, `network`, `invalid`).
 
 ```python
+from prokop.gateway.auth import SenderGate
 from prokop.gateway.max import MaxAdapter          # или gateway.telegram
 from prokop.gateway.engine import Gateway
 
@@ -165,7 +166,10 @@ await adapter.connect()                            # GET /me
 updates = await adapter.get_updates(timeout=25)    # указатель marker — внутри
 event = adapter.normalize(updates[0])              # → InboundEvent
 if event is not None:
-    result = await Gateway(run_turn).handle(event)
+    # Квоты и лимиты в ядро не входят: они подключаются швом `hooks`
+    # (см. docs/GUIDE.md). Без хуков гейтвей просто отвечает.
+    gateway = Gateway(run_turn, authorizer=SenderGate(allow_all=True))
+    result = await gateway.handle(event)
     await adapter.send_text(event.source.chat_id, result.text or "")
 ```
 
@@ -197,6 +201,12 @@ prokop security show                 # действующие правила
 prokop security check "rm -rf ./build"   # решение без выполнения
 prokop security audit --limit 20     # журнал решений
 ```
+
+Инструмент `run_command` живёт в наборе `coding` (в `core` его нет) и
+исполняет одну команду **без оболочки**: argv-список или строка, разбираемая
+`shlex`; shell-метасимволы запрещены, `cwd` — только внутри рабочего корня
+(`PROKOP_WORKSPACE` или текущий каталог), деструктивные команды получают
+`DENY/ASK`, а решение пишется в аудит с маской секретов.
 
 Приоритет: жёсткий блок-лист → запрет из конфигурации → разрешение из
 конфигурации → подтверждение для опасных команд → разрешение. Жёсткий
@@ -281,7 +291,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **537 тестов**, все зелёные.
+На момент публикации — **775 тестов**, все зелёные.
 
 ## Спецификация
 

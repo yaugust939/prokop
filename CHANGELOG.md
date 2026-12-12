@@ -143,6 +143,56 @@
 - `agent_e2e.py` → `e2e_live.py` (устранён след старого имени `agent_core`).
 - README: актуальное число тестов.
 
+## [0.1.1] — 2026-12-12
+
+Домен доступа (`quota` + `promo`) вынесен из ядра в пакет `prokop_access`;
+в ядре остался домен-нейтральный шов. Это **ломающий** релиз по публичному
+API, выпущенный как patch намеренно: восстанавливается документированный
+`Gateway(run_turn)`, а не добавляется новая функциональность (см.
+`openspec/changes/prokop-access-port`).
+
+### Добавлено
+- **Шов ограничений хода** (`gateway/hooks.py`): `TurnContext`,
+  `TurnVerdict`, протокол `TurnHooks`; `Gateway(hooks=…, budget_factory=…)`.
+  `before_turn → None` — ход разрешён; исключение — ход не выполняется.
+- **`run_command` в наборе `coding`** (`tools/command.py`): argv без оболочки,
+  отказ на shell-метасимволах, `cwd` внутри рабочего корня, таймаут до 600 с,
+  усечение вывода; политика и аудит с маской секретов. В `core` его нет.
+- **Пакет `prokop_access`**: квоты, промокоды, планы, `AccessHooks` и
+  fail-closed `build_gateway`.
+- **`LocalBackend.run_argv`** — исполнение без оболочки.
+- **Провайдеры тарифов и бюджета в CLI** (`Context.pricing_provider`,
+  `budget_provider`).
+
+### Изменено
+- **Дефолт `Gateway`**: гейтвей поднимается и отвечает без квот
+  (`require_quota` удалён); строгий режим — `prokop_access.build_gateway`.
+- **`HandleResult.quota_error` → `turn_note`**; заметка `after_turn`
+  добавляется к ответу.
+- **`Budgets`** — generic cost-accounting: единицы задаёт вызывающий,
+  «₽» из докстрок убран.
+- **`toolsets`**: `run_command` в `coding`; псевдоним `all`/`*` тянет `coding`.
+
+### Удалено
+- **Домен из ядра**: `prokop.quota`, `prokop.promo` → `prokop_access.*`.
+- **Квотные параметры `Gateway`**: `require_quota`, `policy`, `pricing`,
+  `plan_resolver`, `quota_cost_estimate`, `quota_heartbeat_seconds`, `audit`;
+  `QuotaRequiredError`, `QUOTA_HEARTBEAT_SECONDS`, квотные методы
+  `SessionGuard`, поле `quota_error` — **ломающее изменение**, см. выше.
+- **Планы из ядра**: набор `pro`, `toolsets_for_plan`, `allows_heavy`,
+  `PRO_CLASS_PLANS`, `PLAN_TOOLSETS` → `prokop_access.plans`.
+
+### Исправлено
+- **fail-open `reserve`**: повтор по закрытому (`release`/`reap`) резерву —
+  отказ; чужой `user_key` — отказ.
+- **TOCTOU `campaign_status`**: активации под `RLock` + повторная проверка
+  бюджета кампании в `BEGIN IMMEDIATE`.
+- **`run_command`**: argv/`cwd`/метасимволы, деструктив → `DENY`/`ASK`
+  (не `ALLOW`), маска секретов в аудите.
+- **`hooks`**: `request_id`/состояние не попадают в текст отказа; сбой
+  `pricing.cost` возвращает резерв.
+- **Спеки**: `openspec validate --all --strict` — 0 ошибок (было 18/20).
+
 ## [0.1.0] — 2026-08-25
 
 Первый публичный релиз: ядро универсального агента prokop, реализованное

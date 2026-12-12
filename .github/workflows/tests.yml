@@ -33,6 +33,25 @@ jobs:
       - name: Run tests
         run: python -m pytest src/tests -q
 
+  # Поведенческие спеки — контракт ядра: без валидации они снова разойдутся
+  # с кодом (см. docs/AUDIT_2026-12-12.md, P0-3).
+  specs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install OpenSpec CLI
+        run: npm install -g @fission-ai/openspec@1.4.1
+
+      - name: Validate specs and changes
+        run: openspec validate --all --strict
+
   # Проверка, что в коде не осталось личных абсолютных путей и платформенных
   # хардкодов вне известных точек (см. docs/PLATFORM_NOTES.md).
   hygiene:

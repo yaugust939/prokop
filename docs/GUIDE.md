@@ -269,6 +269,7 @@ prokop doctor        # провайдер, путь, размер, способ 
 
 ### Адаптер платформы (Telegram и MAX)
 ```python
+from prokop.gateway.auth import SenderGate
 from prokop.gateway.engine import Gateway
 from prokop.gateway.telegram import TelegramAdapter   # или gateway.max.MaxAdapter
 
@@ -278,7 +279,10 @@ updates = await adapter.get_updates(offset, timeout=25)
 
 event = adapter.normalize(updates[0])              # → InboundEvent
 if event is not None:
-    result = await Gateway(run_turn).handle(event)  # авторизация → ход → ответ
+    # Квоты/лимиты — не свойство ядра: подключаются швом `hooks`.
+    # Без хуков гейтвей просто отвечает (дефолт без квот).
+    gateway = Gateway(run_turn, authorizer=SenderGate(allow_all=True))
+    result = await gateway.handle(event)           # авторизация → ход → ответ
     await adapter.send_text(event.source.chat_id, result.text or "")
 
 await adapter.disconnect()
@@ -426,10 +430,16 @@ b = LocalBackend(workdir="/tmp/prokop-work")
 print(b.run("echo hello && pwd").output)
 ```
 
+Тот же бэкенд стоит за инструментом `run_command` (набор `coding`, в `core`
+его нет): команда идёт argv-списком **без оболочки**, `cwd` — только внутри
+рабочего корня (`PROKOP_WORKSPACE` или текущий каталог), shell-метасимволы
+запрещены, деструктив получает `DENY/ASK`, решение пишется в аудит с маской
+секретов.
+
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 537 тестов
+python -m pytest tests -q        # 775 тестов
 ```
 
 ## 7. Устранение неполадок
