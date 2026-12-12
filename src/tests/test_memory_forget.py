@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -355,6 +356,60 @@ def test_forget_ignores_yo_vs_e(home):
     report = forget(home, "елка")
     assert report.jsonl == 2
     assert read_memory(home) == []
+
+
+def test_forget_keeps_other_facts_that_mention_the_word(home):
+    """Уровень следов: удаляются записи с ключом, а не вхождения в других фактах."""
+    write_memory(
+        home,
+        [
+            {
+                "at": "2026-12-01T10:00:00",
+                "kind": "fact",
+                "key": "город",
+                "value": "Тверь",
+                "session": "s1",
+            },
+            {
+                "at": "2026-12-01T10:01:00",
+                "kind": "fact",
+                "key": "маршрут",
+                "value": "через город Тверь",
+                "session": "s1",
+            },
+        ]
+    )
+
+    assert forget(home, "город").jsonl == 1
+    values = [line["value"] for line in read_memory(home)]
+    assert values == ["через город Тверь"], "другой факт не переписывается"
+
+
+def test_forget_preserves_broken_lines_in_backup(home, caplog):
+    """Нечитаемые строки JSONL не теряются молча: копия обновлена, в логе WARNING."""
+    path = write_memory(
+        home,
+        [
+            {
+                "at": "2026-12-01T10:00:00",
+                "kind": "fact",
+                "key": "город",
+                "value": "Тверь",
+                "session": "s1",
+            }
+        ],
+    )
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("{битая строка\n")
+
+    with caplog.at_level(logging.WARNING, logger="prokop.memory.resolver"):
+        report = forget(home, "город")
+
+    assert report.jsonl == 1
+    backup = path.with_name(path.name + ".bak")
+    assert backup.exists(), "копия с нечитаемой строкой должна остаться"
+    assert "битая строка" in backup.read_text(encoding="utf-8")
+    assert "нечитаемых" in caplog.text
 
 
 def test_forget_uses_given_paths_and_index(home):
