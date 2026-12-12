@@ -36,15 +36,15 @@
 
 ## 2. M-2. Recall 2.0: индекс, гибридный поиск, полное забывание (≤ 5 дней)
 
-- [ ] 2.1 `memory/store.py`: схема `memory_fts` (FTS5 + триграммы), идемпотентная миграция
+- [x] 2.1 `memory/store.py`: схема `memory_fts` (FTS5 + триграммы), идемпотентная миграция
       `memory.jsonl` (второй прогон +0 строк). Тест: `tests/test_memory_index.py`.
-- [ ] 2.2 `memory/retrieval.py`: гибрид FTS5 + токены, дедуп, порог, бюджет блока ≤ 2000 символов;
+- [x] 2.2 `memory/retrieval.py`: гибрид FTS5 + токены, дедуп, порог, бюджет блока ≤ 2000 символов;
       при индексе JSONL не читается (monkeypatch `_read`). Тест: `tests/test_memory_retrieval.py`.
-- [ ] 2.3 `memory/resolver.py`: дедуп по ключу, `superseded_by`, TTL; `forget` чистит
+- [x] 2.3 `memory/resolver.py`: дедуп по ключу, `superseded_by`, TTL; `forget` чистит
       `memory.jsonl`, `memory_fts`, `messages_fts`; разрушающий режим — флаг `--all`.
       Тесты: `tests/test_memory_forget.py`, `tests/test_store.py`.
-- [ ] 2.4 `paths.DATABASE_NAME` → `state.db` с миграцией из `sessions.db`; обновить `test_paths`.
-- [ ] 2.5 Спеки `memory`/`cli` синхронизировать; `CHANGELOG.md`.
+- [x] 2.4 `paths.DATABASE_NAME` → `state.db` с миграцией из `sessions.db`; обновить `test_paths`.
+- [x] 2.5 Спеки `memory`/`cli` синхронизировать; `CHANGELOG.md`.
 
 **Приёмка M-2:** p95 prefetch ≤ 200 мс на профиле с 500 фактов; после `forget` — 0 следов
 ключа в трёх хранилищах; полный прогон зелёный.
