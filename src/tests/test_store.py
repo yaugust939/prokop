@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import io
+import logging
 
 import pytest
 
-from prokop.store.sessions import SessionStore
+from prokop.store.sessions import (
+    LEGACY_DB_FILENAME,
+    SCHEMA_VERSION,
+    SessionStore,
+    migrate_legacy_db,
+)
 from prokop.store.search import (
     search_messages,
     search_sessions,
@@ -101,3 +107,96 @@ def test_export_import_roundtrip(store, home):
     again = import_sessions(target, io.StringIO(buffer.getvalue()))
     assert again.skipped_existing == 1
     target.close()
+
+
+def test_legacy_sessions_db_migrated_once(home, caplog):
+    """``sessions.db`` копируется в ``state.db`` один раз; источник остаётся."""
+    home.mkdir(parents=True, exist_ok=True)
+    legacy = SessionStore(home, db_name=LEGACY_DB_FILENAME)
+    sid = legacy.create_session(model="legacy-model")
+    legacy.close()
+    assert (home / LEGACY_DB_FILENAME).exists()
+    assert not (home / "state.db").exists()
+
+    with caplog.at_level(logging.INFO, logger="prokop.store.sessions"):
+        migrated = SessionStore(home)
+    try:
+        assert (home / "state.db").exists()
+        assert (home / LEGACY_DB_FILENAME).exists(), "источник миграции не удаляется"
+        assert migrated.get_session(sid)["model"] == "legacy-model"
+        assert any("копия создана" in record.getMessage() for record in caplog.records)
+    finally:
+        migrated.close()
+
+    # Источник изменился уже после миграции: state.db не перезаписывается.
+    later = SessionStore(home, db_name=LEGACY_DB_FILENAME)
+    later_sid = later.create_session(model="later-model")
+    later.close()
+    assert not migrate_legacy_db(home), "повторный вызов — no-op"
+
+    reopened = SessionStore(home)
+    try:
+        assert reopened.get_session(sid)["model"] == "legacy-model"
+        assert reopened.get_session(later_sid) is None
+    finally:
+        reopened.close()
+
+
+def test_state_db_schema_version(home):
+    """Схема помечена версией 1; уже большая версия не понижается."""
+    first = SessionStore(home)
+    version = first._conn.execute("PRAGMA user_version").fetchone()[0]
+    assert version == SCHEMA_VERSION == 1
+    first._conn.execute("PRAGMA user_version = 2")
+    first.close()
+
+    second = SessionStore(home)
+    try:
+        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    finally:
+        second.close()
+
+
+def test_migration_is_atomic_on_copy_failure(home, monkeypatch):
+    """Сбой копирования не оставляет частичный ``state.db`` и ``*.tmp``."""
+    home.mkdir(parents=True, exist_ok=True)
+    legacy = SessionStore(home, db_name=LEGACY_DB_FILENAME)
+    legacy.create_session(model="legacy-model")
+    legacy.close()
+
+    def broken_copy(*args, **kwargs):
+        raise OSError("диск недоступен")
+
+    monkeypatch.setattr("prokop.store.sessions.shutil.copyfile", broken_copy)
+    assert migrate_legacy_db(home) is False
+    assert not (home / "state.db").exists(), "частичная копия не должна появляться"
+    assert list(home.glob("*.tmp")) == []
+
+
+def test_migration_replaces_empty_or_broken_state_db(home):
+    """Пустой или битый ``state.db`` считается отсутствующим и заменяется копией."""
+    home.mkdir(parents=True, exist_ok=True)
+    legacy = SessionStore(home, db_name=LEGACY_DB_FILENAME)
+    sid = legacy.create_session(model="legacy-model")
+    legacy.close()
+
+    # Пустой файл — как после прерванного копирования.
+    (home / "state.db").write_bytes(b"")
+    store = SessionStore(home)
+    try:
+        assert store.get_session(sid)["model"] == "legacy-model"
+    finally:
+        store.close()
+    assert list(home.glob("*.tmp")) == []
+
+    # Битый файл — тоже не преграда данным пользователя.
+    (home / "state.db").unlink()
+    (home / "state.db").write_bytes(b"not a sqlite database")
+    assert migrate_legacy_db(home) is True
+    store = SessionStore(home)
+    try:
+        assert store.get_session(sid)["model"] == "legacy-model"
+    finally:
+        store.close()
+    assert list(home.glob("*.tmp")) == []
+

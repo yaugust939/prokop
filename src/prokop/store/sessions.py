@@ -4,20 +4,37 @@
 сообщений, снапшотов системных промптов (по хэшу), учёта использования
 модели и мета-ключей. Запись — в транзакции (атомарна на уровне БД);
 аренда хода не даёт двум процессам писать в один разговор одновременно.
+
+Прежняя база профиля называлась ``sessions.db``. При первом открытии
+``state.db`` отсутствующий файл копируется из неё (:func:`migrate_legacy_db`);
+источник не удаляется, повторный вызов ничего не делает.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from prokop import paths
+from prokop.logging_setup import get_logger
 from prokop.timeutil import utcnow
 
-DB_FILENAME = "state.db"
+log = get_logger("store.sessions")
+
+DB_FILENAME = paths.DATABASE_NAME
+
+#: Имя прежней базы профиля (источник разовой миграции, не удаляется).
+LEGACY_DB_FILENAME = "sessions.db"
+
+#: Версия схемы ``state.db`` (хранится в ``PRAGMA user_version``).
+SCHEMA_VERSION = 1
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -90,20 +107,86 @@ CREATE TABLE IF NOT EXISTS leases (
 """
 
 
+def _is_usable_db(path: Path) -> bool:
+    """Есть ли по пути читаемая база SQLite (пустой/битый файл — не база)."""
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute("PRAGMA schema_version").fetchone()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return False
+    return True
+
+
+def migrate_legacy_db(home: Path, db_name: str = DB_FILENAME) -> bool:
+    """Скопировать ``sessions.db`` профиля в ``state.db``, один раз.
+
+    Миграция неразрушающая и атомарная:
+
+    - выполняется только когда нового файла нет (или он пустой/битый), а
+      прежний есть — иначе недописанный ``state.db`` навсегда закрыл бы путь
+      к данным пользователя;
+    - копия кладётся в ``state.db.tmp`` и подменяет цель ``os.replace``:
+      падение на любом шаге не оставляет частичный ``state.db``;
+    - источник остаётся на месте (откат — удалить ``state.db``);
+    - повторный вызов ничего не делает.
+
+    Возвращает ``True``, если копия создана этим вызовом.
+    """
+    home = Path(home)
+    target = home / db_name
+    legacy = home / LEGACY_DB_FILENAME
+    if target == legacy or not legacy.exists() or _is_usable_db(target):
+        return False
+    wal = legacy.with_name(legacy.name + "-wal")
+    if wal.exists() and wal.stat().st_size > 0:
+        log.warning(
+            "%s содержит незафиксированный WAL: копия может не включать последние записи",
+            legacy.name,
+        )
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(legacy, tmp)
+        paths.replace_file(tmp, target)
+    except OSError as exc:
+        log.warning("Миграция %s не удалась: %s", legacy.name, exc)
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+        return False
+    log.info("%s → %s: копия создана, источник сохранён", legacy, target)
+    return True
+
+
 class SessionStore:
     """Хранилище сессий и сообщений."""
 
     def __init__(self, home: Path, db_name: str = DB_FILENAME) -> None:
         self.path = Path(home) / db_name
         Path(home).mkdir(parents=True, exist_ok=True)
+        migrate_legacy_db(home, db_name)
         self._conn = sqlite3.connect(str(self.path), isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        self._ensure_schema_version()
 
     def close(self) -> None:
         self._conn.close()
+
+    # --- схема ---------------------------------------------------------
+
+    def _ensure_schema_version(self) -> None:
+        """Проставить ``user_version``; уже большая версия не понижается."""
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if version < SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # --- сессии ------------------------------------------------------
 

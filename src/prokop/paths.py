@@ -3,7 +3,7 @@
 Единственный источник истины о расположении состояния — модуль
 :mod:`prokop.home` (``PROKOP_HOME`` или ``~/.prokop``; профиль —
 ``PROKOP_PROFILE`` или ``default``). Здесь живут только именованные
-подкаталоги и файлы профиля (логи, база сессий, провайдеры).
+подкаталоги и файлы профиля (логи, база состояния, память, провайдеры).
 
 Модуль намеренно **не знает о платформе**: раскладка каталогов одинакова на
 Windows, macOS и Linux. Различия окружения задаются переменной
@@ -12,6 +12,8 @@ Windows, macOS и Linux. Различия окружения задаются п
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 from . import home
@@ -31,8 +33,14 @@ MEMORY_PROVIDERS_DIR = "memory_providers"
 #: Имя подкаталога логов.
 LOGS_DIR = "logs"
 
-#: Имя файла базы данных сессий.
-DATABASE_NAME = "sessions.db"
+#: Имя подкаталога памяти профиля (JSONL и индекс памяти).
+MEMORY_DIR = "memory"
+
+#: Имя файла базы состояния профиля (сессии, сообщения, мета).
+DATABASE_NAME = "state.db"
+
+#: Имя файла индекса памяти профиля (SQLite FTS5).
+MEMORY_INDEX_NAME = "memory.db"
 
 
 def resolve_base() -> Path:
@@ -60,8 +68,43 @@ def resolve_data_path(profile: str | None = None) -> Path:
 
 
 def resolve_database_path(profile: str | None = None) -> Path:
-    """Возвращает путь к SQLite-базе сессий профиля."""
+    """Возвращает путь к SQLite-базе состояния профиля (``state.db``)."""
     return resolve_home(profile) / DATABASE_NAME
+
+
+def database_path(home: Path | str) -> Path:
+    """Путь к базе состояния в конкретном домашнем каталоге профиля.
+
+    Единственная точка, где имя базы соединяется с каталогом: профиль может
+    быть передан и именем (:func:`resolve_database_path`), и готовым каталогом
+    (CLI-контекст, тесты) — имя файла в обоих случаях одно.
+    """
+    return Path(home) / DATABASE_NAME
+
+
+def replace_file(source: Path | str, target: Path | str, *, attempts: int = 3) -> None:
+    """Атомарно подменить файл, переживая кратковременную блокировку.
+
+    ``os.replace`` на Windows может получить отказ, если свежесозданный файл в
+    этот момент сканирует антивирус или индексатор. Делается ``attempts``
+    попыток с короткой паузой (значение меньше 1 считается одной попыткой), а
+    после последней ошибка пробрасывается — молча терять данные нельзя.
+    """
+    src, dst = str(source), Path(target)
+    tries = max(int(attempts), 1)
+    for attempt in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
+def resolve_memory_index_path(profile: str | None = None) -> Path:
+    """Возвращает путь к индексу памяти профиля (``<дом>/memory/memory.db``)."""
+    return resolve_home(profile) / MEMORY_DIR / MEMORY_INDEX_NAME
 
 
 def resolve_logs_path(profile: str | None = None) -> Path:

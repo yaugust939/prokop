@@ -223,6 +223,45 @@ def test_memory_context_goes_to_user_message(tmp_path):
     assert "Москва" not in (turn.system_prompt_state.content or "")
 
 
+def test_index_mode_injects_fact_only_into_user_message(tmp_path):
+    """Индексный режим: факт приходит из memory.db и только в user-сообщение."""
+    config = Config()
+    manager = commands.build_manager(config, tmp_path)
+    provider = manager.external
+    assert provider.retrieval == "index"
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "город", "value": "Москва"})
+    )
+    assert (tmp_path / "memory" / "memory.db").exists(), "индекс не создан"
+
+    turn = _run_agent_turn(manager, "какой город")
+    user_message = turn.messages[0].content or ""
+    prompt = turn.system_prompt_state.content or ""
+    assert "Москва" in user_message
+    assert "Москва" not in prompt
+    assert "память" not in prompt.lower()
+
+
+def test_prompt_hash_stable_in_index_mode(tmp_path):
+    """Два хода и сохранение факта в индексном режиме не меняют sha256 промпта."""
+    config = Config()
+    first = _run_agent_turn(commands.build_manager(config, tmp_path), "первый ход")
+
+    manager = commands.build_manager(config, tmp_path)
+    assert manager.external.retrieval == "index"
+    asyncio.run(
+        manager.external.handle_tool_call("memory_save", {"key": "стек", "value": "Python"})
+    )
+    asyncio.run(manager.shutdown())
+    assert (tmp_path / "memory" / "memory.db").exists()
+
+    second = _run_agent_turn(commands.build_manager(config, tmp_path), "ход про стек")
+    assert prompt_hash(first.system_prompt_state.content or "") == prompt_hash(
+        second.system_prompt_state.content or ""
+    )
+
+
+
 # --- (в) отказоустойчивость ------------------------------------------------
 
 

@@ -19,6 +19,7 @@ from prokop.cli import commands
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context
 from prokop.cli.main import EXIT_OK, main
 from prokop.config import Config
+from prokop.memory.store import SCHEMA_VERSION
 
 
 # --- вспомогательное ------------------------------------------------------
@@ -279,6 +280,146 @@ def test_doctor_survives_unreadable_memory_file(tmp_path, monkeypatch):
     ctx = make_ctx(tmp_path)
     assert main(["doctor"], context=ctx) == EXIT_OK
     assert "размер недоступен" in out(ctx)
+
+
+def test_doctor_reports_state_db(tmp_path):
+    """doctor: чек «база» показывает путь state.db и версию схемы."""
+    from prokop.store.sessions import SessionStore
+
+    store = SessionStore(tmp_path / "home")
+    store.create_session()
+    store.close()
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "state.db" in text
+    assert "user_version=1" in text
+
+
+def test_doctor_warns_about_legacy_sessions_db(tmp_path):
+    """Оставшийся sessions.db — предупреждение в чеке «база», не ошибка запуска."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    (home / "sessions.db").write_text("legacy", encoding="utf-8")
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "sessions.db" in out(ctx)
+    assert "предупреждение" in out(ctx)
+
+
+def test_doctor_reports_memory_index(tmp_path):
+    """doctor: чек «память» показывает memory.db, записи, версию схемы и режим."""
+    import asyncio
+
+    from prokop.memory.file_provider import FileMemoryProvider
+
+    home = tmp_path / "home"
+    path = home / "memory" / "memory.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"kind": "fact", "key": "стек", "value": "Python"}\n', encoding="utf-8"
+    )
+    provider = FileMemoryProvider(home)
+    asyncio.run(provider.prefetch("стек"))
+    asyncio.run(provider.shutdown())
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "memory.db" in text
+    assert f"schema_version={SCHEMA_VERSION}" in text
+    assert "режим index" in text
+
+
+def test_memory_forget_all_clears_profile(tmp_path):
+    """`memory forget --all`: JSONL и индекс пусты, отчёт с числами в --json."""
+    import asyncio
+
+    from prokop.memory.file_provider import FileMemoryProvider
+
+    home = tmp_path / "home"
+    provider = FileMemoryProvider(home)
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "город", "value": "Москва"})
+    )
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "стек", "value": "Python"})
+    )
+    asyncio.run(provider.shutdown())
+
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "memory", "forget", "--all"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["all"] is True
+    assert payload["mode"] == "index"
+    assert payload["removed"]["jsonl"] == 2
+    assert payload["removed"]["index"] == 2
+    assert payload["removed"]["messages"] == 0
+
+    ctx2 = make_ctx(tmp_path)
+    assert main(["--json", "memory", "list"], context=ctx2) == EXIT_OK
+    assert json.loads(out(ctx2))["count"] == 0
+    assert not (home / "memory" / "memory.jsonl").read_text(encoding="utf-8").strip()
+
+
+def test_memory_forget_all_without_profile_is_ok(tmp_path):
+    """Забывание в пустом профиле: нули и код 0, без исключений."""
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "memory", "forget", "--all"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["removed"] == {"jsonl": 0, "index": 0, "messages": 0}
+
+
+def test_memory_list_json_has_no_index_id(tmp_path):
+    """Служебный ``id`` индекса не протекает в CLI-вывод."""
+    import asyncio
+
+    from prokop.memory.file_provider import FileMemoryProvider
+
+    home = tmp_path / "home"
+    provider = FileMemoryProvider(home)
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "город", "value": "Москва"})
+    )
+    asyncio.run(provider.shutdown())
+
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "memory", "list"], context=ctx) == EXIT_OK
+    facts = json.loads(out(ctx))["facts"]
+    assert facts and facts[0]["key"] == "город"
+    assert "id" not in facts[0]
+    assert "superseded_by" not in facts[0]
+
+    ctx2 = make_ctx(tmp_path)
+    assert main(["--json", "memory", "search", "город"], context=ctx2) == EXIT_OK
+    records = json.loads(out(ctx2))["records"]
+    assert records and "id" not in records[0]
+
+
+def test_doctor_does_not_create_memory_index(tmp_path):
+    """doctor читает индекс только на чтение и не создаёт его при отсутствии."""
+    home = tmp_path / "home"
+    path = home / "memory" / "memory.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"kind": "fact", "key": "стек", "value": "Python"}\n', encoding="utf-8"
+    )
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "memory.db" in out(ctx)
+    assert "ещё нет" in out(ctx)
+    assert not (home / "memory" / "memory.db").exists(), "doctor не создаёт индекс"
+
+
+def test_memory_forget_requires_key_or_all(tmp_path):
+    """Без ключа и без --all — ошибка использования, а не разрушающее действие."""
+    ctx = make_ctx(tmp_path)
+    assert main(["memory", "forget"], context=ctx) == EXIT_USAGE
+    assert "ключ или --all" in err(ctx)
+
 
 
 def test_sessions_show_unknown_is_usage_error(tmp_path):

@@ -18,13 +18,16 @@ from typing import Any, Callable, Mapping, Optional
 from prokop.config import Config
 from prokop.logging_setup import get_logger
 from prokop.memory.file_provider import (
+    DEFAULT_BUDGET_CHARS,
     DEFAULT_MAX_RECORDS,
+    DEFAULT_MIN_SCORE,
     DEFAULT_PREFETCH_LIMIT,
     MEMORY_FILENAME,
     FileMemoryProvider,
 )
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
+from prokop.paths import resolve_memory_index_path
 
 log = get_logger("memory.factory")
 
@@ -49,12 +52,35 @@ def _positive_int(value: Any, default: int) -> int:
     return int(value) if value > 0 else default
 
 
+def _retrieval_mode(options: Mapping[str, Any]) -> str:
+    """Режим поиска: ``index`` (по умолчанию) или ``legacy``.
+
+    ``index: false`` — тот же откат, что и ``retrieval: legacy``: файл памяти
+    читается и пишется как раньше, индекс не создаётся.
+    """
+    if options.get("index") is False:
+        return "legacy"
+    return "legacy" if str(options.get("retrieval") or "").strip().lower() == "legacy" else "index"
+
+
+def _score(value: Any, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return min(max(float(value), 0.0), 1.0)
+
+
 def _build_file(home: Path, options: Mapping[str, Any]) -> MemoryProvider:
+    index_path = options.get("index_path")
     return FileMemoryProvider(
         home,
         filename=str(options.get("filename") or MEMORY_FILENAME),
         max_records=_positive_int(options.get("max_records"), DEFAULT_MAX_RECORDS),
         prefetch_limit=_positive_int(options.get("prefetch_limit"), DEFAULT_PREFETCH_LIMIT),
+        index_path=Path(index_path) if index_path else resolve_memory_index_path(home),
+        retrieval=_retrieval_mode(options),
+        budget_chars=_positive_int(options.get("budget_chars"), DEFAULT_BUDGET_CHARS),
+        digest_ttl_days=_positive_int(options.get("digest_ttl_days"), 0),
+        min_score=_score(options.get("min_score"), DEFAULT_MIN_SCORE),
     )
 
 
