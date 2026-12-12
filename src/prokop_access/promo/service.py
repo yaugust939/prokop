@@ -15,15 +15,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from prokop.logging_setup import get_logger
-from prokop.promo.codes import (
+from prokop_access.promo.codes import (
     CHANNELS,
     generate_code,
     is_valid_code,
     normalize_code,
 )
-from prokop.promo.store import PromoStore
-from prokop.quota.policy import QuotaPolicy, load_policy
-from prokop.quota.store import QuotaStore
+from prokop_access.promo.store import PromoStore
+from prokop_access.quota.policy import QuotaPolicy, load_policy
+from prokop_access.quota.store import QuotaStore
 from prokop.timeutil import utcnow
 
 log = get_logger("promo.service")

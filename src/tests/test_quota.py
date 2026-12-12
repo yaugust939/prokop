@@ -6,11 +6,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from prokop.promo.service import PromoService
-from prokop.promo.store import PromoStore
-from prokop.quota.check import QuotaGuard
-from prokop.quota.policy import load_policy
-from prokop.quota.store import QuotaStore
+from prokop_access.promo.service import PromoService
+from prokop_access.promo.store import PromoStore
+from prokop_access.quota.check import QuotaGuard
+from prokop_access.quota.policy import load_policy
+from prokop_access.quota.store import QuotaStore
 
 MSK = timezone(timedelta(hours=3))
 

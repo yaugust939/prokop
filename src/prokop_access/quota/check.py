@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from prokop.logging_setup import get_logger
-from prokop.quota.policy import (
+from prokop_access.quota.policy import (
     WINDOWS,
     PlanLimits,
     QuotaPolicy,
@@ -35,7 +35,7 @@ from prokop.quota.policy import (
     next_reset,
     resolve_timezone,
 )
-from prokop.quota.store import QuotaStore
+from prokop_access.quota.store import QuotaStore
 from prokop.timeutil import utcnow
 
 log = get_logger("quota.check")

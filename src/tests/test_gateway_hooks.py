@@ -30,6 +30,25 @@ def gateway(run_turn, **kwargs) -> Gateway:
     return Gateway(run_turn, authorizer=SenderGate(allow_all=True), **kwargs)
 
 
+def test_gateway_signature_has_only_neutral_seam():
+    """В ядре не осталось квотных параметров: только ``hooks``/``budget_factory``."""
+    import inspect
+
+    params = inspect.signature(Gateway).parameters
+    legacy = (
+        "require_quota",
+        "policy",
+        "pricing",
+        "plan_resolver",
+        "quota_cost_estimate",
+        "quota_heartbeat_seconds",
+        "audit",
+    )
+    assert [name for name in legacy if name in params] == []
+    assert "hooks" in params
+    assert "budget_factory" in params
+
+
 def test_gateway_without_hooks_and_quota_responds():
     """``hooks=None`` и квоты не подключены → ход исполняется, RESPONDED."""
     calls: list[str] = []

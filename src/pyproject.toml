@@ -32,10 +32,12 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["prokop*"]
+# ``prokop`` — ядро; ``prokop_access`` — форк домена доступа (квоты, промокоды,
+# планы). Пакеты раздельные: ядро не импортирует ``prokop_access``.
+include = ["prokop", "prokop.*", "prokop_access", "prokop_access.*"]
 
 [tool.setuptools.package-data]
-prokop = ["quota/quotas.yaml"]
+prokop_access = ["quota/quotas.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

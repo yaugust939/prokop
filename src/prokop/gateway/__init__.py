@@ -16,13 +16,7 @@ from prokop.gateway.adapters import (
 )
 from prokop.gateway.auth import AuthDecision, SenderGate, UnauthorizedPolicy
 from prokop.gateway.cache import AgentCache, ResponseCache
-from prokop.gateway.engine import (
-    QUOTA_HEARTBEAT_SECONDS,
-    Gateway,
-    HandleOutcome,
-    HandleResult,
-    QuotaRequiredError,
-)
+from prokop.gateway.engine import Gateway, HandleOutcome, HandleResult
 from prokop.gateway.events import (
     CONTROL_NEW,
     CONTROL_RESET,
@@ -91,6 +85,4 @@ __all__ = [
     "Gateway",
     "HandleResult",
     "HandleOutcome",
-    "QuotaRequiredError",
-    "QUOTA_HEARTBEAT_SECONDS",
 ]

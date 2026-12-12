@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from prokop.promo.codes import (
+from prokop_access.promo.codes import (
     ALPHABET,
     CHANNELS,
     channel_of,
@@ -10,14 +10,14 @@ from prokop.promo.codes import (
     is_valid_code,
     normalize_code,
 )
-from prokop.promo.commands import AccessCommands, CommandRequest, parse_command
-from prokop.promo.service import (
+from prokop_access.promo.commands import AccessCommands, CommandRequest, parse_command
+from prokop_access.promo.service import (
     ActivationResult,
     CampaignStatus,
     PlanInfo,
     PromoService,
 )
-from prokop.promo.store import PromoStore
+from prokop_access.promo.store import PromoStore
 
 __all__ = [
     "ALPHABET",

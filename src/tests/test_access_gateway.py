@@ -1,4 +1,8 @@
-"""Связка доступа с ходом: гейтвей, кэш, наборы, бюджеты и команды."""
+"""Связка доступа с ходом: гейтвей через шов hooks, кэш, наборы, бюджеты.
+
+Ядро домена не знает: квоты и промокоды подключаются снаружи объектом
+``AccessHooks`` и фабрикой бюджетов. Тесты проверяют именно такую сборку.
+"""
 
 from __future__ import annotations
 
@@ -13,15 +17,15 @@ from prokop.gateway.auth import SenderGate
 from prokop.gateway.cache import ResponseCache
 from prokop.gateway.engine import Gateway, HandleOutcome
 from prokop.gateway.events import Author, InboundEvent, Source
-from prokop.gateway.guard import SessionGuard
 from prokop.loop.budgets import Budgets
-from prokop.promo.commands import AccessCommands
-from prokop.promo.service import PromoService
-from prokop.promo.store import PromoStore
-from prokop.quota.check import QuotaGuard
-from prokop.quota.policy import load_policy
-from prokop.quota.store import QuotaStore
-from prokop.tools.toolsets import allows_heavy, toolsets_for_plan
+from prokop_access.hooks import AccessHooks
+from prokop_access.plans import allows_heavy, toolsets_for_plan
+from prokop_access.promo.commands import AccessCommands
+from prokop_access.promo.service import PromoService
+from prokop_access.promo.store import PromoStore
+from prokop_access.quota.check import QuotaGuard
+from prokop_access.quota.policy import load_policy
+from prokop_access.quota.store import QuotaStore
 
 MSK = timezone(timedelta(hours=3))
 
@@ -46,20 +50,26 @@ def access(tmp_path):
     promo_store.close()
 
 
+def gateway_for(run_turn, hooks: AccessHooks, **kwargs) -> Gateway:
+    """Гейтвей с подключённым доменом: шов доступа и бюджеты плана."""
+    return Gateway(
+        run_turn,
+        authorizer=SenderGate(allow_all=True),
+        hooks=hooks,
+        budget_factory=hooks.budget_for,
+        **kwargs,
+    )
+
+
 def test_gateway_stops_at_quota_without_calling_model(access):
-    _, quota, _ = access
+    _, quota, promo = access
     calls: list[str] = []
 
     async def run_turn(session: str, text: str) -> str:
         calls.append(text)
         return "ответ"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-    )
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo))
 
     outcomes = [asyncio.run(gateway.handle(event("привет"))) for _ in range(5)]
 
@@ -70,17 +80,12 @@ def test_gateway_stops_at_quota_without_calling_model(access):
 
 
 def test_gateway_releases_quota_on_failure(access):
-    _, quota, _ = access
+    _, quota, promo = access
 
     async def broken(session: str, text: str) -> str:
         raise RuntimeError("модель недоступна")
 
-    gateway = Gateway(
-        broken,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-    )
+    gateway = gateway_for(broken, AccessHooks(quota, promo))
 
     with pytest.raises(RuntimeError):
         asyncio.run(gateway.handle(event("привет")))
@@ -90,19 +95,15 @@ def test_gateway_releases_quota_on_failure(access):
 
 
 def test_cache_hit_does_not_charge_message(access):
-    _, quota, _ = access
+    _, quota, promo = access
     calls: list[str] = []
 
     async def run_turn(session: str, text: str) -> str:
         calls.append(text)
         return "ответ"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        response_cache=ResponseCache(),
+    gateway = gateway_for(
+        run_turn, AccessHooks(quota, promo), response_cache=ResponseCache()
     )
 
     first = asyncio.run(gateway.handle(event("повтори меня")))
@@ -123,11 +124,9 @@ def test_gateway_routes_access_commands_before_model(access):
         calls.append(text)
         return "ответ"
 
-    gateway = Gateway(
+    gateway = gateway_for(
         run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
+        AccessHooks(quota, promo),
         command_handler=lambda text, platform, user_id: commands.handle(
             text, platform=platform, user_id=user_id
         ),
@@ -138,6 +137,37 @@ def test_gateway_routes_access_commands_before_model(access):
     assert result.outcome is HandleOutcome.COMMAND
     assert "План: free" in result.text
     assert calls == []
+    assert quota.store.hour_usage("telegram:u1", "msg") == 0
+
+
+def test_denied_turn_leaves_no_open_reserve(access):
+    """Отказ по лимиту не оставляет открытого резерва: возвращать нечего."""
+    _, quota, promo = access
+
+    async def run_turn(session: str, text: str) -> str:
+        return "ответ"
+
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo))
+
+    outcomes = [asyncio.run(gateway.handle(event("привет"))) for _ in range(5)]
+
+    assert outcomes[4].outcome is HandleOutcome.LIMIT
+    assert quota.store.open_requests("telegram:u1") == []
+
+
+def test_doc_turn_charges_doc_resource(access):
+    """``doc=True`` списывает ресурс ``doc``, а не сообщение."""
+    _, quota, promo = access
+
+    async def run_turn(session: str, text: str) -> str:
+        return "ответ"
+
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo, doc=True))
+
+    result = asyncio.run(gateway.handle(event("разбери документ")))
+
+    assert result.outcome is HandleOutcome.RESPONDED
+    assert quota.store.hour_usage("telegram:u1", "doc") == 1
     assert quota.store.hour_usage("telegram:u1", "msg") == 0
 
 
@@ -199,8 +229,8 @@ def test_owner_commands_grant_and_quota(access):
 
 
 def test_counter_failure_releases_nothing_because_reserve_is_inside_try(access):
-    """Сбой сборки агента до резерва не оставляет «висящего» резерва."""
-    _, quota, _ = access
+    """Сбой сборки агента до входа в ход не оставляет «висящего» резерва."""
+    _, quota, promo = access
 
     def boom(session: str):
         raise RuntimeError("агент не собрался")
@@ -208,12 +238,8 @@ def test_counter_failure_releases_nothing_because_reserve_is_inside_try(access):
     async def run_turn(session: str, text: str) -> str:
         return "ответ"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        agent_factory=boom,
+    gateway = gateway_for(
+        run_turn, AccessHooks(quota, promo), agent_factory=boom
     )
 
     with pytest.raises(RuntimeError):
@@ -225,8 +251,8 @@ def test_counter_failure_releases_nothing_because_reserve_is_inside_try(access):
 
 
 def test_turn_cost_is_written_to_journal(access):
-    """Ход через Gateway пишет фактический ``cost`` и бюджет кампании видит его."""
-    _, quota, _ = access
+    """Ход через шов пишет фактический ``cost``; бюджет кампании видит его."""
+    _, quota, promo = access
 
     class Facts:
         final_response = "ответ"
@@ -238,13 +264,7 @@ def test_turn_cost_is_written_to_journal(access):
     async def run_turn(session: str, text: str) -> Facts:
         return Facts()
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        policy=load_policy(),
-    )
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo))
 
     result = asyncio.run(gateway.handle(event("сколько стоит ответ")))
 
@@ -261,7 +281,7 @@ def test_turn_cost_is_written_to_journal(access):
 
 def test_failed_turn_result_releases_quota(access):
     """Сбой хода нормальным возвратом (``result.failed``) возвращает резерв."""
-    _, quota, _ = access
+    _, quota, promo = access
 
     class Failed:
         final_response = None
@@ -274,12 +294,7 @@ def test_failed_turn_result_releases_quota(access):
     async def run_turn(session: str, text: str) -> Failed:
         return Failed()
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-    )
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo))
 
     result = asyncio.run(gateway.handle(event("привет")))
 
@@ -294,19 +309,15 @@ def test_failed_turn_result_releases_quota(access):
 
 def test_response_cache_is_scoped_per_user(access):
     """Одинаковый текст разных пользователей не отдаёт чужой ответ."""
-    _, quota, _ = access
+    _, quota, promo = access
     calls: list[str] = []
 
     async def run_turn(session: str, text: str) -> str:
         calls.append(text)
         return f"ответ {len(calls)}"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        response_cache=ResponseCache(),
+    gateway = gateway_for(
+        run_turn, AccessHooks(quota, promo), response_cache=ResponseCache()
     )
 
     first = asyncio.run(gateway.handle(event("один вопрос", user="u1")))
@@ -325,7 +336,7 @@ def test_response_cache_is_scoped_per_user(access):
 
 
 def test_gateway_uses_plan_from_promo_activation(access):
-    """Активация кода расширяет лимиты гейтвея до pro_beta, истечение — free."""
+    """Активация кода расширяет лимиты шва до pro_beta, истечение — free."""
     policy, quota, promo = access
     def resolver(key: str) -> str:
         return promo.plan_for(key).plan
@@ -338,13 +349,7 @@ def test_gateway_uses_plan_from_promo_activation(access):
     async def run_turn(session: str, text: str) -> str:
         return "ответ"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=resolver,
-        policy=policy,
-    )
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo))
 
     assert promo.activate(code, "telegram", "plan-user", now=issued).ok
     state = quota.state("telegram:plan-user", plan=promo.plan_for("telegram:plan-user").plan)
@@ -371,7 +376,7 @@ def test_gateway_uses_plan_from_promo_activation(access):
 
 
 def test_gateway_sets_cost_budget_from_plan(access):
-    """Бюджет хода — ``cost_per_request`` плана: 5 ₽ у free, 15 ₽ у pro_beta."""
+    """Бюджет хода — ``cost_per_request`` плана: 5 у free, 15 у pro_beta."""
     policy, quota, promo = access
     def resolver(key: str) -> str:
         return promo.plan_for(key).plan
@@ -382,13 +387,7 @@ def test_gateway_sets_cost_budget_from_plan(access):
         seen.append(budgets.cost_budget if budgets is not None else None)
         return "ответ"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=resolver,
-        policy=policy,
-    )
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo))
 
     asyncio.run(gateway.handle(event("раз", user="budget-user")))
     code = promo.issue("ART", 1, batch="party-10-art")[0]
@@ -439,77 +438,17 @@ def test_promo_command_activates_and_plan_shows_it(access):
     assert commands.handle("/weather", platform="telegram", user_id="u3") is None
 
 
-# --- B2: квоты обязательны по умолчанию ---------------------------------
-
-
-def test_gateway_refuses_to_start_without_quota(access):
-    """``require_quota=True`` (строгий режим, явно): без квоты/резолвера — отказ."""
-    from prokop.gateway.engine import QuotaRequiredError
-
-    _, quota, _ = access
-
-    async def run_turn(session: str, text: str) -> str:
-        return "ответ"
-
-    with pytest.raises(QuotaRequiredError) as no_quota:
-        Gateway(
-            run_turn,
-            guard=SessionGuard(),
-            plan_resolver=quota.plan_for,
-            require_quota=True,
-        )
-    assert "guard.quota" in str(no_quota.value)
-
-    with pytest.raises(QuotaRequiredError) as no_plan:
-        Gateway(run_turn, guard=SessionGuard(quota=quota), require_quota=True)
-    assert "plan_resolver" in str(no_plan.value)
-
-    # Явный отказ от режима — только руками, с предупреждением в лог.
-    gateway = Gateway(run_turn, guard=SessionGuard(), require_quota=False)
-    assert gateway.guard.quota is None
-
-
-def test_gateway_with_quota_and_plan_resolver_applies_limits(access):
-    """В режиме беты гейтвей стартует и лимиты плана действительно работают."""
-    _, quota, _ = access
-    calls: list[str] = []
-
-    async def run_turn(session: str, text: str) -> str:
-        calls.append(text)
-        return "ответ"
-
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        require_quota=True,
-    )
-
-    outcomes = [asyncio.run(gateway.handle(event("привет"))) for _ in range(5)]
-
-    assert [item.outcome for item in outcomes[:4]] == [HandleOutcome.RESPONDED] * 4
-    assert outcomes[4].outcome is HandleOutcome.LIMIT
-    assert len(calls) == 4
-
-
 def test_commit_failure_marks_turn_as_quota_not_counted(access, tmp_path):
-    """Неудачная фиксация квоты: лог, аудит и пометка хода, а не тишина."""
+    """Неудачная фиксация: лог, аудит и заметка к ходу, а не тишина."""
     from prokop.security.audit import AuditLog
 
-    _, quota, _ = access
+    _, quota, promo = access
     audit = AuditLog(tmp_path / "audit-home", enabled=True)
 
     async def run_turn(session: str, text: str) -> str:
         return "ответ"
 
-    gateway = Gateway(
-        run_turn,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        audit=audit,
-    )
+    gateway = gateway_for(run_turn, AccessHooks(quota, promo, audit=audit))
 
     class Lost:
         ok = False
@@ -522,7 +461,7 @@ def test_commit_failure_marks_turn_as_quota_not_counted(access, tmp_path):
     result = asyncio.run(gateway.handle(event("привет")))
 
     assert result.outcome is HandleOutcome.RESPONDED
-    assert result.text == "ответ"
+    assert "Квота не учтена" in result.text
     assert result.turn_note is not None
     assert "Квота не учтена" in result.turn_note
     rows = [
@@ -535,7 +474,7 @@ def test_commit_failure_marks_turn_as_quota_not_counted(access, tmp_path):
 
 def test_long_turn_heartbeat_extends_reserve(access):
     """Пока ход идёт, резерв продлевается — реапер его не вернёт."""
-    _, quota, _ = access
+    _, quota, promo = access
     touched: list[str] = []
     original = quota.touch
 
@@ -549,12 +488,8 @@ def test_long_turn_heartbeat_extends_reserve(access):
         await asyncio.sleep(0.05)
         return "ответ"
 
-    gateway = Gateway(
-        slow,
-        authorizer=SenderGate(allow_all=True),
-        guard=SessionGuard(quota=quota),
-        plan_resolver=quota.plan_for,
-        quota_heartbeat_seconds=0.01,
+    gateway = gateway_for(
+        slow, AccessHooks(quota, promo, keepalive_seconds=0.01)
     )
 
     result = asyncio.run(gateway.handle(event("долгий разбор")))

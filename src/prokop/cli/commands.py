@@ -230,13 +230,6 @@ def _unbind_skills_root(token: Any) -> None:
         pass
 
 
-def _turn_pricing() -> Any:
-    """Тарифы токенов из политики квот (конфиг, а не константы в коде)."""
-    from prokop.quota.policy import load_policy
-
-    return load_policy().pricing
-
-
 async def run_turn_once(
     ctx: Context,
     profile: Any,
@@ -251,8 +244,9 @@ async def run_turn_once(
 ) -> Any:
     """Один ход через транспорт ядра с памятью и инструментами профиля.
 
-    ``budgets`` (``Budgets``) и ``pricing`` (``PriceTable``) приходят из
-    обвязки доступа: потолок запроса — из плана, тарифы — из политики.
+    ``budgets`` (``Budgets``) и ``pricing`` (объект с ``input_per_1k``/
+    ``output_per_1k``) приходят из обвязки доступа. Ядро само тарифов не
+    знает: без ``pricing`` себестоимость хода считается нулевой.
     """
     config = ctx.config_loader(ctx.home)
 
@@ -281,7 +275,12 @@ async def run_turn_once(
                 log.warning("Схемы инструментов памяти недоступны: %s", exc)
 
         transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
-        tariffs = pricing if pricing is not None else _turn_pricing()
+        # Тарифы задаёт обвязка доступа; без них ядро не считает деньги.
+        if pricing is not None:
+            cost_per_1k_in = float(pricing.input_per_1k)
+            cost_per_1k_out = float(pricing.output_per_1k)
+        else:
+            cost_per_1k_in = cost_per_1k_out = 0.0
         turn_kwargs: dict[str, Any] = {
             "transport": transport,
             "model": model_name,
@@ -292,8 +291,8 @@ async def run_turn_once(
             "memory": manager,
             "tool_registry": registry,
             "tool_schemas": schemas,
-            "cost_per_1k_in": tariffs.input_per_1k,
-            "cost_per_1k_out": tariffs.output_per_1k,
+            "cost_per_1k_in": cost_per_1k_in,
+            "cost_per_1k_out": cost_per_1k_out,
         }
         if budgets is not None:
             turn_kwargs["budgets"] = budgets

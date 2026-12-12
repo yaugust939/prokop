@@ -6,17 +6,17 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from prokop.promo.codes import (
+from prokop_access.promo.codes import (
     ALPHABET,
     channel_of,
     generate_code,
     is_valid_code,
     normalize_code,
 )
-from prokop.promo.service import PromoService
-from prokop.promo.store import PromoStore
-from prokop.quota.policy import load_policy
-from prokop.quota.store import QuotaStore
+from prokop_access.promo.service import PromoService
+from prokop_access.promo.store import PromoStore
+from prokop_access.quota.policy import load_policy
+from prokop_access.quota.store import QuotaStore
 
 MSK = timezone(timedelta(hours=3))
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=MSK)
@@ -179,7 +179,7 @@ def test_revoke_batch_is_written_to_security_audit(tmp_path, policy):
 
 def test_promo_without_quota_store_fails_closed_by_default(tmp_path, policy, caplog):
     """Без ``quota_store`` кампания — fail-closed: ошибка, а не тишина."""
-    from prokop.promo.service import QuotaConfigError
+    from prokop_access.promo.service import QuotaConfigError
 
     promo = PromoStore(tmp_path)
     try:

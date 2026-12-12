@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from prokop.logging_setup import get_logger
-from prokop.quota.policy import (
+from prokop_access.quota.policy import (
     CALENDAR_WINDOWS,
     DEFAULT_TIMEZONE,
     calendar_start,

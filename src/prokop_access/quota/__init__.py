@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from prokop.quota.check import (
+from prokop_access.quota.check import (
     QuotaDecision,
     QuotaGuard,
     QuotaRefusal,
     WindowSnapshot,
     open_quota,
 )
-from prokop.quota.policy import (
+from prokop_access.quota.policy import (
     CampaignLimits,
     PlanLimits,
     QuotaPolicy,
@@ -18,7 +18,7 @@ from prokop.quota.policy import (
     load_policy,
     next_reset,
 )
-from prokop.quota.store import QuotaStore
+from prokop_access.quota.store import QuotaStore
 
 __all__ = [
     "CampaignLimits",

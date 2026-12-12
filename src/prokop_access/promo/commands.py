@@ -12,9 +12,9 @@ from dataclasses import dataclass
 from typing import Iterable, Optional
 
 from prokop.logging_setup import get_logger
-from prokop.promo.service import PromoService
-from prokop.quota.check import QuotaGuard
-from prokop.quota.policy import next_reset, resolve_timezone
+from prokop_access.promo.service import PromoService
+from prokop_access.quota.check import QuotaGuard
+from prokop_access.quota.policy import next_reset, resolve_timezone
 from prokop.timeutil import utcnow
 
 log = get_logger("promo.commands")
