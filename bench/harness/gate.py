@@ -14,7 +14,7 @@ import datetime as dt
 import json
 import shutil
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -208,7 +208,10 @@ def run_gate(
 
     gate_dir = bench_root / "results" / GATE_DIR / run_id
     gate_dir.mkdir(parents=True, exist_ok=True)
-    report_text = report_module.render_report(rows, config=config, bench_path=bench_root)
+    report_config = replace(config, provider="replay", model="bench-replay")
+    report_text = report_module.render_report(
+        rows, config=report_config, bench_path=bench_root
+    )
     report_text = f"{report_text}\n\n> {ENGINE_NOTE}.\n"
     results_md = gate_dir / "RESULTS.md"
     results_md.write_text(report_text, encoding="utf-8", newline="\n")
