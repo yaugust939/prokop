@@ -24,9 +24,27 @@ def test_paths_follow_home_root(home):
     assert paths.resolve_base().resolve() == root
     assert paths.resolve_home().resolve() == root / "test"
     assert paths.resolve_logs_path().resolve() == root / "test" / "logs"
-    assert paths.resolve_database_path().resolve() == root / "test" / "sessions.db"
+    assert paths.resolve_database_path().resolve() == root / "test" / "state.db"
     assert paths.resolve_config_path().resolve() == root / "test" / "config.yaml"
     assert paths.ENV_HOME == home_mod.ENV_HOME == "PROKOP_HOME"
+
+
+def test_paths_database_name_is_state_db(home):
+    """База состояния профиля — ``state.db`` (прежнее имя — только миграция)."""
+    assert paths.DATABASE_NAME == "state.db"
+    assert paths.resolve_database_path("other").name == "state.db"
+    assert paths.resolve_database_path().resolve() == home.resolve() / "test" / "state.db"
+
+
+def test_memory_index_path_layout(home):
+    """Индекс памяти лежит в подкаталоге памяти профиля: ``memory/memory.db``."""
+    assert paths.MEMORY_INDEX_NAME == "memory.db"
+    assert paths.resolve_memory_index_path().resolve() == (
+        home.resolve() / "test" / "memory" / "memory.db"
+    )
+    assert paths.resolve_memory_index_path("other").resolve() == (
+        home.resolve() / "other" / "memory" / "memory.db"
+    )
 
 
 def test_paths_explicit_profile(home):
