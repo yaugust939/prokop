@@ -4,10 +4,11 @@
 
 ### Волна 1 (этот change-слот)
 
-- [x] 1а-0. OpenSpec change `prokop-bench-gate`: дельта `bench-gate`, MODIFIED
-      `bench-reporting` (колонки, фильтр по `run_id`) и `bench-harness`
-      (адаптер `prokop`, флаг `crash`). Приёмка:
-      `openspec validate prokop-bench-gate --strict`; `openspec validate --all --strict`.
+- [x] 1а-0. OpenSpec change `prokop-bench-gate`: дельта `bench-gate` (ADDED),
+      а также ADDED-дельты `bench-reporting` (схема записи гейта, отчёт с
+      метриками и фильтром `run_id`) и `bench-harness` (адаптер `prokop` на
+      replay). Приёмка: `openspec validate prokop-bench-gate --strict`;
+      `openspec validate --all --strict`.
 - [x] 1а-1. `bench/gate.yaml`, `bench/harness/gateconfig.py`,
       `bench/tests/test_gate_config.py`. Приёмка:
       `python -m pytest bench/tests/test_gate_config.py -q`;
@@ -30,3 +31,16 @@
       `bench/README.md`.
 - [x] 1а-7. Baseline: `bench/results/published/gate-<run_id>/` и
       `bench/baselines/gate-v1.json`; повтор `gate-repro` сходится.
+
+## Архивация change
+
+- Дельты `bench-reporting` и `bench-harness` объявлены `ADDED` с
+  gate-специфичными именами требований: целевых спек в `openspec/specs` на
+  момент change нет, а при архивации `MODIFIED` требует существующей спеки.
+  Имена не совпадают с `prokop-bench-v2`, поэтому архивация не конфликтует.
+- Порядок: сначала `prokop-bench-v2` (создаёт базовые `bench-harness` /
+  `bench-reporting` / `bench-taskset`), затем `prokop-bench-gate` (создаёт
+  `bench-gate` и расширяет две базовые спеки). Обратный порядок тоже валиден,
+  но v2→gate — основной.
+- Проверка на копии `openspec/`: `openspec archive prokop-bench-gate -y` не
+  падает с «target spec does not exist»; `openspec validate --all --strict` rc0.

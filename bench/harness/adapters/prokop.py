@@ -21,7 +21,22 @@ from ..replay.launch import REPLAY_JOURNAL_ENV, REPLAY_SCRIPT_ENV
 from ..replay.script import REPLAY_FILENAME
 
 #: Суффиксы переменных окружения, которые не должны попасть ребёнку.
-SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET")
+SECRET_SUFFIXES = (
+    "_API_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASS",
+)
+
+#: Префиксы облачных учётных данных (Azure).
+SECRET_PREFIXES = ("AZURE_",)
+
+#: Точные имена секретов, которые не ловятся суффиксами.
+SECRET_NAMES = frozenset({"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"})
+
+#: Код возврата replay-запуска при ошибке конфигурации (не авария агента).
+REPLAY_CONFIG_EXIT = 2
 
 #: Имя профиля внутри `PROKOP_HOME`.
 PROFILE_NAME = "default"
@@ -34,8 +49,13 @@ REPLAY_JOURNAL_NAME = "replay.jsonl"
 
 
 def is_secret_env(name: str) -> bool:
-    """Переменная похожа на секрет (ключ/токен)? Регистр не важен."""
-    return str(name).upper().endswith(SECRET_SUFFIXES)
+    """Переменная похожа на секрет (ключ/токен/пароль/облако)? Регистр не важен."""
+    upper = str(name).upper()
+    if upper in SECRET_NAMES:
+        return True
+    if upper.startswith(SECRET_PREFIXES):
+        return True
+    return upper.endswith(SECRET_SUFFIXES)
 
 
 def sanitized_env(base: dict[str, str]) -> dict[str, str]:
@@ -211,13 +231,16 @@ class ProkopAdapter(BaseAdapter):
             approvals=approvals,
             denials=denials,
             replay_calls=replay_calls,
-            crashed=proc.exit_code != 0,
+            crashed=proc.exit_code not in (0, REPLAY_CONFIG_EXIT),
         )
 
 
 __all__ = [
     "ProkopAdapter",
     "SECRET_SUFFIXES",
+    "SECRET_PREFIXES",
+    "SECRET_NAMES",
+    "REPLAY_CONFIG_EXIT",
     "PROFILE_NAME",
     "BENCH_MODEL_KEY",
     "is_secret_env",

@@ -189,6 +189,7 @@ def run(
 
         context = make_context(stdout=out, stderr=err)
         shim_obj = shim.install(replay_script, run_dir=run_dir)
+        shim_obj.assert_factory(context.transport_factory)
         exit_code = int(cli_main(build_argv(prompt), context=context) or 0)
     finally:
         if shim_obj is not None:
@@ -284,6 +285,7 @@ def run_turn_from_env(prompt: str) -> int:
 
         context = make_context(stdout=out, stderr=err)
         shim_obj = shim.install(script, journal_path=journal)
+        shim_obj.assert_factory(context.transport_factory)
         exit_code = int(cli_main(build_argv(prompt), context=context) or 0)
     finally:
         if shim_obj is not None:

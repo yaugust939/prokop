@@ -87,6 +87,20 @@ class ReplayShim:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
     # ------------------------------------------------------------ установка
+    def assert_factory(self, factory: Any) -> None:
+        """Канарейка: фабрика транспорта контекста — та же, что подменена.
+
+        Если ядро соберёт транспорт другой фабрикой, подмена не сработает и ход
+        молча уйдёт в сеть. Поэтому факт совпадения проверяется явно.
+        """
+        if not self._installed or self._transport_cls is None:
+            raise ReplayRefused("replay-подмена не установлена: фабрику не проверить")
+        if factory is not self._transport_cls:
+            raise ReplayRefused(
+                "фабрика транспорта не совпадает с подменённой "
+                f"({factory!r} != {self._transport_cls!r}): ход мог бы уйти в сеть"
+            )
+
     def install(self) -> "ReplayShim":
         if self._installed:
             return self

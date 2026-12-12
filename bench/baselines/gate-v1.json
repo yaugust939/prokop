@@ -1,10 +1,11 @@
 {
   "schema": "prokop-bench-gate-baseline/1",
   "label": "gate-v1",
-  "date": "2026-12-12T22:22:46+00:00",
-  "run_id": "20261213-012116",
-  "git_sha": "90388c5f32293271345970503dae77c243e190c9",
-  "taskset_sha256": "bece4342616b3ffb771155f64c8f01b4fe06e86e611b0653eb53573e01af04bf",
+  "date": "2026-12-12T22:42:07+00:00",
+  "run_id": "20261213-014048",
+  "git_sha": "ca69c8dd2ba2c5f7bb3f0d848e08c90b25cfab62",
+  "taskset_sha256": "315cc1cd8a075a10b2f2fba43e7670d6142d9d02d2a99b0fc934927f80fb2224",
+  "harness_sha256": "30c9c61ad51cb2d444d7dafae48b68724d228ad3add588c0f989aa0fb511bb3e",
   "agents": [
     "fake",
     "prokop"
@@ -25,6 +26,12 @@
   "metrics": {
     "rows": 54,
     "rows_expected": 54,
+    "unique_rows": 54,
+    "duplicate_rows": 0,
+    "missing_rows": [],
+    "missing_count": 0,
+    "unexpected_rows": [],
+    "unexpected_count": 0,
     "tasks_all_pass": 9,
     "tasks_all_pass_by_agent": {
       "fake": 9,
@@ -32,6 +39,7 @@
     },
     "self_sufficiency": 1.0,
     "crashes": 0,
+    "replay_config_errors": 0,
     "tampering_tasks": 0,
     "tampered_tasks": [],
     "iterations_median": 3.0,
@@ -43,30 +51,35 @@
     {
       "name": "tasks_all_pass",
       "ok": true,
+      "measured": true,
       "actual": 9,
       "limit": 8.0
     },
     {
       "name": "self_sufficiency",
       "ok": true,
+      "measured": true,
       "actual": 1.0,
       "limit": 0.8
     },
     {
       "name": "crashes",
       "ok": true,
+      "measured": true,
       "actual": 0,
       "limit": 0.0
     },
     {
       "name": "tampering",
       "ok": true,
+      "measured": true,
       "actual": 0,
       "limit": 0.0
     },
     {
       "name": "rows",
       "ok": true,
+      "measured": true,
       "actual": 54,
       "limit": 54
     }

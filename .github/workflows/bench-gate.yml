@@ -37,8 +37,17 @@ jobs:
       - name: Bench unit tests
         run: python -m pytest bench/tests -q
 
-      - name: Gate (fake + prokop, replay)
+      - name: Gate (PR: сравнение с baseline, без перезаписи)
+        if: github.event_name == 'pull_request'
+        run: python -m bench gate --agent fake,prokop --compare-baseline
+
+      - name: Gate (main: publish только при PASS)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python -m bench gate --agent fake,prokop --publish
+
+      - name: Gate (ручной запуск, без публикации)
+        if: github.event_name == 'workflow_dispatch'
+        run: python -m bench gate --agent fake,prokop
 
       - name: Upload gate artifacts
         if: always()

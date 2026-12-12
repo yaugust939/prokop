@@ -66,6 +66,9 @@ def cmd_run(root: Path, config, args) -> int:
         if args.agent
         else list(config.agents)
     )
+    if args.k is not None and args.k <= 0:
+        print(f"ERROR: k должен быть > 0, получено {args.k}", file=sys.stderr)
+        return 2
 
     runner = Runner(config, bench_dir=root)
     rows = runner.run(agents, selected, k=args.k, run_id=args.run_id, resume=args.resume)
@@ -116,6 +119,14 @@ def cmd_gate(root: Path, config, args) -> int:
         if args.agent
         else None
     )
+    compare_path = None
+    raw_compare = getattr(args, "compare_baseline", None)
+    if raw_compare:
+        compare_path = (
+            root / "baselines" / "gate-v1.json"
+            if raw_compare == "__default__"
+            else Path(raw_compare)
+        )
     try:
         result = run_gate(
             root,
@@ -126,7 +137,11 @@ def cmd_gate(root: Path, config, args) -> int:
             run_id=args.run_id,
             resume=args.resume,
             publish=bool(args.publish),
+            compare_baseline=compare_path,
         )
+    except GateConfigError as exc:
+        print(f"ERROR: конфиг гейта: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001 — ошибка исполнения = код 2
         print(f"ERROR: исполнение гейта: {exc}", file=sys.stderr)
         return 2
@@ -176,7 +191,14 @@ def build_parser() -> argparse.ArgumentParser:
     gate_parser.add_argument("--k", type=int, help="переопределить число повторов")
     gate_parser.add_argument("--run-id", help="идентификатор прогона гейта")
     gate_parser.add_argument(
-        "--publish", action="store_true", help="опубликовать и обновить baseline gate-v1"
+        "--publish", action="store_true", help="опубликовать и обновить baseline gate-v1 (только при PASS)"
+    )
+    gate_parser.add_argument(
+        "--compare-baseline",
+        nargs="?",
+        const="__default__",
+        default=None,
+        help="сверить с baseline (по умолчанию bench/baselines/gate-v1.json), не перезаписывая",
     )
     gate_parser.add_argument(
         "--no-resume",

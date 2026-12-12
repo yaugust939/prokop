@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 
 from bench.harness import runner as runner_module
 from bench.harness.adapters.base import RunResult
 from bench.harness.config import bench_dir, load_config
-from bench.harness.runner import Runner, taskset_sha256
+from bench.harness.runner import Runner, harness_sha256, taskset_sha256
 from bench.harness.tasks import load_task
 
 
@@ -111,6 +112,45 @@ def test_manifest_taskset_and_seeds(tmp_path):
     )
     assert manifest["taskset_sha256"] == taskset_sha256([t1])
     assert manifest["seeds"] == {"T1_files": 1001}
+    assert manifest["harness_sha256"] == harness_sha256()
+
+
+def test_taskset_covers_replay_scenario(tmp_path):
+    source = bench_dir() / "tasks" / "T1_files"
+    copy = tmp_path / "tasks" / "T1_files"
+    shutil.copytree(source, copy)
+    task = load_task(copy)
+
+    before = taskset_sha256([task])
+    data = json.loads((copy / "replay.json").read_text(encoding="utf-8"))
+    data["responses"] = data["responses"][:1]
+    (copy / "replay.json").write_text(json.dumps(data), encoding="utf-8")
+    after = taskset_sha256([task])
+
+    assert before != after
+
+
+def test_harness_sha256_is_stable_and_sensitive(tmp_path):
+    assert harness_sha256() == harness_sha256()
+    assert len(harness_sha256()) == 64
+
+    root = tmp_path / "harness"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    before = harness_sha256(root)
+    (root / "a.py").write_text("x = 2\n", encoding="utf-8")
+    assert harness_sha256(root) != before
+
+
+def test_run_rejects_zero_k(tmp_path):
+    runner = _runner(tmp_path)
+    task = _task()
+    try:
+        runner.run(["fake"], [task], k=0, run_id="k0")
+    except ValueError as exc:
+        assert "k" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("ожидалась ошибка k=0")
 
 
 def test_runner_records_crash(tmp_path, monkeypatch):

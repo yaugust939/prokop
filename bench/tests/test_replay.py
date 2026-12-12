@@ -163,3 +163,24 @@ def test_journal_written(tmp_path, monkeypatch):
     assert lines[1]["content"] == "готово"
     assert first.tool_calls[0]["name"] == "run_command"
     assert second.content == "готово"
+
+
+def test_shim_canary_transport_factory(tmp_path, monkeypatch):
+    """Канарейка: фабрика контекста должна быть той же, что подменена."""
+    monkeypatch.setenv(ENV_FLAG, "1")
+    from prokop.cli.commands import Context
+    from prokop.transport.http_transport import ChatCompletionsTransport
+
+    assert Context.__dataclass_fields__["transport_factory"].default is ChatCompletionsTransport
+
+    script = ReplayScript.from_dict(_script_dict())
+    shim_obj = install(script, run_dir=tmp_path)
+    try:
+        shim_obj.assert_factory(ChatCompletionsTransport)
+        with pytest.raises(ReplayRefused):
+            shim_obj.assert_factory(object())
+    finally:
+        shim_obj.uninstall()
+
+    with pytest.raises(ReplayRefused):
+        shim_obj.assert_factory(ChatCompletionsTransport)

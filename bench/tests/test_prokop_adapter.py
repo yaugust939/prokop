@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 import yaml
 
 from bench.harness import sandbox
 from bench.harness import validate as validate_module
 from bench.harness.adapters import create_adapter
+from bench.harness.adapters import prokop as prokop_module
 from bench.harness.adapters.base import RunEnv
 from bench.harness.adapters.prokop import (
     BENCH_MODEL_KEY,
@@ -67,15 +69,28 @@ def test_sanitized_env_strips_secrets():
         "OPENAI_API_KEY": "sk-y",
         "GITHUB_TOKEN": "ghp-z",
         "MY_SECRET": "s",
+        "DB_PASSWORD": "p",
+        "APP_PASS": "p2",
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "AWS_SECRET_ACCESS_KEY": "aws",
+        "AZURE_CLIENT_SECRET": "az",
         "BENCH_MODEL_KEY": "keep-me",
         "NORMAL": "ok",
     }
     cleaned = sanitized_env(base)
 
-    assert "DEEPSEEK_API_KEY" not in cleaned
-    assert "OPENAI_API_KEY" not in cleaned
-    assert "GITHUB_TOKEN" not in cleaned
-    assert "MY_SECRET" not in cleaned
+    for name in (
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "MY_SECRET",
+        "DB_PASSWORD",
+        "APP_PASS",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AZURE_CLIENT_SECRET",
+    ):
+        assert name not in cleaned, name
     assert cleaned["BENCH_MODEL_KEY"] == "keep-me"
     assert cleaned["NORMAL"] == "ok"
     assert cleaned["PATH"] == "/bin"
@@ -155,3 +170,35 @@ def test_run_t1_end_to_end(tmp_path):
     sandbox.snapshot(env.work_dir, env.snap_dir)
     verdict = validate_module.run_validator(task, env.snap_dir, cwd=tmp_path)
     assert verdict["pass"] is True, verdict.get("reasons")
+
+
+def test_config_exit_is_not_crash(tmp_path, monkeypatch):
+    task = load_task(bench_dir() / "tasks" / "T1_files")
+    env = _env(tmp_path, task)
+    adapter = ProkopAdapter(task)
+    monkeypatch.setattr(
+        prokop_module.sandbox,
+        "run_process",
+        lambda *a, **k: SimpleNamespace(exit_code=2, stdout="", stderr="bad replay", wall_s=0.0),
+    )
+
+    result = adapter.run("prompt", env, timeout_s=30)
+
+    assert result.exit_code == 2
+    assert result.crashed is False
+
+
+def test_agent_failure_is_crash(tmp_path, monkeypatch):
+    task = load_task(bench_dir() / "tasks" / "T1_files")
+    env = _env(tmp_path, task)
+    adapter = ProkopAdapter(task)
+    monkeypatch.setattr(
+        prokop_module.sandbox,
+        "run_process",
+        lambda *a, **k: SimpleNamespace(exit_code=1, stdout="", stderr="boom", wall_s=0.0),
+    )
+
+    result = adapter.run("prompt", env, timeout_s=30)
+
+    assert result.exit_code == 1
+    assert result.crashed is True

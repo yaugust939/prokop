@@ -26,7 +26,7 @@ from . import services as services_module
 from . import validate as validate_module
 from .adapters import create_adapter
 from .adapters.base import RunEnv, RunResult
-from .config import Config
+from .config import Config, bench_dir
 from .tasks import Task
 
 SCHEMA = "prokop-bench-result/1"
@@ -46,11 +46,11 @@ def _normalized_file_sha(path: Path) -> str:
 
 
 def taskset_sha256(tasks) -> str:
-    """Отпечаток набора задач: id + task.yaml + generate.py + validate.py.
+    """Отпечаток набора задач: id + контракт + генератор + валидатор + сценарий.
 
-    Нормализация CRLF делает отпечаток одинаковым на Windows и POSIX при одном
-    и том же содержимом задачи (см. `specs/bench-gate/spec.md`,
-    «Воспроизводимость прогона»).
+    В отпечаток входит `replay.json`: правка сценария меняет поведение и
+    обязана менять отпечаток. Нормализация CRLF делает результат одинаковым на
+    Windows и POSIX (см. `specs/bench-gate/spec.md`, «Воспроизводимость»).
     """
     lines: list[str] = []
     for task in sorted(tasks, key=lambda item: item.id):
@@ -65,9 +65,27 @@ def taskset_sha256(tasks) -> str:
                     _normalized_file_sha(path / "task.yaml"),
                     _normalized_file_sha(path / "generate.py"),
                     _normalized_file_sha(path / "validate.py"),
+                    _normalized_file_sha(path / "replay.json"),
                 ]
             )
         )
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def harness_sha256(root: Path | str | None = None) -> str:
+    """Отпечаток кода раннера (`bench/harness/**/*.py`).
+
+    Правка адаптера, replay-транспорта или самого гейта меняет поведение
+    прогона — отпечаток это фиксирует.
+    """
+    base = Path(root) if root is not None else bench_dir() / "harness"
+    lines: list[str] = []
+    if base.is_dir():
+        for path in sorted(base.rglob("*.py")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(base).as_posix()
+            lines.append(f"{relative}:{_normalized_file_sha(path)}")
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
@@ -136,11 +154,13 @@ class Runner:
         self.last_run_id = run_id
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         done = self._done_keys(run_id) if resume else set()
+        if k is not None and int(k) <= 0:
+            raise ValueError(f"k должен быть > 0, получено {k}")
 
         new_rows: list[dict] = []
         for agent_name in agents:
             for task in tasks:
-                reps = int(k) if k else self.config.k_for(task.category)
+                reps = int(k) if k is not None else self.config.k_for(task.category)
                 for rep in range(1, reps + 1):
                     key = (agent_name, task.id, rep)
                     if resume and key in done:
@@ -348,6 +368,7 @@ class Runner:
             "tasks": [task.id for task in tasks],
             "seeds": {task.id: int(task.seed) for task in tasks},
             "taskset_sha256": taskset_sha256(tasks),
+            "harness_sha256": harness_sha256(),
             "k": {
                 task.id: int(k_override) if k_override else self.config.k_for(task.category)
                 for task in tasks
