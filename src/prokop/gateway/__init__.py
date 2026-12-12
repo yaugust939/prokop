@@ -34,6 +34,7 @@ from prokop.gateway.events import (
     parse_control_command,
 )
 from prokop.gateway.guard import Admit, SessionGuard, TurnMode
+from prokop.gateway.hooks import TurnContext, TurnHooks, TurnVerdict
 from prokop.gateway.keys import CHANNEL, DM, GROUP, session_key
 from prokop.gateway.response import (
     mask_secrets,
@@ -82,6 +83,10 @@ __all__ = [
     "replace_provider_errors",
     "truncate",
     "prepare_response",
+    # hooks
+    "TurnContext",
+    "TurnVerdict",
+    "TurnHooks",
     # engine
     "Gateway",
     "HandleResult",

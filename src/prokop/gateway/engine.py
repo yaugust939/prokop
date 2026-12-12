@@ -9,10 +9,16 @@
 хода (``TurnResult``) с полями ``tokens_in``/``tokens_out``/``failed``, движок
 считает фактическую себестоимость в рублях и различает успех и сбой.
 
-Квоты в бете обязательны: ``require_quota=True`` (по умолчанию) не даёт
-поднять гейтвей без ``guard.quota`` и ``plan_resolver`` — иначе все стали бы
-``free`` без проверок. Долгий ход продлевает свой резерв heartbeat-ом раз в
-``quota_heartbeat_seconds``, поэтому реапер не возвращает живой резерв.
+Квоты — не свойство ядра, а подключаемая обвязка. По умолчанию гейтвей
+поднимается и отвечает без квот (``require_quota=False``); строгий режим
+включается явно — ``require_quota=True`` требует ``guard.quota`` и
+``plan_resolver``. Импорт ``prokop.quota.policy`` ленивый: он нужен только
+когда квоты действительно подключены.
+
+Ограничения хода (лимиты, режимы, заметки) приходят через домен-нейтральный
+шов ``hooks`` (см. ``prokop.gateway.hooks``). Долгий ход продлевает свой
+резерв heartbeat-ом раз в ``quota_heartbeat_seconds``, поэтому реапер не
+возвращает живой резерв.
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ import inspect
 import secrets
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from prokop.gateway.adapters import PlatformAdapter
 from prokop.gateway.auth import SenderGate, UnauthorizedPolicy
@@ -34,15 +40,21 @@ from prokop.gateway.events import (
     InboundEvent,
 )
 from prokop.gateway.guard import Admit, SessionGuard, TurnMode
+from prokop.gateway.hooks import TurnContext, TurnVerdict
 from prokop.gateway.response import prepare_response
 from prokop.logging_setup import get_logger
 from prokop.loop.budgets import Budgets
-from prokop.quota.policy import PriceTable, QuotaPolicy
+
+if TYPE_CHECKING:  # квоты — опциональная обвязка, в рантайме импорт ленивый
+    from prokop.quota.policy import PriceTable, QuotaPolicy
 
 log = get_logger("gateway.engine")
 
 #: Как часто долгий ход продлевает свой резерв (секунды).
 QUOTA_HEARTBEAT_SECONDS = 5 * 60
+
+#: Текст отказа, если ``before_turn`` запретил ход без своего текста.
+TURN_DENIED_TEXT = "Ход отклонён."
 
 
 class QuotaRequiredError(RuntimeError):
@@ -71,8 +83,9 @@ class HandleResult:
     outcome: HandleOutcome
     session_key: str
     text: Optional[str] = None
-    #: Ход состоялся, но квоту зафиксировать не удалось: «квота не учтена».
-    quota_error: Optional[str] = None
+    #: Заметка к состоявшемуся ходу: итог не зафиксирован (например, квота
+    #: не учтена). ``None`` — замечаний нет; текст хода при этом не менялся.
+    turn_note: Optional[str] = None
 
 
 def _new_turn_id() -> str:
@@ -133,11 +146,13 @@ class Gateway:
         response_cache: Optional[ResponseCache] = None,
         quota_cost_estimate: Optional[float] = None,
         plan_resolver: Optional[Callable[[str], Any]] = None,
-        policy: Optional[QuotaPolicy] = None,
-        pricing: Optional[PriceTable] = None,
-        require_quota: bool = True,
+        policy: Optional["QuotaPolicy"] = None,
+        pricing: Optional["PriceTable"] = None,
+        require_quota: bool = False,
         quota_heartbeat_seconds: float = QUOTA_HEARTBEAT_SECONDS,
         audit: Optional[object] = None,
+        hooks: Optional[object] = None,
+        budget_factory: Optional[Callable[[str], Optional[Budgets]]] = None,
     ) -> None:
         self.run_turn = run_turn
         self.authorizer = authorizer if authorizer is not None else SenderGate()
@@ -160,10 +175,18 @@ class Gateway:
         self.plan_resolver = plan_resolver
         #: Политика квот: из неё берутся лимиты плана для бюджета хода.
         self.policy = policy
-        #: Тарифы токенов; по умолчанию — значения политики (``PriceTable``).
-        self.pricing = pricing or (policy.pricing if policy is not None else PriceTable())
+        #: Тарифы токенов. ``None`` — взять из политики, а если её нет — значения
+        #: по умолчанию при первом расчёте (импорт квот не тянется заранее).
+        self.pricing = (
+            pricing if pricing is not None else (policy.pricing if policy is not None else None)
+        )
         self._turn_accepts_budgets = _accepts_budgets(run_turn)
-        #: Обязательный режим: без квот и резолвера плана гейтвей не стартует.
+        #: Шов ограничений хода (см. ``prokop.gateway.hooks``); ``None`` — нет.
+        self.hooks = hooks
+        #: Фабрика бюджетов по ``user_key``; задана — заменяет расчёт из политики.
+        self.budget_factory = budget_factory
+        #: Строгий режим: без квот и резолвера плана гейтвей не стартует.
+        #: Включается явно; по умолчанию гейтвей работает без квот.
         self.require_quota = bool(require_quota)
         #: Период heartbeat живого резерва; 0 — не продлевать.
         self.quota_heartbeat_seconds = max(0.0, float(quota_heartbeat_seconds))
@@ -178,14 +201,14 @@ class Gateway:
                 raise QuotaRequiredError(
                     "Гейтвей без квот в обязательном режиме: не переданы "
                     + ", ".join(missing)
-                    + ". В бете квоты обязательны; отключить проверку можно "
-                    "только явно — require_quota=False."
+                    + ". Строгий режим включён явно; гейтвей без квот "
+                    "поднимается с require_quota=False."
                 )
         elif self.guard.quota is None:
-            log.warning(
-                "Квоты не подключены к гейтвею: лимиты планов не проверяются "
-                "(fail-open, require_quota=False). Для беты передайте "
-                "guard=SessionGuard(quota=...) и plan_resolver."
+            log.info(
+                "Квоты не подключены к гейтвею: лимиты планов не проверяются. "
+                "Для строгого режима передайте guard=SessionGuard(quota=...) "
+                "и plan_resolver с require_quota=True."
             )
 
     async def handle(self, event: InboundEvent) -> HandleResult:
@@ -226,6 +249,9 @@ class Gateway:
 
         turn_id = _new_turn_id()
         plan = self._plan_for(user_key)
+        ctx = TurnContext(
+            session_key=session, user_key=user_key, turn_id=turn_id, text=event.text
+        )
 
         # Резерв, агент и пометка активного хода — под одним try/finally:
         # любая ошибка после резерва возвращает квоту, а не «съедает» её.
@@ -233,8 +259,10 @@ class Gateway:
         self.guard.start(session, turn_id)
         reserved = False
         quota = None
-        quota_error: Optional[str] = None
+        turn_note: Optional[str] = None
+        notes: list[str] = []
         heartbeat: Optional[asyncio.Task] = None
+        keepalive: Optional[asyncio.Task] = None
         try:
             quota = self.guard.reserve_quota(
                 user_key,
@@ -248,6 +276,18 @@ class Gateway:
             # Долгий ход продлевает резерв: иначе реапер вернёт его, пока
             # модель ещё работает, и ход станет бесплатным.
             heartbeat = self._start_heartbeat(turn_id) if reserved else None
+            keepalive = self._start_keepalive(ctx)
+
+            verdict = self._before_turn(ctx)
+            if verdict is not None and not verdict.allowed:
+                if reserved:
+                    self.guard.release_quota(turn_id)
+                    reserved = False
+                return HandleResult(
+                    HandleOutcome.LIMIT, session, verdict.text or TURN_DENIED_TEXT
+                )
+            if verdict is not None and verdict.notes:
+                notes.extend(str(note) for note in verdict.notes if note)
 
             raw = await self._run(session, event.text, user_key)
             facts = _turn_facts(raw)
@@ -261,14 +301,19 @@ class Gateway:
                     prepare_response(facts.text, max_length=self.max_response_length),
                 )
             if reserved:
-                actual_cost = self.pricing.cost(facts.tokens_in, facts.tokens_out)
-                quota_error = self._commit_quota(turn_id, actual_cost, user_key)
+                actual_cost = self._turn_cost(facts.tokens_in, facts.tokens_out)
+                turn_note = self._commit_quota(turn_id, actual_cost, user_key)
+            after_note = self._after_turn(ctx, facts.tokens_in, facts.tokens_out)
+            if after_note:
+                notes.append(after_note)
         except BaseException:
             if reserved:
                 self.guard.release_quota(turn_id)
+            self._abort_turn(ctx)
             raise
         finally:
             await self._stop_heartbeat(heartbeat)
+            await self._stop_heartbeat(keepalive)
             self.guard.finish(session, turn_id)
 
         prepared = prepare_response(facts.text, max_length=self.max_response_length)
@@ -277,11 +322,22 @@ class Gateway:
         warnings = getattr(quota, "warnings", None) if quota is not None else None
         if warnings:
             prepared = f"{prepared}\n\n{warnings[0]}"
+        if notes:
+            prepared = f"{prepared}\n\n" + "\n\n".join(notes)
         return HandleResult(
-            HandleOutcome.RESPONDED, session, prepared, quota_error=quota_error
+            HandleOutcome.RESPONDED, session, prepared, turn_note=turn_note
         )
 
     # --- учёт квоты и heartbeat -------------------------------------------
+
+    def _turn_cost(self, tokens_in: int, tokens_out: int) -> float:
+        """Себестоимость хода по тарифам; при отсутствии — значения политики."""
+        pricing = self.pricing
+        if pricing is None:
+            from prokop.quota.policy import PriceTable
+
+            pricing = self.pricing = PriceTable()
+        return pricing.cost(tokens_in, tokens_out)
 
     def _commit_quota(
         self, turn_id: str, cost: float, user_key: str
@@ -345,6 +401,71 @@ class Gateway:
         except asyncio.CancelledError:
             pass
 
+    # --- шов ограничений (hooks) -------------------------------------------
+
+    def _hook(self, name: str) -> Optional[Callable[..., Any]]:
+        """Метод хуков, если он задан; все методы шва опциональны."""
+        if self.hooks is None:
+            return None
+        return getattr(self.hooks, name, None)
+
+    def _before_turn(self, ctx: TurnContext) -> Optional[TurnVerdict]:
+        """Спросить разрешение на ход; ``None`` — ограничений нет."""
+        hook = self._hook("before_turn")
+        if hook is None:
+            return None
+        return hook(ctx)
+
+    def _after_turn(
+        self, ctx: TurnContext, tokens_in: int, tokens_out: int
+    ) -> Optional[str]:
+        """Заметка после успешного хода; сбой хука не отменяет ответ."""
+        hook = self._hook("after_turn")
+        if hook is None:
+            return None
+        try:
+            note = hook(ctx, tokens_in, tokens_out)
+        except Exception as exc:  # noqa: BLE001 — ход уже состоялся
+            log.warning("after_turn упал (%s): %s", ctx.turn_id, exc)
+            return None
+        return str(note) if note else None
+
+    def _abort_turn(self, ctx: TurnContext) -> None:
+        """Сообщить хукам, что ход прерван исключением."""
+        hook = self._hook("abort_turn")
+        if hook is None:
+            return
+        try:
+            hook(ctx)
+        except Exception as exc:  # noqa: BLE001 — не подменяем исходную ошибку
+            log.warning("abort_turn упал (%s): %s", ctx.turn_id, exc)
+
+    def _start_keepalive(self, ctx: TurnContext) -> Optional[asyncio.Task]:
+        """Запустить периодический ``keepalive`` на время хода (если включён)."""
+        if self._hook("keepalive") is None:
+            return None
+        try:
+            seconds = float(getattr(self.hooks, "keepalive_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        if seconds <= 0:
+            return None
+        return asyncio.create_task(self._keepalive_loop(ctx, seconds))
+
+    async def _keepalive_loop(self, ctx: TurnContext, seconds: float) -> None:
+        """Сигналить хукам, что ход ещё идёт, раз в ``seconds``."""
+        while True:
+            await asyncio.sleep(seconds)
+            hook = self._hook("keepalive")
+            if hook is None:
+                return
+            try:
+                hook(ctx)
+            except Exception as exc:  # noqa: BLE001 — не роняем ход из-за сигнала
+                log.warning("keepalive упал (%s): %s", ctx.turn_id, exc)
+
+    # --- вызов хода ---------------------------------------------------------
+
     def _run(
         self, session: str, text: str, user_key: str
     ) -> Awaitable[Any]:
@@ -355,7 +476,13 @@ class Gateway:
         return self.run_turn(session, text)
 
     def _budgets_for(self, user_key: str) -> Optional[Budgets]:
-        """Бюджет хода: потолок себестоимости запроса из лимитов плана."""
+        """Бюджет хода: фабрика шва, иначе потолок запроса из лимитов плана."""
+        if self.budget_factory is not None:
+            try:
+                return self.budget_factory(user_key)
+            except Exception as exc:  # noqa: BLE001 — сбой фабрики не открывает ход
+                log.warning("Фабрика бюджетов упала для %s: %s", user_key, exc)
+                return None
         if self.policy is None:
             return None
         plan = self._plan_for(user_key) or "free"

@@ -443,7 +443,7 @@ def test_promo_command_activates_and_plan_shows_it(access):
 
 
 def test_gateway_refuses_to_start_without_quota(access):
-    """``require_quota=True`` (по умолчанию): без квоты/резолвера — отказ."""
+    """``require_quota=True`` (строгий режим, явно): без квоты/резолвера — отказ."""
     from prokop.gateway.engine import QuotaRequiredError
 
     _, quota, _ = access
@@ -452,11 +452,16 @@ def test_gateway_refuses_to_start_without_quota(access):
         return "ответ"
 
     with pytest.raises(QuotaRequiredError) as no_quota:
-        Gateway(run_turn, guard=SessionGuard(), plan_resolver=quota.plan_for)
+        Gateway(
+            run_turn,
+            guard=SessionGuard(),
+            plan_resolver=quota.plan_for,
+            require_quota=True,
+        )
     assert "guard.quota" in str(no_quota.value)
 
     with pytest.raises(QuotaRequiredError) as no_plan:
-        Gateway(run_turn, guard=SessionGuard(quota=quota))
+        Gateway(run_turn, guard=SessionGuard(quota=quota), require_quota=True)
     assert "plan_resolver" in str(no_plan.value)
 
     # Явный отказ от режима — только руками, с предупреждением в лог.
@@ -518,8 +523,8 @@ def test_commit_failure_marks_turn_as_quota_not_counted(access, tmp_path):
 
     assert result.outcome is HandleOutcome.RESPONDED
     assert result.text == "ответ"
-    assert result.quota_error is not None
-    assert "Квота не учтена" in result.quota_error
+    assert result.turn_note is not None
+    assert "Квота не учтена" in result.turn_note
     rows = [
         json.loads(line)
         for line in audit.path().read_text(encoding="utf-8").splitlines()
