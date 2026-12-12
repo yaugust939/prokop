@@ -28,6 +28,7 @@ TOOL_REGISTRARS = (
     ("prokop.computer.tool", "register_tools"),
     ("prokop.checkpoints.tool", "register_tools"),
     ("prokop.skills.tools", "register_tools"),
+    ("prokop.tools.command", "register_tools"),
 )
 
 
@@ -56,11 +57,14 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         includes=["skills"],
         tools=[],
     ),
+    #: Команды терминала — только в ``coding``: в ``core`` их нет, чтобы
+    #: агент не получал исполнение команд по умолчанию. Политику применяет
+    #: диспетчер (``prokop.tools.dispatcher``), решение пишется в аудит.
     "coding": Toolset(
         name="coding",
         description="Сценарий программирования.",
         includes=["core"],
-        tools=[],
+        tools=["run_command"],
     ),
     "safe": Toolset(
         name="safe",
@@ -92,8 +96,8 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
     ),
 }
 
-#: Наборы Pro-класса и таблица «план → наборы» живут в форке доступа
-#: (``prokop_access.plans``): ядро о планах не знает.
+#: Наборы Pro-класса и таблица «план → наборы» живут в пакете доступа:
+#: ядро о планах не знает.
 
 
 def register_toolset(toolset: Toolset, *, table: Optional[dict[str, Toolset]] = None) -> None:

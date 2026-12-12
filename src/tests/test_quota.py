@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -201,6 +203,86 @@ def test_campaign_stop_list_blocks_new_activations(policy, stores):
     frozen = service.plan_for("telegram:u9a", now=now)
     assert frozen.plan == "free"
     assert frozen.frozen is True
+
+
+def test_activation_rechecks_campaign_before_commit(
+    policy, stores, monkeypatch
+):
+    """Бюджет пересёк порог между проверками → активация отклонена, код цел.
+
+    ``campaign_status`` читается из ``quota.db``, активация пишется в
+    ``promo.db``; повторная проверка внутри ``BEGIN IMMEDIATE`` закрывает
+    окно TOCTOU между первой проверкой и записью.
+    """
+    quota, promo_store = stores
+    service = PromoService(promo_store, quota_store=quota, policy=policy)
+    now = msk(2026, 12, 2, 12, 0)
+    code = service.issue("OWN", 1, batch="party-race", now=now)[0]
+
+    calls = {"n": 0}
+    real_spend = quota.campaign_spend
+
+    def crossing(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # До транзакции бюджет в норме.
+            return real_spend(*args, **kwargs)
+        # Перед записью порог остановки уже достигнут.
+        return policy.campaign.stop_activations
+
+    monkeypatch.setattr(quota, "campaign_spend", crossing)
+
+    result = service.activate(code, "telegram", "u10", now=now)
+
+    assert calls["n"] >= 2
+    assert not result.ok
+    assert result.reason == "campaign_stopped"
+    assert int(promo_store.get_code(code)["used"] or 0) == 0
+    assert promo_store.has_redemption("telegram:u10") is False
+
+
+def test_concurrent_activations_are_serialized(policy, stores):
+    """Две активации одновременно не пересекаются: предохранитель под RLock."""
+    quota, promo_store = stores
+    service = PromoService(promo_store, quota_store=quota, policy=policy)
+    now = msk(2026, 12, 2, 12, 0)
+    codes = service.issue("OWN", 2, batch="party-serial", now=now)
+
+    active = {"now": 0, "max": 0}
+    real_status = service.campaign_status
+
+    def slow_status(*, now=None):
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+        time.sleep(0.02)
+        try:
+            return real_status(now=now)
+        finally:
+            active["now"] -= 1
+
+    service.campaign_status = slow_status  # type: ignore[method-assign]
+
+    results: list = []
+    errors: list = []
+
+    def worker(code: str, user_id: str) -> None:
+        try:
+            results.append(service.activate(code, "telegram", user_id, now=now))
+        except BaseException as exc:  # noqa: BLE001 — падение потока видно в тесте
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(code, f"serial-{index}"))
+        for index, code in enumerate(codes)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert active["max"] == 1  # активации шли строго по одной
+    assert all(result.ok for result in results)
 
 
 # --- документы: отдельный ресурс, а не сообщения -------------------------
@@ -455,6 +537,45 @@ def test_explicit_release_is_not_committed(guard, stores):
     assert result.ok is False
     assert result.state == "released"
     assert quota.campaign_spend() == 0
+
+
+def test_reserve_with_released_request_id_is_refused(guard, stores):
+    """Fail-closed: по закрытому ``release`` резерву разрешение не выдаётся."""
+    quota, _ = stores
+    user = "telegram:dead-id"
+    started = msk(2026, 12, 2, 10, 0)
+    decision = guard.reserve(user, cost_estimate=5.0, now=started)
+    assert decision.allowed
+    assert guard.release(decision.request_id) is True
+
+    again = guard.reserve(
+        user, request_id=decision.request_id, cost_estimate=5.0, now=started
+    )
+
+    assert not again.allowed
+    assert "уже закрыт" in again.deny_text
+    assert quota.request_state(decision.request_id) == "released"
+    assert quota.open_requests(user) == []
+    # Списание по мёртвому резерву не проходит.
+    assert guard.commit(decision.request_id, cost=5.0, now=started) is False
+
+
+def test_reserve_with_reaped_request_id_is_refused(guard, stores):
+    """Fail-closed: по возвращённому реапером резерву разрешение не выдаётся."""
+    quota, _ = stores
+    user = "telegram:reaped-id"
+    started = msk(2026, 12, 2, 10, 0)
+    stale = guard.reserve(user, cost_estimate=0.0, now=started)
+    later = started + timedelta(minutes=20)
+    assert guard.reserve(user, cost_estimate=0.0, now=later).allowed
+    assert quota.request_state(stale.request_id) == "released"
+
+    again = guard.reserve(
+        user, request_id=stale.request_id, cost_estimate=0.0, now=later
+    )
+
+    assert not again.allowed
+    assert "уже закрыт" in again.deny_text
 
 
 def test_touch_extends_live_reserve(guard, stores):

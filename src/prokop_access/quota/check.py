@@ -230,7 +230,8 @@ class QuotaGuard:
 
         Проверка и запись идут в одной транзакции: если соседний запрос уже
         занял последнее сообщение часа, этот получит отказ, а не превысит
-        лимит. Повторный вызов с тем же ``request_id`` идемпотентен.
+        лимит. Повторный вызов с тем же ``request_id`` идемпотентен, пока
+        резерв открыт; по закрытому (``release``/``reap``) — отказ.
 
         ``doc=True`` — это загрузка документа: она списывает ресурс ``doc``
         (лимиты 10/20/150 в месяц у free/pro_beta/pro), а не ``msg``.
@@ -251,13 +252,33 @@ class QuotaGuard:
             # (долгий разбор) не должен терять резерв из-за соседа.
             self.reap_stale(user_key=user_key, now=moment)
             existing = self.store.request_state(request)
-            if existing is not None:
+            if existing == "open":
+                # Идемпотентность живого резерва: повтор того же запроса не
+                # списывает ресурсы второй раз.
                 return QuotaDecision(
                     allowed=True,
                     request_id=request,
                     user_key=user_key,
                     plan=plan_name,
                     cost_reserved=0.0,
+                )
+            if existing is not None:
+                # Fail-closed: по мёртвому резерву (release/reap) разрешение
+                # не выдаётся — иначе списание прошло бы без учёта.
+                log.warning(
+                    "Резерв %s уже закрыт (%s): повторный запрос отклонён",
+                    request,
+                    existing,
+                )
+                return QuotaDecision(
+                    allowed=False,
+                    request_id=request,
+                    user_key=user_key,
+                    plan=plan_name,
+                    message=(
+                        f"Резерв {request} уже закрыт ({existing}): повторное "
+                        "разрешение по нему не выдаётся."
+                    ),
                 )
             refusal = self._first_breach(
                 user_key, limits, plan_name, heavy=heavy, doc=doc,

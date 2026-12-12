@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -159,6 +160,10 @@ class PromoService:
         self._clock = clock or utcnow
         #: Журнал безопасности: ``/grant`` и отзыв партии пишутся в аудит.
         self._audit = audit
+        #: Сериализация активаций: бюджет кампании живёт в другой БД
+        #: (``quota.db``), поэтому потоки не должны проходить предохранитель
+        #: одновременно (TOCTOU между чтением бюджета и записью активации).
+        self._activation_lock = threading.RLock()
         if quota_store is None:
             message = (
                 "PromoService без quota_store: бюджет кампании не считается, "
@@ -262,9 +267,23 @@ class PromoService:
     ) -> ActivationResult:
         """Активировать код для ``platform:user_id``.
 
-        Проверки идут до записи и повторяются внутри транзакции, поэтому
-        повторная/параллельная активация не проходит дважды.
+        Активации сериализованы одним ``RLock``, а предохранитель кампании
+        проверяется дважды: до записи и повторно внутри транзакции
+        ``promo.db`` (``BEGIN IMMEDIATE``) непосредственно перед записью.
+        Бюджет живёт в другой БД (``quota.db``), поэтому повторная проверка
+        закрывает окно между «прочитали бюджет» и «записали активацию».
         """
+        with self._activation_lock:
+            return self._activate_locked(raw_code, platform, user_id, now=now)
+
+    def _activate_locked(
+        self,
+        raw_code: str,
+        platform: str,
+        user_id: str,
+        *,
+        now: Optional[datetime] = None,
+    ) -> ActivationResult:
         moment = now or self._clock()
         code = normalize_code(raw_code)
         if not is_valid_code(code):
@@ -275,6 +294,11 @@ class PromoService:
                 message="Код не распознан. Формат: PRK-ART-7K2Q.",
             )
         user_key = f"{platform}:{user_id}"
+
+        # Быстрый отказ до транзакции: бюджет уже выше порога остановки.
+        status = self.campaign_status(now=moment)
+        if status.activations_blocked:
+            return self._campaign_stopped(code, status)
 
         with self.store.transaction():
             row = self.store.get_code(code)
@@ -307,16 +331,12 @@ class PromoService:
                     ok=False, code=code, reason="account_used",
                     message="Этот аккаунт уже активировал код: срок не суммируется.",
                 )
+            # Повторная проверка внутри BEGIN IMMEDIATE непосредственно перед
+            # записью: между первой проверкой и этим местом бюджет мог
+            # пересечь порог остановки.
             status = self.campaign_status(now=moment)
             if status.activations_blocked:
-                return ActivationResult(
-                    ok=False, code=code, reason="campaign_stopped",
-                    message=(
-                        "Новые активации приостановлены: бюджет кампании достиг "
-                        f"{_money(status.spend)} ₽ из {_money(status.budget)} ₽. "
-                        "Действующие коды продолжают работать."
-                    ),
-                )
+                return self._campaign_stopped(code, status)
             if not self.store.mark_used(code):
                 return ActivationResult(
                     ok=False, code=code, reason="already_used",
@@ -341,6 +361,20 @@ class PromoService:
                 f"Код активирован: {row.get('plan') or PROMO_PLAN} до "
                 f"{pro_until.strftime('%d.%m.%Y')} (осталось {days_left} дн., "
                 f"канал {row.get('source') or '—'})."
+            ),
+        )
+
+    @staticmethod
+    def _campaign_stopped(code: str, status: CampaignStatus) -> ActivationResult:
+        """Отказ по предохранителю кампании с текущими цифрами бюджета."""
+        return ActivationResult(
+            ok=False,
+            code=code,
+            reason="campaign_stopped",
+            message=(
+                "Новые активации приостановлены: бюджет кампании достиг "
+                f"{_money(status.spend)} ₽ из {_money(status.budget)} ₽. "
+                "Действующие коды продолжают работать."
             ),
         )
 
