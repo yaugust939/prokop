@@ -25,7 +25,6 @@ import os
 import shutil
 import sqlite3
 import tempfile
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,7 +34,7 @@ from prokop.logging_setup import get_logger
 from prokop.memory.provider import normalize_key, one_line
 from prokop.memory.store import DB_FILENAME as INDEX_FILENAME
 from prokop.memory.store import FACT_KIND, MemoryStore, fold, lexeme, tokens_of
-from prokop.paths import DATABASE_NAME, MEMORY_DIR
+from prokop.paths import DATABASE_NAME, MEMORY_DIR, replace_file
 from prokop.store.search import sanitize_query
 from prokop.timeutil import utcnow
 
@@ -352,15 +351,8 @@ def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
 
 
 def _replace(tmp_name: str, target: Path, *, attempts: int = 3) -> None:
-    """Подменить файл атомарно; на Windows дескриптор бывает занят мгновение."""
-    for attempt in range(attempts):
-        try:
-            os.replace(tmp_name, target)
-            return
-        except OSError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(0.05)
+    """Атомарная подмена файла (Windows-блокировки — :func:`prokop.paths.replace_file`)."""
+    replace_file(tmp_name, target, attempts=attempts)
 
 
 def _rewrite_jsonl(

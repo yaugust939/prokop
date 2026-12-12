@@ -12,6 +12,8 @@ Windows, macOS и Linux. Различия окружения задаются п
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 from . import home
@@ -78,6 +80,25 @@ def database_path(home: Path | str) -> Path:
     (CLI-контекст, тесты) — имя файла в обоих случаях одно.
     """
     return Path(home) / DATABASE_NAME
+
+
+def replace_file(source: Path | str, target: Path | str, *, attempts: int = 3) -> None:
+    """Атомарно подменить файл, переживая кратковременную блокировку.
+
+    ``os.replace`` на Windows может получить отказ, если свежесозданный файл в
+    этот момент сканирует антивирус или индексатор. Ретрай с короткой паузой
+    снимает такие сбои; после последней попытки ошибка пробрасывается — молча
+    терять данные нельзя.
+    """
+    src, dst = str(source), Path(target)
+    for attempt in range(max(int(attempts), 1)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05)
 
 
 def resolve_memory_index_path(profile: str | None = None) -> Path:

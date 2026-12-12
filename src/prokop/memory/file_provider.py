@@ -43,6 +43,7 @@ from prokop.memory.retrieval import (
 )
 from prokop.memory.store import DB_FILENAME as INDEX_FILENAME
 from prokop.memory.store import JSONL_WATERMARK_KEY, MemoryStore
+from prokop.paths import replace_file
 from prokop.timeutil import utcnow
 
 log = get_logger("memory.file")
@@ -559,7 +560,7 @@ class FileMemoryProvider(MemoryProvider):
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     for record in records:
                         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-                os.replace(tmp_name, self.path)
+                replace_file(tmp_name, self.path)
             finally:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)

@@ -51,6 +51,38 @@ def test_paths_explicit_profile(home):
     assert paths.resolve_home("other").resolve() == home.resolve() / "other"
 
 
+def test_replace_file_survives_transient_lock(home, monkeypatch):
+    """Атомарная подмена переживает кратковременную блокировку файла (Windows)."""
+    import os
+
+    home.mkdir(parents=True, exist_ok=True)
+    source = home / "state.db.tmp"
+    target = home / "state.db"
+    source.write_text("new", encoding="utf-8")
+    target.write_text("old", encoding="utf-8")
+
+    real_replace = os.replace
+    attempts: list[int] = []
+
+    def flaky(src, dst):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise OSError("файл занят")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("prokop.paths.os.replace", flaky)
+    paths.replace_file(source, target)
+
+    assert len(attempts) == 3
+    assert target.read_text(encoding="utf-8") == "new"
+    assert not source.exists()
+
+
+def test_database_path_joins_home(home):
+    """Единая точка имени базы: каталог профиля + ``state.db``."""
+    assert paths.database_path(home).resolve() == home.resolve() / "state.db"
+
+
 def test_paths_track_active_profile(home, monkeypatch):
     monkeypatch.setenv(home_mod.ENV_PROFILE, "second")
     home_mod.reset_cache()

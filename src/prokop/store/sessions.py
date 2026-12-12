@@ -152,7 +152,7 @@ def migrate_legacy_db(home: Path, db_name: str = DB_FILENAME) -> bool:
     try:
         home.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(legacy, tmp)
-        os.replace(tmp, target)
+        paths.replace_file(tmp, target)
     except OSError as exc:
         log.warning("Миграция %s не удалась: %s", legacy.name, exc)
         with contextlib.suppress(OSError):
