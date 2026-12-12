@@ -8,6 +8,8 @@ from pathlib import Path
 
 from . import report as report_module
 from .config import bench_dir, load_config
+from .gate import render_verdict, run_gate
+from .gateconfig import GateConfigError, load_gate
 from .runner import Runner
 from .tasks import load_tasks
 
@@ -84,17 +86,53 @@ def cmd_run(root: Path, config, args) -> int:
 
 def cmd_report(root: Path, config, args) -> int:
     runner = Runner(config, bench_dir=root)
-    rows = runner.iter_rows()
+    run_id = getattr(args, "run", None)
+    rows = runner.iter_rows(run_id=run_id) if run_id else runner.iter_rows()
     if not rows:
-        print("Нет записей в results.jsonl — сначала выполните python -m bench run")
+        where = f" для run_id={run_id}" if run_id else ""
+        print(f"Нет записей в results.jsonl{where} — сначала выполните python -m bench run")
         return 0
     text = report_module.render_report(rows, config=config, bench_path=root)
     print(text)
-    output = runner.results_dir / "RESULTS.md"
+    if run_id:
+        output = runner.runs_dir / str(run_id) / "RESULTS.md"
+    else:
+        output = runner.results_dir / "RESULTS.md"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text + "\n", encoding="utf-8", newline="\n")
     print(f"\nОтчёт сохранён: {output}")
     return 0
+
+
+def cmd_gate(root: Path, config, args) -> int:
+    try:
+        gate = load_gate(root / "gate.yaml")
+    except GateConfigError as exc:
+        print(f"ERROR: конфиг гейта: {exc}", file=sys.stderr)
+        return 2
+
+    agents = (
+        [item.strip() for item in args.agent.split(",") if item.strip()]
+        if args.agent
+        else None
+    )
+    try:
+        result = run_gate(
+            root,
+            gate,
+            config=config,
+            agents=agents,
+            k=args.k,
+            run_id=args.run_id,
+            resume=args.resume,
+            publish=bool(args.publish),
+        )
+    except Exception as exc:  # noqa: BLE001 — ошибка исполнения = код 2
+        print(f"ERROR: исполнение гейта: {exc}", file=sys.stderr)
+        return 2
+
+    print(render_verdict(result))
+    return result.exit_code
 
 
 def cmd_compare(root: Path, config, args) -> int:
@@ -130,7 +168,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.set_defaults(resume=True)
 
-    subparsers.add_parser("report", help="таблица pass-долей и медиан времени")
+    report_parser = subparsers.add_parser("report", help="таблица метрик прогона")
+    report_parser.add_argument("--run", help="фильтр по run_id")
+
+    gate_parser = subparsers.add_parser("gate", help="гейт: прогон по gate.yaml и вердикт")
+    gate_parser.add_argument("--agent", help="агенты через запятую (по умолчанию из gate.yaml)")
+    gate_parser.add_argument("--k", type=int, help="переопределить число повторов")
+    gate_parser.add_argument("--run-id", help="идентификатор прогона гейта")
+    gate_parser.add_argument(
+        "--publish", action="store_true", help="опубликовать и обновить baseline gate-v1"
+    )
+    gate_parser.add_argument(
+        "--no-resume",
+        dest="resume",
+        action="store_false",
+        help="не продолжать прерванный прогон, выполнять заново",
+    )
+    gate_parser.set_defaults(resume=True)
 
     compare_parser = subparsers.add_parser("compare", help="сравнение с базовой линией")
     compare_parser.add_argument(
@@ -154,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         "list": cmd_list,
         "run": cmd_run,
         "report": cmd_report,
+        "gate": cmd_gate,
         "compare": cmd_compare,
     }
     return handlers[args.command](root, config, args)

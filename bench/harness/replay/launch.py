@@ -7,10 +7,16 @@
 
 Модуль используется двумя способами:
 
-- как функция :func:`run` (для адаптера `prokop` в том же процессе;
-  окружение и кэши ядра восстанавливаются в `finally`);
-- как CLI `python -m bench.harness.replay.launch ...` (изолированный
-  подпроцесс — безопасный режим для гейта).
+- как функция :func:`run` (для прямого вызова из Python; профиль пишется
+  здесь же, окружение и кэши ядра восстанавливаются в `finally`);
+- как CLI (изолированный подпроцесс — безопасный режим для гейта):
+
+  - `python -m bench.harness.replay.launch turn <prompt> --json` — окружение
+    профиля уже задано адаптером (`PROKOP_HOME`, `PROKOP_PROFILE`,
+    `PROKOP_WORKSPACE`, `PROKOP_BENCH_REPLAY`, `BENCH_REPLAY_SCRIPT`,
+    `BENCH_REPLAY_JOURNAL`);
+  - `python -m bench.harness.replay.launch --script ... --prompt-file ...` —
+    legacy-режим для ручной проверки.
 """
 
 from __future__ import annotations
@@ -32,6 +38,10 @@ from .script import ReplayScript, load_script
 #: Переменная окружения с ключом модели для replay (фиктивное значение).
 API_KEY_ENV = "PROKOP_BENCH_API_KEY"
 DUMMY_API_KEY = "bench-replay"
+
+#: Переменная окружения сценария и журнала для режима `turn` (задаёт адаптер).
+REPLAY_SCRIPT_ENV = "BENCH_REPLAY_SCRIPT"
+REPLAY_JOURNAL_ENV = "BENCH_REPLAY_JOURNAL"
 
 #: Провайдер по умолчанию (реестр ядра содержит `deepseek`).
 DEFAULT_PROVIDER = "deepseek"
@@ -207,6 +217,101 @@ def run(
     )
 
 
+def _last_json_line(text: str) -> dict[str, Any] | None:
+    """Последний JSON-объект вывода (компактный или многострочный)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+    lines = text.splitlines()
+    for start in range(len(lines) - 1, -1, -1):
+        candidate = "\n".join(lines[start:]).strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def run_turn_from_env(prompt: str) -> int:
+    """Режим `turn`: окружение профиля задаёт адаптер, здесь — только исполнение.
+
+    Печатает в stdout последнюю JSON-строку результата хода (её разбирает
+    адаптер), сообщения ядра уходят в stderr. Возвращает код возврата CLI.
+    """
+    script_path = os.environ.get(REPLAY_SCRIPT_ENV)
+    if not script_path:
+        print(
+            json.dumps(
+                {"error": f"не задан {REPLAY_SCRIPT_ENV}", "usage": {}},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        script = load_script(script_path)
+    except Exception as exc:  # noqa: BLE001 — сценарий не прочитан
+        print(
+            json.dumps(
+                {"error": f"{type(exc).__name__}: {exc}", "usage": {}},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    journal = os.environ.get(REPLAY_JOURNAL_ENV)
+    work_dir = os.environ.get("PROKOP_WORKSPACE")
+    out, err = io.StringIO(), io.StringIO()
+    saved_cwd = Path.cwd()
+    shim_obj = None
+    try:
+        if work_dir:
+            os.chdir(work_dir)
+        _ensure_repo_src()
+        from prokop.cli.commands import make_context
+        from prokop.cli.main import main as cli_main
+
+        context = make_context(stdout=out, stderr=err)
+        shim_obj = shim.install(script, journal_path=journal)
+        exit_code = int(cli_main(build_argv(prompt), context=context) or 0)
+    finally:
+        if shim_obj is not None:
+            shim_obj.uninstall()
+        os.chdir(saved_cwd)
+
+    text = out.getvalue()
+    data = _last_json_line(text)
+    print(
+        json.dumps(data if data is not None else {"usage": {}}, ensure_ascii=False),
+        flush=True,
+    )
+    stderr = err.getvalue()
+    if stderr:
+        print(stderr, file=sys.stderr, end="" if stderr.endswith("\n") else "\n")
+    return exit_code
+
+
+def _build_turn_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m bench.harness.replay.launch turn",
+        description="Один ход prokop на replay (профиль и сценарий — из окружения).",
+    )
+    parser.add_argument("prompt", help="текст поручения")
+    parser.add_argument("--json", action="store_true", help="машинный вывод (всегда)")
+    return parser
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m bench.harness.replay.launch",
@@ -221,15 +326,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    args = list(argv) if argv is not None else sys.argv[1:]
+    if args and args[0] == "turn":
+        turn_args = _build_turn_parser().parse_args(args[1:])
+        return run_turn_from_env(turn_args.prompt)
+
+    parsed = _build_parser().parse_args(args)
+    prompt = Path(parsed.prompt_file).read_text(encoding="utf-8")
     try:
         result = run(
             prompt,
-            script=args.script,
-            work_dir=args.work_dir,
-            profile_dir=args.profile_dir,
-            run_dir=args.run_dir,
+            script=parsed.script,
+            work_dir=parsed.work_dir,
+            profile_dir=parsed.profile_dir,
+            run_dir=parsed.run_dir,
         )
     except Exception as exc:  # noqa: BLE001 — авария запуска видна вызывающему
         payload = {

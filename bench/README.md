@@ -13,9 +13,11 @@
 bench/
   README.md
   config.yaml          # движок, k по категориям, таймауты по агентам, агенты, задачи
+  gate.yaml            # гейт: агенты, задачи, k, пороги, replay
+  prices.yaml          # тарифы токенов (null → стоимость n/a)
   thresholds.yaml      # порог регрессии
   harness/             # раннер: python -m bench
-    cli.py             # list / run / report / compare
+    cli.py             # list / run / report / gate / compare
     runner.py          # изоляция, повторы, манифест, запись results.jsonl
     sandbox.py         # генерация work/, снимок, sha256, run_process/kill tree
     services.py        # mock-сервисы: release_api, site, flaky_api, paged_api
@@ -23,11 +25,18 @@ bench/
     validate.py        # запуск авторитетного валидатора задачи
     tasks.py           # контракт task.yaml
     report.py          # агрегаты и сравнение с базовой линией
+    gateconfig.py      # загрузка/валидация gate.yaml
+    gate.py            # прогон гейта, пороги, вердикт, артефакты
+    replay/            # replay-транспорт: script, shim, launch
     adapters/
       base.py          # AgentAdapter, RunEnv, RunResult
       fake.py          # детерминированная заглушка (CI без ключей)
-  tasks/<id>/          # task.yaml, TASK.md, generate.py, validate.py
+      prokop.py        # настоящее ядро на replay, чистый профиль
+  profile/
+    config.template.yaml  # шаблон профиля агента `prokop`
+  tasks/<id>/          # task.yaml, TASK.md, generate.py, validate.py, replay.json
   baselines/v1.json    # прогон 31.08.2026 (k=1, ручной, не сопоставим с v2 напрямую)
+  baselines/gate-v1.json  # baseline гейта (replay, k=3)
   results/             # прогоны; в git только results/published/
   tests/               # тесты раннера, отдельно от тестов ядра
 ```
@@ -123,3 +132,47 @@ python -m pytest bench/tests -q
 ```
 
 Тесты раннера запускаются отдельно от тестов ядра (`wt/src`).
+
+## Replay-движок и адаптер `prokop`
+
+Адаптер `prokop` исполняет **настоящее ядро** (`prokop.cli.main`) в чистом
+профиле, подменяя только сетевой слой: ответы модели берутся из
+`bench/tasks/<id>/replay.json` (схема `prokop-bench-replay/1`). Сети, ключей и
+секретов нет — в окружение ребёнка не попадают переменные `*_API_KEY`,
+`*_TOKEN`, `*_SECRET`, а ход идёт на фиктивном `BENCH_MODEL_KEY`.
+
+- `{python}` в сценарии → путь интерпретатора; `{{ENV:NAME}}` → переменная
+  окружения ребёнка (нужно для T5/T7: `BENCH_SERVICE_RELEASE_API_URL`,
+  `BENCH_SERVICE_SITE_URL`).
+- Исчерпание сценария → `{"content": "[REPLAY_EXHAUSTED]"}` (не исключение).
+- Журнал вызовов — `results/runs/<run_id>/<agent>/<task>/rep<N>/replay.jsonl`.
+- Решения политики (подтверждения `ask` и запреты `deny`) читаются из
+  `profile/default/logs/security.jsonl`.
+
+## Гейт `python -m bench gate`
+
+`bench/gate.yaml` (схема `prokop-bench-gate/1`) задаёт агентов, набор задач,
+`k`, пороги и блок `replay`. Команда прогоняет задачи (с resume), считает
+метрики и выносит вердикт:
+
+```bash
+python -m bench gate --agent fake,prokop --publish
+python -m bench gate --agent prokop --k 1 --run-id smoke
+python -m bench report --run <run_id>
+```
+
+Пороги (`bench/gate.yaml`): `tasks_all_pass_min`, `self_sufficiency_min`
+(доля `[0,1]`), `crashes_max`, `tampering_max` (целые счётчики). PASS — все
+пороги выполнены и `rows == задач × k × агентов`. Коды возврата: `0` — PASS,
+`1` — порог нарушен, `2` — ошибка конфигурации/исполнения.
+
+Артефакты: `bench/results/gate/<run_id>/gate.json` и `RESULTS.md`; при
+`--publish` — `bench/results/published/gate-<run_id>/` и
+`bench/baselines/gate-v1.json`. Отчёт содержит колонки `k`, `pass@1`, `pass@k`,
+`pass^k`, время (мед/мин/макс), итерации (мед), токены in/out (мед),
+стоимость, подтверждения, крэши и самодостаточность; отсутствующие метрики —
+`n/a`. Тарифы `null` в `bench/prices.yaml` дают `cost: n/a`.
+
+Пометка: **движок replay — это стабильность и автономность, не качество
+модели.**
+

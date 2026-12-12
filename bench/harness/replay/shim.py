@@ -37,10 +37,13 @@ class ReplayShim:
         script: ReplayScript,
         run_dir: Path | str | None = None,
         environ: Mapping[str, str] | None = None,
+        *,
+        journal_path: Path | str | None = None,
     ) -> None:
         self.script = script
         self.run_dir = Path(run_dir) if run_dir is not None else None
         self.environ = environ
+        self._journal_path = Path(journal_path) if journal_path is not None else None
         self.index = 0
         self._installed = False
         self._transport_cls: Any = None
@@ -64,6 +67,8 @@ class ReplayShim:
 
     # ------------------------------------------------------------- журнал
     def journal_path(self) -> Path | None:
+        if self._journal_path is not None:
+            return self._journal_path
         if self.run_dir is None:
             return None
         return self.run_dir / JOURNAL_NAME
@@ -123,9 +128,13 @@ def install(
     script: ReplayScript,
     run_dir: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
+    *,
+    journal_path: Path | str | None = None,
 ) -> ReplayShim:
     """Установить подмену и вернуть управляющий объект (для `uninstall`)."""
-    return ReplayShim(script, run_dir=run_dir, environ=environ).install()
+    return ReplayShim(
+        script, run_dir=run_dir, environ=environ, journal_path=journal_path
+    ).install()
 
 
 __all__ = [

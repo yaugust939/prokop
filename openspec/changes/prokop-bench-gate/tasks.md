@@ -17,15 +17,16 @@
       `bench/tests/test_replay.py`. Приёмка: `python -m pytest bench/tests/test_replay.py -q`
       → 7 passed.
 
-### Волна 2 (следующие слоты)
+### Волна 2
 
-- [ ] 1а-3. Адаптер `prokop` в `bench/harness/adapters/` поверх `replay.launch`,
-      флаг `crash` в записи; `bench/tests/test_prokop_adapter.py`.
-- [ ] 1а-4. Метрика самодостаточности: чтение `logs/security.jsonl`, подсчёт
-      `handoff`/`approvals`, поле `self_sufficiency` в записи и манифесте.
-- [ ] 1а-5. Команда `python -m bench gate`: пороги → код возврата 0/1/2,
-      `bench/tests/test_gate_command.py`.
-- [ ] 1а-6. Воспроизводимость: `seed` и `taskset_sha256` в манифесте,
-      тест повторяемости.
-- [ ] 1а-7. Отчёт: колонки `iterations`/`tokens`/`cost`/`approvals`/
-      `self-sufficiency`, фильтр по `run_id`; обновление `RESULTS.md`.
+- [x] 1а-3. Адаптер `prokop` в `bench/harness/adapters/` поверх `replay.launch`,
+      флаг `crash` в записи; `bench/profile/config.template.yaml`;
+      `bench/tests/test_prokop_adapter.py`, `bench/tests/test_runner_crash.py`.
+- [x] 1а-4. Отчёт: колонки `iterations`/`tokens`/`cost`/`approvals`/
+      `self-sufficiency`; `bench/prices.yaml`, `bench/tests/test_report_gate.py`.
+- [x] 1а-5. Команда `python -m bench gate`: пороги → код возврата 0/1/2,
+      `bench/harness/gate.py`, `bench/tests/test_gate_cmd.py`; `report --run`.
+- [x] 1а-6. CI `.github/workflows/bench-gate.yml` и раздел гейта в
+      `bench/README.md`.
+- [x] 1а-7. Baseline: `bench/results/published/gate-<run_id>/` и
+      `bench/baselines/gate-v1.json`; повтор `gate-repro` сходится.

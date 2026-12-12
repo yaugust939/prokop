@@ -1,0 +1,18 @@
+# Шаблон чистого профиля агента `prokop` для replay-прогона.
+# Адаптер копирует его в `<profile_root>/default/config.yaml` перед ходом.
+# Сеть не используется: транспорт подменён replay-сценарием (`bench-gate`).
+
+model:
+  provider: openai-compatible
+  model: bench-replay
+  # Ключ фиктивный: адаптер кладёт его в окружение ребёнка как BENCH_MODEL_KEY.
+  api_key_env: BENCH_MODEL_KEY
+
+toolsets:
+  # `core` — навыки и база; `coding` — `run_command` для решения задач.
+  enabled:
+    - core
+    - coding
+
+memory:
+  provider: builtin

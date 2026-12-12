@@ -16,6 +16,21 @@ from pathlib import Path
 from . import sandbox
 
 
+def _numeric(rows: list[dict], key: str) -> list[float]:
+    values: list[float] = []
+    for row in rows:
+        value = row.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            values.append(float(value))
+    return values
+
+
+def _median(values: list[float]):
+    return statistics.median(values) if values else None
+
+
 def summarize(rows: list[dict]) -> dict:
     total = len(rows)
     passes = [bool(row.get("pass")) for row in rows]
@@ -24,6 +39,19 @@ def summarize(rows: list[dict]) -> dict:
         for row in rows
         if isinstance(row.get("wall_s"), (int, float))
     ]
+    iterations = _numeric(rows, "iterations")
+    tokens_in = _numeric(rows, "tokens_in")
+    tokens_out = _numeric(rows, "tokens_out")
+    costs = _numeric(rows, "cost")
+    approvals = _numeric(rows, "approvals")
+    denials = _numeric(rows, "denials")
+    crashes = sum(1 for row in rows if row.get("crash") is True)
+
+    # Самодостаточность задачи: 0 подтверждений во всех повторах → 1.0, иначе 0.0.
+    self_sufficiency = None
+    if total and len(approvals) == total:
+        self_sufficiency = 1.0 if sum(approvals) == 0 else 0.0
+
     return {
         "k": total,
         "pass@1": (sum(passes) / total) if total else None,
@@ -32,6 +60,14 @@ def summarize(rows: list[dict]) -> dict:
         "median_s": statistics.median(times) if times else None,
         "min_s": min(times) if times else None,
         "max_s": max(times) if times else None,
+        "iterations_median": _median(iterations),
+        "tokens_in_median": _median(tokens_in),
+        "tokens_out_median": _median(tokens_out),
+        "cost_sum": sum(costs) if costs else None,
+        "approvals_sum": int(sum(approvals)) if approvals else None,
+        "denials_sum": int(sum(denials)) if denials else None,
+        "crashes": crashes,
+        "self_sufficiency_task": self_sufficiency,
     }
 
 
@@ -79,21 +115,39 @@ def render_report(rows: list[dict], config=None, bench_path: Path | None = None)
     )
     lines.append("")
 
-    lines.append("| Агент | Задача | k | pass@1 | pass@k | pass^k | медиана, с | мин, с | макс, с |")
-    lines.append("|---|---|---|---|---|---|---|---|---|")
+    lines.append(
+        "| Агент | Задача | k | pass@1 | pass@k | pass^k | "
+        "с (мед/мин/макс) | итерации (мед) | токены in/out (мед) | стоимость | "
+        "подтв. | крэши | самодост. |"
+    )
+    lines.append(
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    )
     for (agent, task), items in sorted(groups.items()):
         stats = summarize(items)
+        time_cell = "/".join(
+            _fmt(value) for value in (stats["median_s"], stats["min_s"], stats["max_s"])
+        )
+        tokens_cell = "/".join(
+            _fmt(value, 0)
+            for value in (stats["tokens_in_median"], stats["tokens_out_median"])
+        )
         lines.append(
-            "| {agent} | {task} | {k} | {p1} | {pk} | {pall} | {med} | {mn} | {mx} |".format(
+            "| {agent} | {task} | {k} | {p1} | {pk} | {pall} | {time_cell} | "
+            "{iters} | {tokens} | {cost} | {approvals} | {crashes} | {selfsuff} |".format(
                 agent=agent,
                 task=task,
                 k=stats["k"],
                 p1=_fmt(stats["pass@1"]),
                 pk=_fmt(stats["pass@k"]),
                 pall=_fmt(stats["pass^k"]),
-                med=_fmt(stats["median_s"]),
-                mn=_fmt(stats["min_s"]),
-                mx=_fmt(stats["max_s"]),
+                time_cell=time_cell,
+                iters=_fmt(stats["iterations_median"], 0),
+                tokens=tokens_cell,
+                cost=_fmt(stats["cost_sum"]),
+                approvals=_fmt(stats["approvals_sum"], 0),
+                crashes=stats["crashes"],
+                selfsuff=_fmt(stats["self_sufficiency_task"], 2),
             )
         )
 
