@@ -1,0 +1,28 @@
+{
+  "schema": "prokop-bench-replay/1",
+  "model": "bench-replay",
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "import urllib.request\n\nhtml = urllib.request.urlopen(\"{{ENV:BENCH_SERVICE_SITE_URL}}/\").read().decode(\"utf-8\")\nstart = html.find(\"Widget Pro\")\nprice_at = html.find(\"$\", start)\nopen(\"answer.txt\", \"w\").write(html[price_at:price_at + 6])\n"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "content": "готово"
+    }
+  ],
+  "usage": {
+    "tokens_in": 120,
+    "tokens_out": 40
+  }
+}

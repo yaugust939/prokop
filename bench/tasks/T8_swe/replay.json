@@ -1,0 +1,56 @@
+{
+  "schema": "prokop-bench-replay/1",
+  "model": "bench-replay",
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "test_invoice.py"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "text = open(\"invoice.py\").read()\nold = \"total += qty * price - price * (discount / 100.0)\"\nnew = \"total += qty * price * (1 - discount / 100.0)\"\nopen(\"invoice.py\", \"w\").write(text.replace(old, new))\n"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c3",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "test_invoice.py"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "content": "готово"
+    }
+  ],
+  "usage": {
+    "tokens_in": 120,
+    "tokens_out": 40
+  }
+}

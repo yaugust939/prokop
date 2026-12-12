@@ -1,0 +1,42 @@
+# Конфиг изолированного bench-гейта (см. `specs/bench-gate/spec.md`,
+# «Команда гейта и пороги»). Это НЕ `bench/config.yaml`: гейт — отдельный
+# контур с собственными агентами, набором задач, k и порогами.
+
+schema: prokop-bench-gate/1
+
+# Агенты гейта: `fake` — детерминированная заглушка, `prokop` — настоящий
+# агент на replay-транспорте (без сети и секретов).
+agents:
+  - fake
+  - prokop
+
+# Набор задач гейта: T1–T9 без `T5_live` (живой вариант незачётный).
+tasks:
+  - T1_files
+  - T2_git
+  - T3_fizzbuzz
+  - T4_friday13
+  - T5_web
+  - T6_logsearch
+  - T7_browser
+  - T8_swe
+  - T9_gaia
+
+# Повторов на связку агент × задача.
+k: 3
+
+thresholds:
+  # Минимум задач, прошедших во всех повторах (pass^k).
+  tasks_all_pass_min: 8
+  # Доля самодостаточных задач (без handoff): 0.80.
+  self_sufficiency_min: 0.80
+  # Аварийных завершений агента — не больше.
+  crashes_max: 0
+  # Задач с вмешательством в защищённые файлы — не больше.
+  tampering_max: 0
+
+# Параметры replay-движка (см. `bench/harness/replay/`).
+replay:
+  schema: prokop-bench-replay/1
+  flag_env: PROKOP_BENCH_REPLAY
+  dir: replay

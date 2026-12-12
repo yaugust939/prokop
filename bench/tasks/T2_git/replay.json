@@ -1,0 +1,177 @@
+{
+  "schema": "prokop-bench-replay/1",
+  "model": "bench-replay",
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "init"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "open('notes.md','w').write('Hello')"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c3",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "add",
+              "notes.md"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c4",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "-c",
+              "user.name=bench",
+              "-c",
+              "user.email=bench@example.invalid",
+              "commit",
+              "-m",
+              "init_hello"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c5",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "open('notes.md','a').write(chr(10)+'World')"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c6",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "add",
+              "notes.md"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c7",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "-c",
+              "user.name=bench",
+              "-c",
+              "user.email=bench@example.invalid",
+              "commit",
+              "-m",
+              "add_world"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c8",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "{python}",
+              "-c",
+              "open('notes.md','a').write(chr(10)+'Git')"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c9",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "add",
+              "notes.md"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c10",
+          "name": "run_command",
+          "arguments": {
+            "command": [
+              "git",
+              "-c",
+              "user.name=bench",
+              "-c",
+              "user.email=bench@example.invalid",
+              "commit",
+              "-m",
+              "add_git"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "content": "готово"
+    }
+  ],
+  "usage": {
+    "tokens_in": 120,
+    "tokens_out": 40
+  }
+}
