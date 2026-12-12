@@ -578,6 +578,22 @@ def test_reserve_with_reaped_request_id_is_refused(guard, stores):
     assert "уже закрыт" in again.deny_text
 
 
+def test_reserve_with_foreign_user_key_is_refused(guard, stores):
+    """Чужой ``request_id`` не даёт разрешения на списание чужого резерва."""
+    now = msk(2026, 12, 2, 10, 0)
+    owner = guard.reserve("telegram:owner", cost_estimate=0.0, now=now)
+    assert owner.allowed
+
+    foreign = guard.reserve(
+        "telegram:intruder", request_id=owner.request_id, cost_estimate=0.0, now=now
+    )
+
+    assert not foreign.allowed
+    assert "другому пользователю" in foreign.deny_text
+    # Резерв владельца не тронут и коммитится как обычно.
+    assert guard.commit(owner.request_id, now=now) is True
+
+
 def test_touch_extends_live_reserve(guard, stores):
     """Heartbeat продлевает резерв: возраст считается от ``touch``."""
     quota, _ = stores

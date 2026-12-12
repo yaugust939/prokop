@@ -13,7 +13,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from prokop.backends.base import TerminalBackend
 from prokop.backends.errors import InfrastructureError
@@ -114,34 +114,9 @@ class LocalBackend(TerminalBackend):
             return CommandResult(exit_code=0)
 
         use_cwd = cwd or str(self._cwd)
-        # Переменные снимка переживают спавны: вливаются в каждую команду.
-        base_env = _child_env(os.environ, env, self.snapshot.as_env())
-
-        try:
-            proc = subprocess.Popen(
-                command,
-                shell=True,
-                cwd=use_cwd,
-                env=base_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding=OUTPUT_ENCODING,
-                errors="replace",
-                start_new_session=(os.name != "nt"),
-            )
-        except OSError as exc:
-            raise InfrastructureError(f"не удалось запустить процесс: {exc}", cause=exc) from exc
-
-        timed_out = False
-        try:
-            out, err = proc.communicate(timeout=timeout or self.timeout)
-        except subprocess.TimeoutExpired:
-            self._kill_tree(proc)
-            out, err = proc.communicate()
-            timed_out = True
-
-        out, err = out or "", err or ""
+        proc, out, err, timed_out = self._execute(
+            command, shell=True, cwd=use_cwd, timeout=timeout, env=env
+        )
         exit_code = -1 if timed_out else (proc.returncode or 0)
 
         # Переходы директорий переживают спавны (детекция `cd`).
@@ -166,7 +141,74 @@ class LocalBackend(TerminalBackend):
             timed_out=timed_out,
         )
 
+    def run_argv(
+        self,
+        argv: list[str],
+        *,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+        env: Optional[dict[str, str]] = None,
+    ) -> CommandResult:
+        """Исполнить argv без оболочки: метасимволы не интерпретируются."""
+        args = [str(item) for item in argv]
+        if not args:
+            return CommandResult(exit_code=0)
+        use_cwd = cwd or str(self._cwd)
+        proc, out, err, timed_out = self._execute(
+            args, shell=False, cwd=use_cwd, timeout=timeout, env=env
+        )
+        exit_code = -1 if timed_out else (proc.returncode or 0)
+        truncated, was_truncated = truncate_output(out, self.max_output_chars)
+        dump_path: Optional[str] = None
+        if was_truncated:
+            dump_path = str(write_dump(self.dump_dir, out, f"argv-{int(time.time())}"))
+        return CommandResult(
+            exit_code=exit_code,
+            output=truncated,
+            stderr=err,
+            truncated=was_truncated,
+            dump_path=dump_path,
+            timed_out=timed_out,
+        )
+
     # --- вспомогательное -------------------------------------------------
+
+    def _execute(
+        self,
+        target: Any,
+        *,
+        shell: bool,
+        cwd: str,
+        timeout: Optional[float],
+        env: Optional[Mapping[str, str]],
+    ) -> tuple[subprocess.Popen, str, str, bool]:
+        """Запустить процесс и дождаться его (общий путь ``run``/``run_argv``)."""
+        # Переменные снимка переживают спавны: вливаются в каждую команду.
+        base_env = _child_env(os.environ, env, self.snapshot.as_env())
+        try:
+            proc = subprocess.Popen(
+                target,
+                shell=shell,
+                cwd=cwd,
+                env=base_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding=OUTPUT_ENCODING,
+                errors="replace",
+                start_new_session=(os.name != "nt"),
+            )
+        except OSError as exc:
+            raise InfrastructureError(f"не удалось запустить процесс: {exc}", cause=exc) from exc
+
+        timed_out = False
+        try:
+            out, err = proc.communicate(timeout=timeout or self.timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_tree(proc)
+            out, err = proc.communicate()
+            timed_out = True
+        return proc, out or "", err or "", timed_out
 
     def _detect_cd(self, command: str) -> Optional[str]:
         """Извлечь итоговую директорию из последнего ``cd`` в команде."""

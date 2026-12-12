@@ -93,7 +93,19 @@ class AccessHooks:
             cost_estimate=self.cost_estimate,
         )
         if not decision.allowed:
-            return TurnVerdict(allowed=False, text=decision.deny_text)
+            # Диагностику (request_id, состояние резерва) — в лог, не в чат.
+            log.warning(
+                "Ход %s отклонён (%s): %s",
+                ctx.turn_id,
+                decision.request_id,
+                decision.deny_text,
+            )
+            text = (
+                decision.deny_text
+                if decision.refusal is not None
+                else "Ход отклонён: доступ ограничен."
+            )
+            return TurnVerdict(allowed=False, text=text)
         self._reserved.add(ctx.turn_id)
         return TurnVerdict(notes=tuple(decision.warnings or ()))
 
@@ -104,7 +116,16 @@ class AccessHooks:
         if ctx.turn_id not in self._reserved:
             return None
         self._reserved.discard(ctx.turn_id)
-        cost = self.quota.policy.pricing.cost(tokens_in, tokens_out)
+        try:
+            cost = self.quota.policy.pricing.cost(tokens_in, tokens_out)
+        except Exception as exc:  # noqa: BLE001 — без суммы резерв не удержать
+            log.error(
+                "Ход %s: себестоимость не посчитана (%s); резерв возвращён",
+                ctx.turn_id,
+                exc,
+            )
+            self._release(ctx)
+            return "Квота не учтена: себестоимость не посчитана."
         try:
             result = self.quota.commit_detailed(ctx.turn_id, cost=cost)
         except Exception as exc:  # noqa: BLE001 — факт не учтён, но ход состоялся
@@ -124,10 +145,15 @@ class AccessHooks:
         if ctx.turn_id not in self._reserved:
             return
         self._reserved.discard(ctx.turn_id)
+        self._release(ctx)
+
+    def _release(self, ctx: TurnContext) -> bool:
+        """Вернуть резерв, не поднимая ошибку наружу."""
         try:
-            self.quota.release(ctx.turn_id)
-        except Exception as exc:  # noqa: BLE001 — возврат не должен ронять исход
+            return bool(self.quota.release(ctx.turn_id))
+        except Exception as exc:  # noqa: BLE001 — возврат не роняет ход
             log.warning("Резерв %s не возвращён: %s", ctx.turn_id, exc)
+            return False
 
     def keepalive(self, ctx: TurnContext) -> None:
         """Продлить живой резерв, пока ход идёт."""
@@ -141,11 +167,12 @@ class AccessHooks:
     # --- журнал ------------------------------------------------------------
 
     def _commit_failed(self, ctx: TurnContext, cost: float, reason: str) -> str:
-        """Заметка о потере учёта + запись в журнал безопасности."""
-        message = "Квота не учтена: " + reason
-        log.error("Ход %s (%s): %s", ctx.turn_id, ctx.user_key, message)
-        self._record_loss(ctx, cost, message)
-        return message
+        """Заметка о потере учёта: наружу — без деталей, они в лог и аудит."""
+        log.error(
+            "Ход %s (%s): квота не учтена: %s", ctx.turn_id, ctx.user_key, reason
+        )
+        self._record_loss(ctx, cost, reason)
+        return "Квота не учтена: итог хода не зафиксирован."
 
     def _record_loss(self, ctx: TurnContext, cost: float, message: str) -> None:
         """Отметить потерю учёта в журнале безопасности (метрика-счётчик)."""

@@ -325,7 +325,11 @@ class Gateway:
         return self.run_turn(session, text)
 
     def _budgets_for(self, user_key: str) -> Optional[Budgets]:
-        """Бюджет хода из фабрики; её сбой не открывает ход без ограничений."""
+        """Бюджет хода из фабрики обвязки; ``None`` — бюджета нет.
+
+        Сбой фабрики логируется, и ход идёт без бюджета: это решение
+        вызывающего, а не повод ронять ход.
+        """
         if self.budget_factory is None:
             return None
         try:

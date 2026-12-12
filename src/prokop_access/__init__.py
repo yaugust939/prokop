@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from prokop_access.gateway import AccessConfigError, build_gateway
 from prokop_access.hooks import AccessHooks
 
-__all__ = ["AccessHooks"]
+__all__ = ["AccessConfigError", "AccessHooks", "build_gateway"]

@@ -109,6 +109,12 @@ class Context:
     skill_discovery: Callable[[Path, Config], list[Any]] = default_skill_discovery
     transport_factory: Callable[..., Any] = ChatCompletionsTransport
     turn_factory: Callable[..., Any] = AgentTurn
+    #: Тарифы токенов от обвязки доступа (фабрика); ``None`` — не заданы.
+    #: Без тарифов ядро не считает себестоимость (0.0), поэтому обвязка,
+    #: которой нужен потолок запроса, обязана их передать.
+    pricing_provider: Optional[Callable[[], Any]] = None
+    #: Бюджеты хода от обвязки доступа: фабрика вызывается на каждый ход.
+    budget_provider: Optional[Callable[[], Any]] = None
 
 
 def make_context(
@@ -275,6 +281,18 @@ async def run_turn_once(
                 log.warning("Схемы инструментов памяти недоступны: %s", exc)
 
         transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
+        # Обвязка доступа передаёт тарифы и бюджеты фабриками контекста:
+        # явные аргументы важнее, фабрики — следующий слой.
+        if pricing is None and ctx.pricing_provider is not None:
+            try:
+                pricing = ctx.pricing_provider()
+            except Exception as exc:  # noqa: BLE001 — без тарифов ход идёт
+                log.warning("Тарифы от обвязки доступа недоступны: %s", exc)
+        if budgets is None and ctx.budget_provider is not None:
+            try:
+                budgets = ctx.budget_provider()
+            except Exception as exc:  # noqa: BLE001 — без бюджета ход идёт
+                log.warning("Бюджет хода от обвязки доступа недоступен: %s", exc)
         # Тарифы задаёт обвязка доступа; без них ядро не считает деньги.
         if pricing is not None:
             cost_per_1k_in = float(pricing.input_per_1k)

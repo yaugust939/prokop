@@ -42,3 +42,18 @@ class TerminalBackend(ABC):
         :class:`prokop.backends.errors.InfrastructureError` — он не
         кодируется кодом выхода команды.
         """
+
+    def run_argv(
+        self,
+        argv: list[str],
+        *,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+        env: Optional[dict[str, str]] = None,
+    ) -> CommandResult:
+        """Исполнить команду без оболочки (argv), не разбирая строку.
+
+        Бэкенд без такого режима поднимает :class:`NotImplementedError`:
+        безопасный путь вызывающий не должен подменять оболочкой молча.
+        """
+        raise NotImplementedError("бэкенд не поддерживает исполнение без оболочки")

@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import json
 import re
+from dataclasses import replace
 from typing import Any, Awaitable, Callable, Optional
 
 from prokop.logging_setup import get_logger
@@ -42,6 +43,42 @@ def _format_error(message: str, limit: int) -> str:
     return json.dumps({"error": f"{TOOL_ERROR_MARKER} {cleaned}"}, ensure_ascii=False)
 
 
+def _command_text(args: dict[str, Any]) -> Optional[str]:
+    """Текст команды для политики и аудита: строка или argv-список."""
+    value = args.get("command")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return " ".join(str(part) for part in value)
+    return None
+
+
+#: Маскировка секретов в команде перед записью в аудит (не перед запуском).
+_SECRET_REPLACERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"(?i)(--?[\w-]*(?:token|key|secret|password)[\w-]*(?:\s+|=)\s*)(\S+)"
+        ),
+        r"\1***",
+    ),
+    (
+        re.compile(r"(?i)\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z0-9_]*=)(\S+)"),
+        r"\1***",
+    ),
+    (re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)"), r"\1***"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "sk-***"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{10,}"), "ghp-***"),
+)
+
+
+def mask_command(command: str) -> str:
+    """Скрыть значения секретов в команде (для аудита, не для исполнения)."""
+    masked = command or ""
+    for pattern, replacement in _SECRET_REPLACERS:
+        masked = pattern.sub(replacement, masked)
+    return masked
+
+
 async def handle_function_call(
     name: str,
     args: dict[str, Any],
@@ -66,13 +103,18 @@ async def handle_function_call(
 
     args = coerce_arguments(args, tool.openai_schema()["function"]["parameters"])
 
-    if name == "run_command" and isinstance(args.get("command"), str):
-        decision = get_policy().check_command(args["command"])
-        get_audit().record(decision, source=f"tool:{name}")
+    command_text = _command_text(args)
+    if name == "run_command" and command_text is not None:
+        decision = get_policy().check_command(command_text)
+        # В аудит — команда с замаскированными секретами: токены не храним.
+        get_audit().record(
+            replace(decision, subject=mask_command(decision.subject)),
+            source=f"tool:{name}",
+        )
         if decision.decision is Decision.DENY:
             return _format_error(f"команда запрещена политикой: {decision.reason}", 2000)
         if decision.decision is Decision.ASK:
-            if approval is None or not await approval(name, args["command"]):
+            if approval is None or not await approval(name, command_text):
                 return _format_error("команда не одобрена пользователем", 2000)
 
     handler = tool.handler

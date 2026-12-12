@@ -1,19 +1,26 @@
-"""Инструмент ``run_command``: одна команда терминала через бэкенд.
+"""Инструмент ``run_command``: одна команда терминала без оболочки.
 
 Набор ``coding``: инструмент включается явно, в ``core`` его нет. Политику
 команды (``DENY``/``ASK``/allow) применяет диспетчер до вызова обработчика
 (``prokop.tools.dispatcher``) и пишет решение в журнал безопасности; здесь —
-только исполнение на терминальном бэкенде и упаковка результата.
+разбор argv, ограничение рабочего каталога, исполнение и упаковка результата.
 
-Одна команда — один новый процесс; состояние окружения и текущая директория
-переживают спавны силами бэкенда.
+Каждый вызов создаёт новый бэкенд, поэтому ``cd`` из прошлого вызова не
+сохраняется: рабочий каталог передаётся аргументом ``cwd`` (внутри рабочего
+корня). Команда в виде строки разбирается ``shlex``; shell-метасимволы
+запрещены — строка не передаётся оболочке.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
+import shlex
+from pathlib import Path
 from typing import Any, Optional
 
+from prokop.backends.base import TerminalBackend
 from prokop.backends.config import backend_config_from_dict, resolve_backend
 from prokop.backends.result import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
 from prokop.tools.registry import ToolRegistry, get_registry, register
@@ -31,22 +38,31 @@ MAX_TIMEOUT = 600.0
 #: Лимит результата инструмента (символы).
 RESULT_LIMIT = 20000
 
+#: Переменная окружения с корнем рабочего пространства агента.
+WORKSPACE_ENV = "PROKOP_WORKSPACE"
+
+#: Shell-метасимволы: без оболочки они бессмысленны и опасны.
+_SHELL_META = re.compile(r"[;|&`<>]|\$\(|\n")
+
 SCHEMA: dict[str, Any] = {
     "description": (
-        "Выполнить одну команду оболочки в терминальном бэкенде и вернуть "
-        "код выхода, stdout и stderr. Опасные и запрещённые команды "
-        "отклоняются политикой безопасности до исполнения."
+        "Выполнить одну команду без оболочки: argv-список (предпочтительно) "
+        "или строка, которая разбирается shlex. Метасимволы оболочки, выход "
+        "за рабочий корень и опасные команды отклоняются."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "command": {
-                "type": "string",
-                "description": "Команда оболочки (одна строка).",
+                "type": ["string", "array"],
+                "items": {"type": "string"},
+                "description": (
+                    "Команда: argv-список или строка без shell-метасимволов."
+                ),
             },
             "cwd": {
                 "type": "string",
-                "description": "Рабочая директория команды (по умолчанию — текущая).",
+                "description": "Рабочий каталог внутри рабочего корня.",
             },
             "timeout": {
                 "type": "number",
@@ -59,6 +75,10 @@ SCHEMA: dict[str, Any] = {
         "required": ["command"],
     },
 }
+
+
+class CommandRefused(ValueError):
+    """Команда не прошла локальные ограничения инструмента."""
 
 
 def _error(message: str) -> str:
@@ -76,25 +96,82 @@ def _seconds(value: Optional[float]) -> float:
     return max(0.1, min(seconds, MAX_TIMEOUT))
 
 
+def workspace_root() -> Path:
+    """Корень рабочего пространства: ``PROKOP_WORKSPACE`` или текущий каталог."""
+    raw = os.environ.get(WORKSPACE_ENV)
+    base = Path(raw).expanduser() if raw else Path.cwd()
+    try:
+        return base.resolve()
+    except OSError:  # pragma: no cover — resolve почти всегда работает
+        return base.absolute()
+
+
+def resolve_cwd(cwd: Optional[str]) -> Path:
+    """Каталог команды: существует и лежит внутри рабочего корня."""
+    root = workspace_root()
+    target = Path(cwd).expanduser() if cwd else root
+    if not target.is_absolute():
+        target = root / target
+    try:
+        resolved = target.resolve()
+    except OSError as exc:
+        raise CommandRefused(f"рабочий каталог недоступен: {cwd}") from exc
+    if resolved != root and root not in resolved.parents:
+        raise CommandRefused(f"cwd вне рабочего корня: {cwd}")
+    if not resolved.is_dir():
+        raise CommandRefused(f"рабочий каталог не найден: {cwd}")
+    return resolved
+
+
+def parse_argv(command: Any) -> list[str]:
+    """Команда → argv без оболочки; строка с метасимволами отклоняется."""
+    if isinstance(command, str):
+        text = command.strip()
+        if not text:
+            raise CommandRefused("пустая команда")
+        match = _SHELL_META.search(text)
+        if match:
+            raise CommandRefused(
+                f"shell-метасимвол {match.group(0)!r} запрещён: "
+                "передайте argv-список и одну команду"
+            )
+        try:
+            argv = shlex.split(text, posix=True)
+        except ValueError as exc:
+            raise CommandRefused(f"команда не разбирается: {exc}") from exc
+    elif isinstance(command, (list, tuple)):
+        argv = [str(item) for item in command]
+    else:
+        raise CommandRefused("command должен быть строкой или списком строк")
+    if not argv or not argv[0].strip():
+        raise CommandRefused("пустая команда")
+    if any("\x00" in part for part in argv):
+        raise CommandRefused("NUL в аргументе недопустим")
+    return argv
+
+
 def handle_run_command(
-    command: str = "",
+    command: Any = "",
     cwd: Optional[str] = None,
     timeout: Optional[float] = None,
     **_extra: Any,
 ) -> str:
     """Обработчик инструмента ``run_command``.
 
-    Политика безопасности уже применена диспетчером; здесь только запуск.
+    Политика безопасности уже применена диспетчером; здесь только разбор
+    argv, проверка каталога и запуск без оболочки.
     """
-    text = str(command or "").strip()
-    if not text:
-        return _error("пустая команда")
+    try:
+        argv = parse_argv(command)
+        directory = resolve_cwd(cwd)
+    except CommandRefused as exc:
+        return _error(str(exc))
 
     seconds = _seconds(timeout)
-    backend = resolve_backend(
-        backend_config_from_dict({"workdir": cwd, "timeout": seconds})
+    backend: TerminalBackend = resolve_backend(
+        backend_config_from_dict({"workdir": str(directory), "timeout": seconds})
     )
-    result = backend.run(text, cwd=cwd, timeout=seconds)
+    result = backend.run_argv(argv, cwd=str(directory), timeout=seconds)
 
     output, output_cut = truncate_output(result.output, DEFAULT_MAX_OUTPUT_CHARS)
     stderr, stderr_cut = truncate_output(result.stderr, 2000)

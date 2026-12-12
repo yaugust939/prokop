@@ -90,8 +90,8 @@ class AgentTurn:
         self.control = control or TurnControl()
         self.callbacks = callbacks or StreamCallbacks()
         self.max_tokens = max_tokens
-        #: Тарифы токенов (₽ за 1 000): ими пополняется денежный бюджет хода,
-        #: чтобы потолок ``Budgets.cost_budget`` работал по фактическим вызовам.
+        #: Тарифы токенов (за 1 000): ими пополняется бюджет себестоимости
+        #: хода, чтобы потолок ``Budgets.cost_budget`` работал по факту.
         self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
         self.cost_per_1k_out = max(0.0, float(cost_per_1k_out))
         self.messages: list[Message] = list(history or [])
@@ -220,7 +220,7 @@ class AgentTurn:
         return response, error
 
     def _response_cost(self, response: ModelResponse) -> float:
-        """Себестоимость одного вызова модели в рублях по тарифам хода."""
+        """Себестоимость одного вызова модели по тарифам хода (единицы вызывающего)."""
         return (
             max(0, int(response.tokens_in)) * self.cost_per_1k_in / 1000.0
             + max(0, int(response.tokens_out)) * self.cost_per_1k_out / 1000.0

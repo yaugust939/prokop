@@ -18,6 +18,7 @@ from prokop.gateway.cache import ResponseCache
 from prokop.gateway.engine import Gateway, HandleOutcome
 from prokop.gateway.events import Author, InboundEvent, Source
 from prokop.loop.budgets import Budgets
+from prokop_access.gateway import AccessConfigError, build_gateway
 from prokop_access.hooks import AccessHooks
 from prokop_access.plans import allows_heavy, toolsets_for_plan
 from prokop_access.promo.commands import AccessCommands
@@ -169,6 +170,102 @@ def test_doc_turn_charges_doc_resource(access):
     assert result.outcome is HandleOutcome.RESPONDED
     assert quota.store.hour_usage("telegram:u1", "doc") == 1
     assert quota.store.hour_usage("telegram:u1", "msg") == 0
+
+
+def test_access_hooks_deny_hides_internal_state():
+    """Внешний текст отказа не содержит request_id и состояния резерва."""
+    from prokop.gateway.hooks import TurnContext as HookContext
+
+    class Denied:
+        allowed = False
+        request_id = "req-secret-123"
+        refusal = None
+        deny_text = "Резерв req-secret-123 уже закрыт (released)."
+        warnings: list[str] = []
+
+    class FakeQuota:
+        def plan_for(self, user_key: str) -> str:
+            return "free"
+
+        def reserve(self, *args, **kwargs):
+            return Denied()
+
+    hooks = AccessHooks(FakeQuota())
+    verdict = hooks.before_turn(HookContext("s", "u", "t", "x"))
+
+    assert verdict.allowed is False
+    assert verdict.text == "Ход отклонён: доступ ограничен."
+    assert "req-secret-123" not in (verdict.text or "")
+
+
+def test_access_hooks_releases_reserve_when_pricing_fails(access):
+    """Сбой ``pricing.cost`` возвращает резерв, а не теряет его."""
+    from prokop.gateway.hooks import TurnContext as HookContext
+
+    policy, quota, promo = access
+    hooks = AccessHooks(quota, promo)
+    ctx = HookContext("s", "telegram:u1", "turn-broken-price", "x")
+
+    hooks.before_turn(ctx)
+    assert quota.store.request_state(ctx.turn_id) == "open"
+
+    class BrokenPricing:
+        def cost(self, tokens_in: int, tokens_out: int) -> float:
+            raise RuntimeError("тарифы недоступны")
+
+    quota.policy = replace(policy, pricing=BrokenPricing())  # type: ignore[arg-type]
+    note = hooks.after_turn(ctx, 10, 10)
+
+    assert note is not None
+    assert "Квота не учтена" in note
+    assert quota.store.request_state(ctx.turn_id) == "released"
+
+
+def test_build_gateway_fails_closed_without_domain(access):
+    """Обвязка доступа не стартует без квот и кампании (fail-closed)."""
+    _, quota, _ = access
+
+    async def run_turn(session: str, text: str) -> str:
+        return "ответ"
+
+    with pytest.raises(AccessConfigError) as no_quota:
+        build_gateway(run_turn)
+    assert "quota" in str(no_quota.value)
+    assert "promo" in str(no_quota.value)
+
+    with pytest.raises(AccessConfigError) as no_promo:
+        build_gateway(run_turn, quota=quota)
+    assert "promo" in str(no_promo.value)
+
+
+def test_build_gateway_installs_pro_toolset_and_responds(access):
+    """Собранный обвязкой гейтвей отвечает и регистрирует набор ``pro``."""
+    from prokop.tools.toolsets import DEFAULT_TOOLSETS
+
+    _, quota, promo = access
+
+    async def run_turn(session: str, text: str) -> str:
+        return "ответ"
+
+    gateway = build_gateway(
+        run_turn, quota=quota, promo=promo, authorizer=SenderGate(allow_all=True)
+    )
+    assert "pro" in DEFAULT_TOOLSETS
+
+    result = asyncio.run(gateway.handle(event("привет")))
+
+    assert result.outcome is HandleOutcome.RESPONDED
+
+
+def test_build_gateway_rejects_foreign_hooks(access):
+    """Шов и бюджеты задаёт обвязка: подменить их снаружи нельзя."""
+    _, quota, promo = access
+
+    async def run_turn(session: str, text: str) -> str:
+        return "ответ"
+
+    with pytest.raises(AccessConfigError):
+        build_gateway(run_turn, quota=quota, promo=promo, hooks=object())
 
 
 def test_heavy_is_available_only_to_pro_class():

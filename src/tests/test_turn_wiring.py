@@ -419,3 +419,83 @@ def test_turn_digest_has_session_id(tmp_path):
     assert turns, "дайджест хода не записан"
     assert turns[-1].get("session"), "у дайджеста нет session"
 
+
+
+class _Tariffs:
+    """?????? ???????: 1000 ?????? ?? 1k ??????? (??????? ???)."""
+
+    input_per_1k = 1000.0
+    output_per_1k = 1000.0
+
+
+class CostlyTransport(ModelTransport):
+    """?????? ????? ? ??????? tool-call, ?????? ? ????????? ?????."""
+
+    def __init__(self) -> None:
+        super().__init__(PROFILE)
+        self.calls = 0
+
+    async def call(self, config: TransportConfig) -> ModelResponse:
+        self.calls += 1
+        if self.calls == 1:
+            return ModelResponse(
+                content=None,
+                tool_calls=[
+                    {"id": "c1", "name": "missing_tool", "arguments": {}}
+                ],
+                tokens_in=1000,
+                tokens_out=1000,
+            )
+        return ModelResponse(content="??????")
+
+    async def close(self) -> None:
+        return None
+
+
+def test_run_turn_stops_by_cost_budget_from_access(tmp_path):
+    """?????? ? ?????? ?? ???????: ?????? ????? ?????????? ?? ???????."""
+    from prokop.loop.budgets import Budgets
+
+    spent: list[Budgets] = []
+
+    def budget_provider() -> Budgets:
+        budget = Budgets(cost_budget=0.5)
+        spent.append(budget)
+        return budget
+
+    ctx = make_ctx(
+        tmp_path,
+        turn_factory=AgentTurn,
+        transport_factory=lambda *args, **kwargs: CostlyTransport(),
+        budget_provider=budget_provider,
+        pricing_provider=lambda: _Tariffs(),
+    )
+
+    result = asyncio.run(
+        commands.run_turn_once(ctx, PROFILE, "????", "fake-model", "??????")
+    )
+
+    assert result.api_calls == 1
+    assert spent and spent[0].cost_exceeded()
+
+
+def test_run_turn_without_pricing_counts_zero(tmp_path):
+    """??? ??????? ????????????? 0.0: ?????? ?? ??????? ?? ???????? ???."""
+    from prokop.loop.budgets import Budgets
+
+    def budget_provider() -> Budgets:
+        return Budgets(cost_budget=0.5)
+
+    ctx = make_ctx(
+        tmp_path,
+        turn_factory=AgentTurn,
+        transport_factory=lambda *args, **kwargs: CostlyTransport(),
+        budget_provider=budget_provider,
+    )
+
+    result = asyncio.run(
+        commands.run_turn_once(ctx, PROFILE, "????", "fake-model", "??????")
+    )
+
+    assert result.api_calls == 2
+    assert result.final_response == "??????"

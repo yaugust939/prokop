@@ -254,7 +254,27 @@ class QuotaGuard:
             existing = self.store.request_state(request)
             if existing == "open":
                 # Идемпотентность живого резерва: повтор того же запроса не
-                # списывает ресурсы второй раз.
+                # списывает ресурсы второй раз. Но только для владельца:
+                # чужой ``request_id`` не даёт разрешения на списание.
+                row = self.store.get_request(request)
+                owner = str((row or {}).get("user_key") or "")
+                if row is not None and owner != user_key:
+                    log.warning(
+                        "Резерв %s принадлежит %s: повтор от %s отклонён",
+                        request,
+                        owner,
+                        user_key,
+                    )
+                    return QuotaDecision(
+                        allowed=False,
+                        request_id=request,
+                        user_key=user_key,
+                        plan=plan_name,
+                        message=(
+                            "Резерв принадлежит другому пользователю: "
+                            "повторное разрешение не выдаётся."
+                        ),
+                    )
                 return QuotaDecision(
                     allowed=True,
                     request_id=request,
