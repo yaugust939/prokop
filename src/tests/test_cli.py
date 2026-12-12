@@ -281,6 +281,104 @@ def test_doctor_survives_unreadable_memory_file(tmp_path, monkeypatch):
     assert "размер недоступен" in out(ctx)
 
 
+def test_doctor_reports_state_db(tmp_path):
+    """doctor: чек «база» показывает путь state.db и версию схемы."""
+    from prokop.store.sessions import SessionStore
+
+    store = SessionStore(tmp_path / "home")
+    store.create_session()
+    store.close()
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "state.db" in text
+    assert "user_version=1" in text
+
+
+def test_doctor_warns_about_legacy_sessions_db(tmp_path):
+    """Оставшийся sessions.db — предупреждение в чеке «база», не ошибка запуска."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    (home / "sessions.db").write_text("legacy", encoding="utf-8")
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "sessions.db" in out(ctx)
+    assert "предупреждение" in out(ctx)
+
+
+def test_doctor_reports_memory_index(tmp_path):
+    """doctor: чек «память» показывает memory.db, записи, версию схемы и режим."""
+    import asyncio
+
+    from prokop.memory.file_provider import FileMemoryProvider
+
+    home = tmp_path / "home"
+    path = home / "memory" / "memory.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"kind": "fact", "key": "стек", "value": "Python"}\n', encoding="utf-8"
+    )
+    provider = FileMemoryProvider(home)
+    asyncio.run(provider.prefetch("стек"))
+    asyncio.run(provider.shutdown())
+
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "memory.db" in text
+    assert "schema_version=1" in text
+    assert "режим index" in text
+
+
+def test_memory_forget_all_clears_profile(tmp_path):
+    """`memory forget --all`: JSONL и индекс пусты, отчёт с числами в --json."""
+    import asyncio
+
+    from prokop.memory.file_provider import FileMemoryProvider
+
+    home = tmp_path / "home"
+    provider = FileMemoryProvider(home)
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "город", "value": "Москва"})
+    )
+    asyncio.run(
+        provider.handle_tool_call("memory_save", {"key": "стек", "value": "Python"})
+    )
+    asyncio.run(provider.shutdown())
+
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "memory", "forget", "--all"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["all"] is True
+    assert payload["mode"] == "index"
+    assert payload["removed"]["jsonl"] == 2
+    assert payload["removed"]["index"] == 2
+    assert payload["removed"]["messages"] == 0
+
+    ctx2 = make_ctx(tmp_path)
+    assert main(["--json", "memory", "list"], context=ctx2) == EXIT_OK
+    assert json.loads(out(ctx2))["count"] == 0
+    assert not (home / "memory" / "memory.jsonl").read_text(encoding="utf-8").strip()
+
+
+def test_memory_forget_all_without_profile_is_ok(tmp_path):
+    """Забывание в пустом профиле: нули и код 0, без исключений."""
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "memory", "forget", "--all"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["removed"] == {"jsonl": 0, "index": 0, "messages": 0}
+
+
+def test_memory_forget_requires_key_or_all(tmp_path):
+    """Без ключа и без --all — ошибка использования, а не разрушающее действие."""
+    ctx = make_ctx(tmp_path)
+    assert main(["memory", "forget"], context=ctx) == EXIT_USAGE
+    assert "ключ или --all" in err(ctx)
+
+
+
 def test_sessions_show_unknown_is_usage_error(tmp_path):
     ctx = make_ctx(tmp_path)
     assert main(["sessions", "show", "нет-такой"], context=ctx) == EXIT_USAGE

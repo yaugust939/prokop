@@ -128,8 +128,17 @@ def build_parser() -> argparse.ArgumentParser:
     mem_search_p.add_argument("query", help="поисковый запрос")
     mem_search_p.add_argument("--limit", type=int, default=10)
     _add_json_flag(mem_search_p)
-    mem_forget_p = mem_sub.add_parser("forget", help="удалить факт по ключу")
-    mem_forget_p.add_argument("key", help="ключ факта")
+    mem_forget_p = mem_sub.add_parser(
+        "forget", help="удалить факт по ключу или всю память (--all)"
+    )
+    mem_forget_p.add_argument(
+        "key", nargs="?", help="ключ факта (не нужен вместе с --all)"
+    )
+    mem_forget_p.add_argument(
+        "--all",
+        action="store_true",
+        help="удалить всю память профиля: файл, индекс и индексы сообщений",
+    )
     _add_json_flag(mem_forget_p)
 
     # security
@@ -250,13 +259,17 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         raise CliError(f"неизвестная подкоманда cron {sub!r}", EXIT_USAGE)
 
     if command == "memory":
-        sub = _require_subcommand(args.memory_command, "memory", "list|search <запрос>|forget <ключ>")
+        sub = _require_subcommand(
+            args.memory_command, "memory", "list|search <запрос>|forget <ключ>|forget --all"
+        )
         if sub == "list":
             return commands.memory_list(ctx)
         if sub == "search":
             return commands.memory_search(ctx, args.query, limit=args.limit)
         if sub == "forget":
-            return commands.memory_forget(ctx, args.key)
+            if not args.key and not args.all:
+                raise CliError("укажите ключ или --all", EXIT_USAGE)
+            return commands.memory_forget(ctx, args.key or "", all=bool(args.all))
         raise CliError(f"неизвестная подкоманда memory {sub!r}", EXIT_USAGE)
 
     if command == "security":

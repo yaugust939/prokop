@@ -42,13 +42,14 @@ from prokop.memory.factory import (
 from prokop.memory.file_provider import FileMemoryProvider
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
+from prokop.memory.store import MemoryStore
 from prokop.paths import DATABASE_NAME
 from prokop.providers.registry import ProviderRegistry
 from prokop.security.audit import DEFAULT_TAIL, AuditLog
 from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.store.search import ensure_fts, search_sessions
-from prokop.store.sessions import SessionStore
+from prokop.store.sessions import LEGACY_DB_FILENAME, SessionStore
 from prokop.tools.registry import ToolRegistry
 from prokop.tools.toolsets import build_toolbelt, restrict_registry
 from prokop.transport.http_transport import ChatCompletionsTransport
@@ -68,6 +69,11 @@ SKILLS_DIR = "skills"
 _EXIT_WORDS = frozenset({"exit", "quit", ":q", ":quit"})
 
 log = get_logger("cli.commands")
+
+
+def database_path(home: Path) -> Path:
+    """Путь к базе состояния профиля (``state.db``), без угадывания имени."""
+    return Path(home) / DATABASE_NAME
 
 
 class CliError(Exception):
@@ -355,6 +361,52 @@ def config_show(ctx: Context) -> Result:
     return Result(data=data, text=text)
 
 
+def _database_check(home: Path) -> tuple[bool, str]:
+    """Чек ``база``: ``state.db``, версия схемы и след прежнего ``sessions.db``."""
+    db_path = database_path(home)
+    legacy = home / LEGACY_DB_FILENAME
+    warning = (
+        f"; предупреждение: рядом остался {legacy.name} — после проверки данных "
+        "его можно удалить"
+        if legacy.exists()
+        else ""
+    )
+    if not db_path.exists():
+        return not warning, f"{db_path} (ещё нет — создастся при первом ходе){warning}"
+    try:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute("PRAGMA user_version").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return False, f"{db_path} — не читается: {exc}{warning}"
+    version = int(row[0]) if row else 0
+    return not warning, f"{db_path} (user_version={version}){warning}"
+
+
+def _memory_index_detail(provider: FileMemoryProvider) -> str:
+    """Строка о режиме и индексе памяти для ``doctor``."""
+    if provider.retrieval != "index":
+        return "режим legacy (индекс не используется)"
+    path = provider.index_path
+    if not path.exists():
+        return f"{path.name} ещё нет (появится при первом ходе, режим index)"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return f"{path.name}: размер недоступен"
+    try:
+        with MemoryStore(path) as store:
+            counts = store.counts()
+    except sqlite3.Error as exc:
+        return f"{path.name}: не читается ({exc})"
+    return (
+        f"{path.name} ({size} Б, {counts['records']} записей, "
+        f"schema_version={counts['schema_version']}, режим index)"
+    )
+
+
 def doctor(ctx: Context) -> Result:
     """Проверить окружение профиля, не обращаясь к модели."""
     config = ctx.config_loader(ctx.home)
@@ -372,6 +424,8 @@ def doctor(ctx: Context) -> Result:
         str(path) if path.exists() else f"{path} (нет — значения по умолчанию)",
     )
     add("модель", True, f"{config.model.provider or '—'} / {config.model.model or '—'}")
+
+    add("база", *_database_check(ctx.home))
 
     memory_name = resolve_provider_name(config)
     if memory_name == BUILTIN:
@@ -401,6 +455,7 @@ def doctor(ctx: Context) -> Result:
                 "память",
                 True,
                 f"{memory_name} — {provider.path} ({size_text}, {state}); "
+                f"индекс: {_memory_index_detail(provider)}; "
                 "отключить: memory.provider: builtin",
             )
         elif provider is not None:
@@ -516,7 +571,7 @@ def sessions_show(ctx: Context, session_id: str) -> Result:
 
 def sessions_search(ctx: Context, query: str, *, limit: int = 20) -> Result:
     """Полнотекстовый поиск по сообщениям профиля."""
-    db_path = ctx.home / DATABASE_NAME
+    db_path = database_path(ctx.home)
     if not db_path.exists():
         return Result(data={"results": [], "count": 0}, text="Совпадений нет.")
 
@@ -742,17 +797,45 @@ def memory_search(ctx: Context, query: str, *, limit: int = 10) -> Result:
     )
 
 
-def memory_forget(ctx: Context, key: str) -> Result:
-    """Удалить факт из постоянной памяти."""
+def memory_forget(ctx: Context, key: str, *, all: bool = False) -> Result:
+    """Удалить факт из постоянной памяти (``all=True`` — всю память профиля).
+
+    Забывание сквозное: JSONL, индекс памяти и полнотекстовые индексы
+    сообщений в ``state.db`` (см. :func:`prokop.memory.resolver.forget`).
+    """
     provider = _file_memory(ctx)
     if provider is None:
         return _memory_unsupported(ctx)
 
-    removed = provider.forget(key)
-    text = f"Факт {key!r} удалён." if removed else f"Факт {key!r} не найден."
-    return Result(
-        data={"provider": provider.name, "key": key, "removed": removed}, text=text
-    )
+    report = provider.forget_report(key, all=all)
+    removed = {
+        "jsonl": report.jsonl,
+        "index": report.index,
+        "messages": report.messages,
+    }
+    data = {
+        "provider": provider.name,
+        "mode": provider.retrieval,
+        "key": key,
+        "all": bool(all),
+        "removed": removed,
+        "removed_total": report.total,
+    }
+    if all:
+        text = (
+            "Память очищена: "
+            f"jsonl {report.jsonl}, индекс {report.index}, "
+            f"сообщения {report.messages}."
+        )
+    elif report.total:
+        text = (
+            f"Факт {key!r} удалён: "
+            f"jsonl {report.jsonl}, индекс {report.index}, "
+            f"сообщения {report.messages}."
+        )
+    else:
+        text = f"Факт {key!r} не найден."
+    return Result(data=data, text=text)
 
 
 # --- политики безопасности -----------------------------------------------
