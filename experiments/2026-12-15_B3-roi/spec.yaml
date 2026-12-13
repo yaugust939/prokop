@@ -1,7 +1,7 @@
 # Спека эксперимента B3 (W10-8). Заполнена ДО прогона: правило вердикта не меняется.
 id: B3
 title: "Рои: какой архетип окупается — pipeline / panel / sweep"
-status: planned            # planned | running | done | decided
+status: decided           # planned | running | done | decided
 owner: кодер (W10-8)
 date: 2026-12-15
 branch: feat/w10-b3
@@ -76,6 +76,29 @@ variants:
 repeats: 3
 # По правилу experiments/README.md: разброс метрики > 20 % -> 3-5 повторов.
 repeat_escalation: "если разброс wall_s > 20 %, повторов добавить до 5 (тем же run.py --repeats 5)"
+repeats_actual: 5
+repeats_actual_reason: >
+  На первом проходе матрицы (3 повтора) разброс wall_s превысил 20 % у panel
+  (22 %) и single (24 %), поэтому по правилу README зачётный проход сделан на
+  5 повторах. Правило вердикта и порог L при этом не менялись.
+discarded_passes:
+  - pass: 1
+    rows: 24
+    runs: 12
+    reason: >
+      Формулировка составной задачи у базового `single` (документы отдельными
+      строками) отличалась от цели листа панели, поэтому качество смешивало бы
+      структуру с формулировкой. В зачётном проходе у `single` и у листа панели
+      одна и та же строка TASK_STATEMENT. Сохранён в work/first-pass/ (gitignored);
+      в results.jsonl и вердикт не входит.
+    quality_medians: {single: 0.00, pipeline: 0.00, panel: 1.00, sweep: 1.00}
+checker_fix: >
+  Проверка ответа исправлена ДО вердикта и применена к сохранённым прогонам
+  (run.py --rebuild, без повторных вызовов модели): если значение — выражение
+  («48×120×0,95 = 5472»), берётся результат после последнего «=»; при разборе
+  расхождений берётся последнее вхождение ключа (итоговый блок, а не цитаты
+  ответов листьев). Затронута 1 проверка из 40 (single rep1 COST, качество
+  прогона 0.50 -> 1.00); медианы качества не изменились.
 model: deepseek/deepseek-chat
 delegation_mode: scripted   # скриптовый транспорт родителя вызывает delegate детерминированно
 delegation_guard: >
