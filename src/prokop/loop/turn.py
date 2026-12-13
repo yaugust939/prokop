@@ -22,7 +22,12 @@ from prokop.learning.nudge import (
     wrap_nudge,
 )
 from prokop.loop.budgets import Budgets
-from prokop.loop.compressor import Summarizer, compress_context, plan_compression
+from prokop.loop.compressor import (
+    MAX_COMPRESSION_ATTEMPTS,
+    Summarizer,
+    compress_context,
+    plan_compression,
+)
 from prokop.loop.control import TurnControl
 from prokop.loop.errors import classify_error, retry_transient
 from prokop.loop.messages import Message, clone_messages, sanitize_text, to_api_messages
@@ -47,8 +52,9 @@ DEFAULT_COMPRESS_HEAD = 2
 #: Сколько последних сообщений защищает сжатие (хвост).
 DEFAULT_COMPRESS_TAIL = 8
 
-#: Предел попыток сжатия за ход (против трешинга).
-DEFAULT_COMPRESS_MAX_ATTEMPTS = 3
+#: Предел попыток сжатия за ход (против трешинга). Источник истины —
+#: `compressor.MAX_COMPRESSION_ATTEMPTS`; здесь только имя для сигнатуры.
+DEFAULT_COMPRESS_MAX_ATTEMPTS = MAX_COMPRESSION_ATTEMPTS
 
 #: Бюджет хука learning loop в финализации (секунды): медленный хук не тормозит ход.
 LEARNING_HOOK_TIMEOUT = 0.02
