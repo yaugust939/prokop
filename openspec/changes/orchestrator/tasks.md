@@ -29,14 +29,14 @@
 - [x] W9-13 `router.py`: порядок правил — явный `session_id` → путь → тег `#project:<alias>` → имя/алиас/`routing_keywords` → `global` → `cwd`; возврат `Route(project, agent, reason)`, без LLM; неоднозначность → `None` (`route_with_question` отдаёт один уточняющий вопрос). Тег стоит выше имени/алиаса намеренно: `#project:x` — машинное указание крона, иначе упоминание другого проекта в тексте перебивало бы его.
 - [x] W9-14 Тесты роутера: явный путь, алиас, тег (в т.ч. приоритет тега над именем в тексте), `global`, `cwd`, неоднозначность (+ продолжение сессии и `routing_keywords`), детерминированность без сети.
 
-Пункты 2.1–2.6 остаются открытыми: сканирование `D:\OBS_*`/`D:\opencode`, MCP-инструменты (`prokop_orchestrate_list`, `prokop_registry_refresh`), выбор проекта в `prokop_orchestrate`/`/dispatch` и smoke-тест этапа 2 — следующие шаги.
+Из пунктов 2.1–2.6 закрыт 2.1; открыты сканирование `D:\OBS_*`/`D:\opencode` (2.2), передача скилов упоминанием в промпте (2.3), MCP-инструменты (`prokop_orchestrate_list`, `prokop_registry_refresh`, 2.4), выбор проекта в `prokop_orchestrate`/`/dispatch` (2.5) и smoke-тест этапа 2 (2.6).
 
 ## W9c (0.3.1, часть) — очередь и sweeper — выполнено
 
 - [x] W9-15 `queue.py` поверх `tasks.json` (отдельного `queue.json` нет — вторая точка правды не нужна): семафор `PROKOP_ORCH_MAX_PARALLEL` (по умолчанию 2, потолок 3), не больше одной `running`-задачи на проект, `enqueue/take/complete`, выбор и запись под одной блокировкой (`tasks.transaction`) — факт: 3 задачи при лимите 2 → 2 `running` + 1 `queued`; два проекта идут параллельно, два таска одного проекта — последовательно; 4 диспетчера одновременно берут ровно 3 задачи без дублей.
 - [x] W9-16 `sweeper.py`: `Get-CimInstance Win32_Process` (Windows) / `ps` (POSIX), без `psutil`; кандидат — `opencode run`, чей pid записан в `tasks.json` (задача уже закрыта либо `running` дольше порога: `--min-age`/`PROKOP_ORCH_ORPHAN_AGE`, по умолчанию 1 ч); kill дерева (`taskkill /T /F` / `killpg` — общий `collect._kill_process_tree`), задача → `blocked` + `note: orphan_killed`, событие `sweeper.orphan_killed` в NDJSON-лог; процессы вне `tasks.json` не трогаются; CLI `python -m prokop.orchestrator.sweeper [--dry-run]` → «кандидатов: N», exit 0 (2 — сканер недоступен).
 - [x] W9-17 Тесты: `Barrier` (3 задачи при лимите 2 → 2 одновременно, третий ждёт), сериализация по проекту, конкурентный `take` без дублей, фейковые сканер/убийца (реальные процессы не трогаются), идемпотентность sweep, `--dry-run` не убивает и не меняет статусы, разбор вывода `Get-CimInstance`/`ps`, узкое опознание `opencode run` (десктоп/`serve`/`daemon` не путаются).
-- Расхождение с пунктом 3.3 плана: очередь живёт в `tasks.json`, а не в отдельном `queue.json` — второй файл дал бы две точки правды и гонку с реестром. Пункты 3.3/3.4 в нумерованном плане оставлены открытыми до интеграции с планировщиком (delivery-target `opencode`).
+- Расхождение с пунктом 3.3 плана: очередь живёт в `tasks.json`, а не в отдельном `queue.json` — второй файл дал бы две точки правды и гонку с реестром. В нумерованном плане 3.3/3.4 закрыты этой работой, 3.1 — в W9-18; 3.2 закрыт частично (квитанция тика, не итог прогона).
 
 ## W9d (0.3.1, часть) — крон → оркестратор — выполнено
 
@@ -46,21 +46,21 @@
 
 ## 2. Реестр и маршрутизация — 0.3.1
 
-- [ ] 2.1 Реализовать `registry.py`: чтение `opencode.db` (фактическая схема 1.19.6: `project`, `project_directory`, `session`, `session_v2`, `session_message`, `session_part`; таблицы `session_input` нет) только на чтение с graceful degrade; снимок `~/.prokop/registry.json` (projects/sessions/tasks); атомарная перезапись (tmp + `os.replace`)
-- [ ] 2.2 Реализовать `registry.refresh()`: SELECT → diff → merge; сканирование `D:\OBS_*` и `D:\opencode` на `.prokop\tasks.md` для добавления инициализированных проектов; версия реестра и `updated_at`
-- [ ] 2.3 Реализовать `router.py`: правила маршрутизации в порядке (явное имя/путь/session_id → routing_keywords → `#project:<alias>` → системное/global → cwd/1 уточняющий вопрос); выбор агента (browser/explore/prokop/general) и передача скилов упоминанием в промпте
-- [ ] 2.4 Добавить в `prokop_mcp.py` инструменты `prokop_orchestrate_list` и `prokop_registry_refresh`
-- [ ] 2.5 Доработать `prokop_orchestrate` и `/dispatch` для выбора проекта и продолжения сессий (`--session X --continue`)
-- [ ] 2.6 Smoke-тест этапа 2: refresh показывает 30+ проектов; «ВАК статья про...» → RANXIGS; «продолжи сессию X» → `--session X --continue`
+- [x] 2.1 Реализовать `registry.py`: чтение `opencode.db` (фактическая схема 1.19.6: `project`, `project_directory`, `session`, `session_v2`, `session_message`, `session_part`; таблицы `session_input` нет) только на чтение с graceful degrade; снимок (projects/sessions/aliases); атомарная перезапись (tmp + `os.replace`) — сделано в W9-11 (снимок лежит в `home_dir()/orchestrator/registry.json`, профиль, а не `~/.prokop/registry.json`); `session_v2`/`session_message`/`session_part` не читаются — данные берутся из `session`.
+- [ ] 2.2 Реализовать `registry.refresh()`: SELECT → diff → merge; сканирование `D:\OBS_*` и `D:\opencode` на `.prokop\tasks.md` для добавления инициализированных проектов; версия реестра и `updated_at` — SELECT→diff→merge и `version`/`updated_at` сделаны (W9-11), **сканирование `D:\OBS_*`/`D:\opencode` не сделано** (`initialized` только у проектов из базы).
+- [ ] 2.3 Реализовать `router.py`: правила маршрутизации в порядке (явное имя/путь/session_id → routing_keywords → `#project:<alias>` → системное/global → cwd/1 уточняющий вопрос); выбор агента (browser/explore/prokop/general) и передача скилов упоминанием в промпте — правила и выбор агента сделаны (W9-13); **передача скилов упоминанием в промпте не реализована** (остаётся на вызывающей стороне).
+- [ ] 2.4 Добавить в `prokop_mcp.py` инструменты `prokop_orchestrate_list` и `prokop_registry_refresh` — не сделано (`prokop_mcp.py` вне репозитория).
+- [ ] 2.5 Доработать `prokop_orchestrate` и `/dispatch` для выбора проекта и продолжения сессий (`--session X --continue`) — не сделано (MCP/команда вне репозитория).
+- [ ] 2.6 Smoke-тест этапа 2: refresh показывает 30+ проектов; «ВАК статья про...» → RANXIGS; «продолжи сессию X» → `--session X --continue` — не проводился (нужен живой opencode/платный прогон).
 
 ## 3. Планировщик, параллельность, устойчивость — 0.3.1
 
-- [ ] 3.1 Расширить `prokop/cron/executor.py`: delivery-target `"opencode"` — при наступлении задания Ticker ставит задачу в `orchestrator/tasks.json` и поднимает воркер (не держит headless-сессию внутри тика); учёт тега `#project:<alias>` (иначе `global`)
-- [ ] 3.2 Сохранять результат заданий в `~/.prokop/cron/outputs/<job_id>/<stamp>.txt` (механизм `LocalDelivery`) и передавать в отчётность трекера
-- [ ] 3.3 Реализовать `queue.py`: файловая очередь `~/.prokop/orchestrator/queue.json`, семафор 2–3 одновременных spawn, сериализация задач по одному проекту
-- [ ] 3.4 Реализовать `sweeper.py`: поиск процессов `opencode run` старше порога и их завершение (кроссплатформенно: `psutil` либо нативные средства ОС — `wmic`/`Get-Process` на Windows, `ps` на POSIX); PIDs задач в реестре
-- [ ] 3.5 Настроить триггер tick'а вне сессии opencode: планировщик ОС (Windows Task Scheduler / `cron` на POSIX, например каждые 10 минут: `python -c "from prokop.cron.ticker import ..."`)
-- [ ] 3.6 Smoke-тест этапа 3: `agent_schedule_job("каждые 2ч проверь git status... #project:kladez", "*/2 * * * *")` → `agent_run_ticker` → результат в `~/.prokop/cron/outputs/` и отметка в `tasks.md`
+- [x] 3.1 Расширить `prokop/cron/executor.py`: delivery-target `"opencode"` — при наступлении задания Ticker ставит задачу в `orchestrator/tasks.json` и поднимает воркер (не держит headless-сессию внутри тика); учёт тега `#project:<alias>` (иначе `global`) — сделано в `cron/ticker.py` (+ `cron/delivery.py`), `executor.py` не менялся (так поставлена W9-18).
+- [ ] 3.2 Сохранять результат заданий в `~/.prokop/cron/outputs/<job_id>/<stamp>.txt` (механизм `LocalDelivery`) и передавать в отчётность трекера — частично: `LocalDelivery` пишет квитанцию тика (задача/проект/агент) и строка уходит в трекер; **итог прогона воркера в `outputs/` не попадает**.
+- [x] 3.3 Реализовать `queue.py`: файловая очередь, семафор 2–3 одновременных spawn, сериализация задач по одному проекту — сделано поверх `orchestrator/tasks.json` (отдельного `queue.json` нет: вторая точка правды), см. W9-15.
+- [x] 3.4 Реализовать `sweeper.py`: поиск процессов `opencode run` старше порога и их завершение (кроссплатформенно: `psutil` либо нативные средства ОС — `wmic`/`Get-Process` на Windows, `ps` на POSIX); PIDs задач в реестре — сделано нативно, без `psutil` (`Get-CimInstance Win32_Process` / `ps`), см. W9-16.
+- [ ] 3.5 Настроить триггер tick'а вне сессии opencode: планировщик ОС (Windows Task Scheduler / `cron` на POSIX, например каждые 10 минут: `python -c "from prokop.cron.ticker import ..."`) — не настроено.
+- [ ] 3.6 Smoke-тест этапа 3: `agent_schedule_job("каждые 2ч проверь git status... #project:kladez", "*/2 * * * *")` → `agent_run_ticker` → результат в `~/.prokop/cron/outputs/` и отметка в `tasks.md` — не проводился (живой opencode/платный прогон).
 
 ## 4. Полный цикл — 0.3.1 / 0.4.0
 

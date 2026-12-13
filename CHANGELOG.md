@@ -7,6 +7,65 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
+### Добавлено
+
+- **Реестр проектов и сессий** (`orchestrator/registry.py`): read-only чтение
+  `opencode.db` (только `project`, `project_directory`, `session` — по одному
+  `SELECT … ORDER BY time_updated DESC LIMIT n`, таблицы `message`/`part` не
+  читаются никогда: база у владельца ~6.6 ГБ). Обогащённый снимок
+  `~/.prokop/<профиль>/orchestrator/registry.json` (`version`, `updated_at`,
+  `projects`, `sessions`, `aliases`) пишется атомарно (`tmp` + `os.replace` +
+  `fsync` под `_FileLock`). Graceful degrade: нет файла, чужая схема, битые
+  строки — пустой снимок или последний известный, без исключения.
+  На машине владельца: 114 проектов / 200 сессий за 0.05 с.
+- **Роутер проекта и агента** (`orchestrator/router.py`): детерминированные
+  правила без LLM — `session_id` → путь → тег `#project:<alias>` → имя проекта →
+  алиас → `routing_keywords` → `global` → `cwd`; возврат
+  `Route(project, agent, reason)`; неоднозначность → `None` и один уточняющий
+  вопрос (`route_with_question`).
+- **Очередь с семафором** (`orchestrator/queue.py`): очередь поверх
+  `orchestrator/tasks.json` (отдельного `queue.json` нет). Семафор
+  `PROKOP_ORCH_MAX_PARALLEL` (по умолчанию 2, потолок 3) и не больше одной
+  `running`-задачи на проект; `enqueue/take/complete`, выбор и запись под одной
+  блокировкой (`tasks.transaction`).
+- **Sweeper осиротевших прогонов** (`orchestrator/sweeper.py`): `Get-CimInstance
+  Win32_Process` (Windows) / `ps` (POSIX), без `psutil`. Кандидат — `opencode run`,
+  чей pid записан в `tasks.json` (задача закрыта либо `running` дольше порога:
+  `--min-age`/`PROKOP_ORCH_ORPHAN_AGE`, по умолчанию 1 ч). Kill дерева
+  (`taskkill /T /F`, `killpg`), задача → `blocked` + `note: orphan_killed`,
+  событие в NDJSON-лог; процессы вне `tasks.json` не трогаются. CLI:
+  `python -m prokop.orchestrator.sweeper [--dry-run]` → «кандидатов: N».
+- **Крон → оркестратор** (`cron/ticker.py`, `cron/delivery.py`): задание с целью
+  доставки `opencode…` больше не уходит в `deferred_agent` — тик ставит задачу в
+  `orchestrator/tasks.json` (промпт + `#project:<alias>` из цели), поднимает
+  detached-воркер, отчитывается в трекер (`[ ]` — ждёт, `[!]` — блок) и кладёт
+  квитанцию в `cron/outputs/<job.id>/<stamp>.txt`; `resolve_delivery("opencode…")`
+  → `LocalDelivery`. Ошибка постановки/запуска → вотчдог + `blocked` с
+  `note: launch_failed`, тик не падает.
+- **Реестр задач**: поле `note` (пометка исхода) и `tasks.transaction()` —
+  реестр под одной блокировкой `load → mutate → save`.
+
+### Известные ограничения
+
+- **Семафор очереди не применён к крон-воркеру**: `worker.launch` →
+  `worker.run_task` берёт задачу по id (`tasks.claim`) мимо `queue.take`, поэтому
+  задание крона поднимает воркер независимо от `PROKOP_ORCH_MAX_PARALLEL`. Лимит
+  2–3 действует для диспетчеров, которые берут задачи через `queue.take`
+  (перевод воркера на `queue.take` — следующий шаг).
+- **`cron/outputs` получает квитанцию тика, а не итог прогона воркера**: воркер
+  про cron-outputs не знает, поэтому в файле — какие задача/проект/агент
+  поставлены; итог прогона остаётся в `orchestrator/logs/<task_id>.ndjson`.
+- Реестр не сканирует `D:\OBS_*`/`D:\opencode` на `.prokop\tasks.md`
+  (`initialized` определяется только у проектов из `opencode.db`);
+  MCP-инструменты `prokop_orchestrate_list`/`prokop_registry_refresh` ещё не
+  заведены; smoke против живого opencode не проводился (платный прогон).
+
+### Изменено
+
+- Версия 0.4.1; прогон тестов: 1225 тестов (было 1169).
+
 ## [0.4.0] - 2026-12-13
 
 ### Добавлено
