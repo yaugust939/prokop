@@ -1,0 +1,140 @@
+# Спека эксперимента B3 (W10-8). Заполнена ДО прогона: правило вердикта не меняется.
+id: B3
+title: "Рои: какой архетип окупается — pipeline / panel / sweep"
+status: planned            # planned | running | done | decided
+owner: кодер (W10-8)
+date: 2026-12-15
+branch: feat/w10-b3
+base_commit: 0dcb4e8       # main, от которого создана ветка
+
+# Вопрос эксперимента — на него отвечает report.md.
+question: >
+  На одном замороженном входе: какая структура делегирования окупается —
+  последовательный конвейер (pipeline), панель независимых реплик (panel) или
+  обход по доменам (sweep)? Окупается = максимальное quality/cost при
+  приемлемом времени.
+
+# Замороженный вход: копия + sha256. sha256 канонического JSON совпадает с sha256 файла.
+input:
+  file: work/input/input.json
+  source: константа INPUT в run.py
+  sha256: "e4dcbffe640733e76dc647c6ba2edb45145312c1baed3f8727f403f26f1dc965"
+  documents:
+    - id: D1
+      kind: склад
+      text: "Склад «Северный»: 3 коробки по 10 датчиков, 4 датчика списаны."
+      derived: "26 датчиков (3*10-4)"
+    - id: D2
+      kind: склад
+      text: "Склад «Южный»: 4 коробки по 7 датчиков, 6 датчиков списаны."
+      derived: "22 датчика (4*7-6)"
+    - id: D3
+      kind: прайс
+      text: "Прайс: один датчик — 120 рублей, на всю партию скидка 5 %."
+      derived: "цена 120 руб/датчик, скидка 5 %"
+  question: "Сколько всего датчиков на двух складах и сколько стоит вся партия с учётом скидки?"
+  expected:
+    TOTAL: "48"            # 26 + 22
+    COST: "5472"           # 48 * 120 * 0.95
+  checks: "машинные: число из строки ответа, допуск 0.5"
+
+# Архетипы. Единый вход, единый формат ответа (TOTAL=, COST=).
+# Отличается только структура работы: кто и в каком порядке решает подзадачи.
+variants:
+  - name: single
+    role: baseline         # опора для порога L, а не четвёртый архетип роя
+    delegation: none
+    subagents_enabled: false
+    max_depth: 1
+    leaves: 0
+    note: "один агент решает составную задачу целиком"
+  - name: pipeline
+    role: archetype
+    delegation: "3 шага строго по очереди: выход шага — вход следующего"
+    subagents_enabled: true
+    max_depth: 2
+    leaves: 3
+    deliveries: 3
+    note: "гол: шаг 1 (склад С) -> шаг 2 (сумма, получает текст шага 1) -> шаг 3 (цена, получает текст шага 2)"
+  - name: panel
+    role: archetype
+    delegation: "3 независимых листа по одной и той же задаче, пакетом"
+    subagents_enabled: true
+    max_depth: 2
+    leaves: 3
+    deliveries: 1
+    note: "избыточность: родитель согласует три ответа на один и тот же вопрос"
+  - name: sweep
+    role: archetype
+    delegation: "3 домена (склад «Северный», склад «Южный», прайс), по листу на домен, пакетом"
+    subagents_enabled: true
+    max_depth: 2
+    leaves: 3
+    deliveries: 1
+    note: "разделение труда: родитель сводит факты трёх доменов и считает итог"
+
+repeats: 3
+# По правилу experiments/README.md: разброс метрики > 20 % -> 3-5 повторов.
+repeat_escalation: "если разброс wall_s > 20 %, повторов добавить до 5 (тем же run.py --repeats 5)"
+model: deepseek/deepseek-chat
+delegation_mode: scripted   # скриптовый транспорт родителя вызывает delegate детерминированно
+delegation_guard: >
+  Шаг плана срабатывает не «на первом вызове», а по появлению очередной
+  доставки сводки в истории родителя (для pipeline) либо одним пакетным вызовом
+  (panel/sweep). Самовольные вызовы delegate из ответов модели после исчерпания
+  плана отбрасываются; если ответа по существу нет — один повторный запрос с
+  пустым тулсетом. Структура плана проверяется полем spawn_matches_plan.
+
+# Метрики: строка results.jsonl на проверку прогона (TOTAL, COST); медианы — по прогонам.
+metrics:
+  - quality            # доля верных из 2 проверок (TOTAL, COST), машинная проверка
+  - wall_s             # весь прогон: родитель + ожидание дерева + доставки
+  - cost               # оценка по тарифу deepseek-chat
+  - tokens_in
+  - tokens_out
+  - iterations         # вызовы цикла: родитель + доставки + дети
+  - subagents_spawned
+  - max_depth          # уровней от корня: 1 — без делегирования, 2 — лист
+
+# Правило вердикта объявлено до прогона и не меняется после.
+verdict:
+  by: machine
+  rule: >
+    Окупается архетип с максимальным quality/cost среди тех, у кого
+    wall_s <= L, где L = 3 x медианный wall_s базового замера single;
+    при равенстве quality/cost выигрывает меньший cost; если никто не
+    уложился в L — вердикт «ни один архетип не окупается».
+  quality_cost: "медиана по повторам от (quality_i / cost_i)"
+  limit:
+    factor: 3.0
+    base: single
+    why: >
+      3x — потолок разумной платы за структуру: конвейер с тремя листьями
+      физически не может быть быстрее одного листа, а панель/обход платят
+      одним пакетным ожиданием. Всё, что выходит за 3x времени лучшего
+      одиночного агента, не окупается даже при идеальном качестве.
+  on_fail: >
+    Вердикт «ни один архетип не окупается» с указанием вышедших за L;
+    прогоны и цифры не пересчитываются под желаемый ответ.
+
+checks:
+  - run: >
+      python -c "import json,pathlib; rows=[json.loads(l) for l in
+      pathlib.Path('experiments/2026-12-15_B3-roi/results.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()];
+      arcs=sorted({r['archetype'] for r in rows});
+      print(len(rows), arcs, {'pipeline','panel','sweep'} <= set(arcs))"
+    expect: ">=6 строк, 3 архетипа роя присутствуют (плюс базовый single)"
+  - run: 'Select-String experiments/2026-12-15_B3-roi/report.md -Pattern "окупается"'
+    expect: ">=1 совпадение"
+  - run: >
+      python -c "import json,pathlib; rows=[json.loads(l) for l in
+      pathlib.Path('experiments/2026-12-15_B3-roi/results.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()];
+      print(len({r['input_sha256'] for r in rows}))"
+    expect: "1 — вход заморожен, во всех строках один input_sha256"
+
+budget: { usd: 1.0, minutes: 40 }
+outputs:
+  results: results.jsonl
+  report: report.md
+  logs: logs/            # gitignored
+  work: work/            # gitignored (копия входа, конфиги и логи прогонов)
