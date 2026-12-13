@@ -525,6 +525,60 @@ prokop runs export <run_id> --to handoff   # карточка передачи (
 - Ограничения 0.5.0: интерактивные гейты в `chat`/`tui`/`gateway` не
   подключены, TTL протухания и `runs --follow` не реализованы.
 
+### Граф шагов (`graph`)
+
+План работы описывается кодом: шаги, ветки, условия, циклы и паузы. Граф
+проверяется **до** запуска и исполняется поверх делегирования: шаг — это
+`delegate`, поэтому нужен рабочий runtime субагентов (`subagents.enabled` и
+модель) либо свой runtime через библиотеку.
+
+```python
+# graph.py — файл графа: build() -> Graph
+from prokop.graph import Graph, fan_out, loop, step, wait
+
+def build() -> Graph:
+    return Graph("release", [
+        step("plan", "Составить план релиза"),
+        fan_out("checks", [
+            [step("tests", "Прогнать тесты", role="leaf")],
+            [step("lint", "Прогнать линт", role="leaf")],
+        ], limit=2),
+        wait("approve", attention="человек", reason="релиз наружу"),
+        loop("fix", [step("retry", "Починить замечания")],
+             until_bash=["python", "-c", "import pathlib,sys; sys.exit(0 if pathlib.Path('green').exists() else 1)"],
+             max_iterations=3),
+    ], max_steps=20)
+```
+
+```bash
+prokop graph validate graph.py        # ошибки плана до запуска: code=cycle path=a -> b -> a
+prokop graph run graph.py             # пауза на wait → код 3 и gate_id
+prokop graph show <run_id>            # узлы и статусы из turns.state
+prokop gates answer <gate_id>         # одобрить (--deny — отклонить)
+prokop graph resume <run_id>          # продолжить: завершённые узлы не повторяются
+```
+
+- DSL: `step`, `fan_out(branches, limit)` (limit 1..8, фактический параллелизм
+  — `min(limit, subagents.max_children)`), `when(pred, then, else_)` с
+  предикатом над `ctx` (`ctx.status("plan") == "done"`), `wait(attention,
+  reason)`, `loop(body, until|until_bash, max_iterations)`.
+  `needs=None` — после предыдущего узла, `needs=()` — независимый корень.
+- Валидатор возвращает **14 кодов** (`dup_id`, `bad_id`, `unknown_need`,
+  `self_need`, `cycle`, `unreachable`, `orphan_context_from`,
+  `fan_out_limit`, `fan_out_empty_branch`, `loop_needs_condition`,
+  `loop_bounds`, `nested_loop`, `wait_in_fan_out`, `max_steps_too_small`) и
+  путь узла; некорректный граф не тратит ни одного делегирования.
+- Исполнение: топологический порядок (Кан, тай-брейк по объявлению),
+  fail-closed — первый `failed` останавливает граф; `max_steps` считается по
+  фактическим шагам (итерации цикла тратят лимит); исчерпание бюджета дерева
+  даёт `failed` «бюджет дерева исчерпан».
+- Пауза `wait` создаёт гейт `wait:<id>` и возвращает код **3**; повторный вход
+  второй гейт не создаёт. Снимок прогона лежит в `turns.state["graph"]`,
+  продолжение сверяет `structure_hash`: изменённый граф отклоняется.
+- Ограничения 0.6.0: `wait` в ветке `fan_out` и вложенные циклы запрещены;
+  пауза внутри `loop` на резюме перезапускает цикл; `until_bash` — одна
+  команда без оболочки (`&&` и пайпы не поддерживаются).
+
 ## 5. Примеры
 
 ### Планировщик: задание «без агента»
@@ -559,7 +613,7 @@ print(b.run("echo hello && pwd").output)
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 1356 тестов
+python -m pytest tests -q        # 1547 тестов
 ```
 
 ## 7. Устранение неполадок

@@ -10,12 +10,13 @@
 - ``tools``                   — инструменты и наборы;
 - ``skills``                  — навыки (процедурная память);
 - ``loop``                    — цикл агента;
+- ``graph``                   — граф шагов: DSL, валидатор, раннер, пауза;
 - ``transport``               — транспорт вызовов модели.
 """
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from prokop.home import home_dir, resolve, profile_name
 

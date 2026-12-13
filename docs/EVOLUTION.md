@@ -60,6 +60,7 @@
 | **3. Оркестрация (замещение)** | W9: `spawn`/`collect`/`reporter` → `registry`/`router` → `queue`/`sweeper`; отключение ад-хок спавна диспетчерской | 4–6 | 0.3.0 + 0.4.1 |
 | **4. Субагенты** | W10: роли, глубина, бюджеты, асинхронная сводка + эксперименты B2/B3 | 3–5 | 0.4.0 |
 | **5. Гейты и журнал (M2)** | durable-пауза подтверждения в `state.db` (`ASK` → гейт, `gates.tools`, ответ/`turns resume`, exit 3, один `ask` на гейт) + журнал прогона (`log.jsonl`, байтовый курсор, экспорт `journal`/`handoff`), схема v2, `security/redact.py` | 3 | 0.5.0 |
+| **6. Граф шагов (M3)** | пакет `graph`: DSL (`step`, `fan_out` с лимитом, `when` с предикатом над `ctx`, `wait`, `loop` с `until`/`until_bash`), зависимости `needs` и `structure_hash`; валидатор с 14 кодами и путём узла; раннер (порядок Кана, fail-closed, `max_steps` по факту, ленивый runtime); пауза `wait` поверх `gates` (exit 3) и `resume` по `structure_hash` через снимок в `turns.state`; CLI `graph validate|run|resume|show` | 3 | 0.6.0 |
 
 **P2 (после контура):** Docker opt-in/SSH, gateway RU (VK/MAX/Telegram), model router, Task Engine,
 голосовые пакеты (форк `prokop-voice`, MVP voice-заметки Vosk→Silero).
@@ -79,7 +80,7 @@
   (`#project:<alias>`, ключевые слова, `cwd`); очередь — семафор 2–3 и не больше одной
   `running`-задачи на проект; sweeper снимает осиротевшие `opencode run` по pid из
   `tasks.json`; задание крона с целью `opencode…` ставится в оркестратор, а не откладывается
-  агенту (114 проектов / 200 сессий за 0.05 с, 1356 тестов). Критерий: диспетчерская больше
+  агенту (114 проектов / 200 сессий за 0.05 с, 1547 тестов). Критерий: диспетчерская больше
   не спавнит opencode руками, только через `prokop_orchestrate` — **закрыт частично**: очередь
   и cron-доставка есть, но `worker` берёт задачу по id мимо `queue.take` (семафор к
   крон-воркеру не применён), `cron/outputs` получает квитанцию тика, а не итог прогона, и
