@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -33,12 +34,15 @@ import yaml
 
 from prokop.learning.redact import redact
 from prokop.learning.signals import Signals, analyze_messages, normalize_sequence
+from prokop.logging_setup import get_logger
 from prokop.skills import metrics as skill_metrics
 from prokop.skills.access import validate_category, validate_name
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.skills.index import SkillsIndex
 from prokop.skills.model import SKILL_FILENAME, SkillError, parse_skill_file
 from prokop.timeutil import now
+
+log = get_logger("learning.candidate")
 
 LEARNING_DIRNAME = "learning"
 CANDIDATES_DIRNAME = "candidates"
@@ -113,21 +117,6 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
             fh.write("\n")
-        os.replace(tmp_name, path)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
@@ -400,13 +389,37 @@ def _occupied_names(root: Path) -> set[str]:
     }
 
 
+def _rollback_promotion(
+    root: Path,
+    target: Path,
+    name: str,
+    *,
+    published: bool,
+    index: SkillsIndex,
+) -> None:
+    """Откатить частичную публикацию: имя не должно остаться «занятым»."""
+    if published and target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    try:
+        skill_metrics.forget(root, name)
+    except Exception as exc:  # noqa: BLE001 — откат best-effort
+        log.warning("Откат метрик %s не удался: %s", name, exc)
+    if published:
+        try:
+            index.invalidate()
+            index.build(discover_skills([SkillStore(root, provenance="agent")]))
+        except Exception as exc:  # noqa: BLE001 — индекс пересоберётся позже
+            log.warning("Откат индекса навыков не удался: %s", exc)
+
+
 def promote_candidate(home: Path, candidate_id_value: Any) -> dict[str, Any]:
     """Опубликовать кандидата как навык профиля.
 
     Порядок: проверки (статус, имя, категория, фронтматтер, занятость имени) →
-    запись ``SKILL.md`` → метрики → пересборка индекса (``generation + 1``) →
-    отметка кандидата ``promoted``. До записи все проверки завершаются, поэтому
-    при ошибке файлы не меняются.
+    запись ``SKILL.md`` в скрытый staging-каталог → атомарное перемещение на
+    место навыка → метрики → пересборка индекса (``generation + 1``) → отметка
+    кандидата ``promoted``. При сбое на любом шаге опубликованный навык и его
+    метрики откатываются, поэтому имя не остаётся «занятым» без индекса.
     """
     candidate = load_candidate(home, candidate_id_value)
     identifier = str(candidate.get("id"))
@@ -431,23 +444,40 @@ def promote_candidate(home: Path, candidate_id_value: Any) -> dict[str, Any]:
     if target.exists() or name in _occupied_names(root):
         raise CandidateError(f"имя занято: {name}")
 
-    _atomic_write_text(target / SKILL_FILENAME, content)
-    entry = seed_metrics(home, name, identifier)
+    # Скрытый staging рядом с целью: сканер и проверка занятости его не видят.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.parent / f".{name}.promote.tmp"
+    if staged.exists():
+        shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir()
+    (staged / SKILL_FILENAME).write_text(content, encoding="utf-8")
 
     index = SkillsIndex(home=root)
-    index.load_snapshot()
-    index.invalidate()
-    index.build(discover_skills([SkillStore(root, provenance="agent")]))
+    published = False
+    entry: dict[str, Any] = {}
+    try:
+        os.replace(staged, target)
+        published = True
+        entry = seed_metrics(home, name, identifier)
+        index.load_snapshot()
+        index.invalidate()
+        index.build(discover_skills([SkillStore(root, provenance="agent")]))
 
-    candidate["status"] = "promoted"
-    candidate["updated"] = now().isoformat()
-    candidate["promoted"] = {
-        "skill": name,
-        "category": category or "",
-        "generation": index.generation,
-        "path": str(target / SKILL_FILENAME),
-    }
-    _atomic_write_json(candidates_dir(home) / f"{identifier}.json", candidate)
+        candidate["status"] = "promoted"
+        candidate["updated"] = now().isoformat()
+        candidate["promoted"] = {
+            "skill": name,
+            "category": category or "",
+            "generation": index.generation,
+            "path": str(target / SKILL_FILENAME),
+        }
+        _atomic_write_json(candidates_dir(home) / f"{identifier}.json", candidate)
+    except Exception as exc:  # noqa: BLE001 — публикация атомарна с откатом
+        _rollback_promotion(root, target, name, published=published, index=index)
+        raise CandidateError(f"публикация {identifier} не завершена: {exc}") from exc
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged, ignore_errors=True)
 
     return {
         "candidate_id": identifier,

@@ -47,10 +47,25 @@ class _CacheEntry:
         self.created_at = time.monotonic()
 
 
+def _iter_skill_files(root: Path):
+    """Файлы ``SKILL.md`` в видимых каталогах (скрытые не сканируются).
+
+    Архив куратора (``.archive/``) и любые каталоги, начинающиеся с точки,
+    исключены: архивный навык не должен снова попадать в список, индекс и
+    проверку занятых имён. Иначе повторный ``curate --apply`` «нашёл» бы уже
+    перемещённый навык и попытался архивировать его второй раз.
+    """
+    for skill_file in sorted(Path(root).glob(f"**/{SKILL_FILENAME}")):
+        relative = skill_file.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts[:-1]):
+            continue
+        yield skill_file
+
+
 def _dir_signature(path: Path) -> float:
-    """Сигнатура каталога: максимум mtime файлов навыков."""
+    """Сигнатура каталога: максимум mtime видимых файлов навыков."""
     latest = 0.0
-    for skill_file in path.glob(f"**/{SKILL_FILENAME}"):
+    for skill_file in _iter_skill_files(path):
         latest = max(latest, skill_file.stat().st_mtime)
     return latest
 
@@ -146,9 +161,9 @@ def _provenance(meta: Any, store: SkillStore) -> tuple[str, bool]:
 
 
 def _scan(store: SkillStore) -> list[Skill]:
-    """Просканировать один каталог навыков."""
+    """Просканировать один каталог навыков (скрытые подкаталоги пропускаются)."""
     skills: list[Skill] = []
-    for skill_file in sorted(store.path.glob(f"**/{SKILL_FILENAME}")):
+    for skill_file in _iter_skill_files(store.path):
         try:
             text = skill_file.read_text(encoding="utf-8")
             meta, _body = parse_skill_file(text)

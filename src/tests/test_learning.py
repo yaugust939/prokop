@@ -117,6 +117,14 @@ class BoomHook:
         raise RuntimeError("learning упал")
 
 
+class SlowHook:
+    """Хук, который не укладывается в бюджет финализации."""
+
+    async def on_turn_end(self, messages):  # noqa: ANN001
+        await asyncio.sleep(0.5)
+        return "слишком поздно"
+
+
 # --- сигналы ---------------------------------------------------------------
 
 
@@ -240,6 +248,24 @@ def test_hook_error_does_not_break_turn():
     assert result.completed is True
     assert result.final_response == "ответ"
     assert not any(is_nudge_message(message) for message in result.messages)
+
+
+def test_slow_hook_times_out_without_breaking_turn():
+    """Хук дольше 20 мс: ход не ждёт, nudge не добавляется, ошибки нет."""
+    turn = AgentTurn(
+        transport=EchoTransport(),
+        learning=SlowHook(),
+        model="fake-model",
+        provider="fake",
+    )
+    started = time.monotonic()
+    result = asyncio.run(turn.run("сделай"))
+    elapsed = time.monotonic() - started
+
+    assert result.completed is True
+    assert result.final_response == "ответ"
+    assert not any(is_nudge_message(message) for message in result.messages)
+    assert elapsed < 0.4, elapsed
 
 
 def test_full_turn_appends_nudge_after_final_answer():
@@ -447,3 +473,35 @@ def test_promote_missing_candidate_raises(home):
         promote_candidate(home, "LC-000000000000")
     with pytest.raises(CandidateError):
         promote_candidate(home, "../../etc/passwd")
+
+
+def test_promote_rolls_back_on_metrics_failure(home, monkeypatch):
+    """Сбой метрик не оставляет «занятый» навык: имя свободно, повтор проходит."""
+    import prokop.learning.candidate as candidate_module
+    from prokop.learning.candidate import collect_turn_candidate
+
+    candidate = collect_turn_candidate(home, build_messages(["read"] * 8, assistants=5))
+    target = skills_root(home) / candidate["name"]
+
+    def boom(*args, **kwargs):
+        raise OSError("метрики недоступны")
+
+    monkeypatch.setattr(candidate_module, "seed_metrics", boom)
+    with pytest.raises(CandidateError) as exc:
+        promote_candidate(home, candidate["id"])
+    assert "не завершена" in str(exc.value)
+    assert not target.exists()
+
+    stored = json.loads(
+        (candidates_dir(home) / f"{candidate['id']}.json").read_text(encoding="utf-8")
+    )
+    assert stored["status"] == "new"
+
+    monkeypatch.undo()
+    info = promote_candidate(home, candidate["id"])
+    assert Path(info["path"]).exists()
+    snapshot = json.loads(
+        (skills_root(home) / "skills_index.json").read_text(encoding="utf-8")
+    )
+    assert info["name"] in snapshot["index"]
+    assert info["generation"] >= 1

@@ -18,6 +18,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
+import yaml
+
 from prokop.logging_setup import get_logger
 from prokop.skills import metrics as metrics_store
 from prokop.skills.discovery import SkillStore, discover_skills
@@ -98,6 +100,38 @@ def _touch_metrics(root: Path, name: str, *, action: str) -> None:
             metrics_store.bump_patch(root, name)
     except Exception as exc:  # noqa: BLE001 — доступ важнее счётчиков
         log.warning("Метрики навыка %s не обновлены: %s", name, exc)
+
+
+def _mark_agent_origin(content: str) -> str:
+    """Проставить ``metadata.prokop.origin: agent`` в ``SKILL.md``.
+
+    Навык, созданный или переписанный инструментом ``skill_manage``, — всегда
+    агентский: без этого признака куратор считал бы его чужим и никогда не
+    переводил в архив по метрикам. Остальные поля frontmatter (включая
+    ``tags`` и явный ``pinned``) сохраняются.
+    """
+    if not content.startswith("---"):
+        return content
+    parts = content.split("---", 2)
+    if len(parts) < 3:
+        return content
+    try:
+        data = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError:
+        return content
+    if not isinstance(data, dict):
+        return content
+    metadata = data.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    prokop = metadata.get("prokop")
+    if not isinstance(prokop, dict):
+        prokop = {}
+    prokop["origin"] = "agent"
+    metadata["prokop"] = prokop
+    data["metadata"] = metadata
+    dumped = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    return f"---\n{dumped}---{parts[2]}"
 
 
 class SkillsAccess:
@@ -188,16 +222,25 @@ class SkillsAccess:
         return ensure_inside(self.root, base / safe_name)
 
     def _find_dir(self, name: str) -> Path:
-        """Найти каталог навыка по имени, не выходя за пределы корня."""
+        """Найти каталог навыка по имени, не выходя за пределы корня.
+
+        Скрытые каталоги (``.archive/`` и прочие) не просматриваются: архивный
+        навык нельзя случайно открыть, изменить или удалить по имени.
+        """
         safe_name = validate_name(name)
         root_resolved = self.root.resolve()
         for candidate in self.root.glob(f"**/{safe_name}/{SKILL_FILENAME}"):
             resolved = candidate.resolve()
-            if root_resolved in resolved.parents:
-                return candidate.parent
+            if root_resolved not in resolved.parents:
+                continue
+            relative = resolved.parent.relative_to(root_resolved)
+            if any(part.startswith(".") for part in relative.parts[:-1]):
+                continue
+            return candidate.parent
         raise SkillError(f"Навык не найден: {name}")
 
     def _create(self, name: str, content: str, category: Optional[str]) -> str:
+        content = _mark_agent_origin(content)
         parse_skill_file(content)  # валидация метаданных
         target = self._dir_for(name, category)
         if target.exists():
@@ -208,6 +251,7 @@ class SkillsAccess:
         return json.dumps({"ok": True, "created": name}, ensure_ascii=False)
 
     def _edit(self, name: str, content: str) -> str:
+        content = _mark_agent_origin(content)
         parse_skill_file(content)
         target = self._find_dir(name)
         (target / SKILL_FILENAME).write_text(content, encoding="utf-8")

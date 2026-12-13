@@ -621,5 +621,84 @@ def test_discovery_reads_provenance_pinned_and_metrics(tmp_path):
     assert skill.last_used > 0
 
 
+# --- origin агента при create/edit, скрытый архив --------------------------
+
+
+def test_create_marks_agent_origin(home, skill_registry):
+    """`skill_manage create` помечает навык как агентский — иначе куратор слеп."""
+    root = _skills_root(home)
+    skill_registry.get("skill_manage").handler(
+        action="create", name="demo-skill", content=SKILL_TEXT
+    )
+    text = (root / "demo-skill" / "SKILL.md").read_text(encoding="utf-8")
+    assert "origin: agent" in text
+    # Прочие поля frontmatter (tags) сохранены.
+    assert "tags:" in text
+
+    found = discover_skills([SkillStore(root, provenance="user")])
+    assert found[0].provenance == "agent"
+
+
+def test_create_origin_survives_edit(home, skill_registry):
+    """`edit` без metadata.prokop не теряет origin: навык остаётся агентским."""
+    root = _skills_root(home)
+    skill_registry.get("skill_manage").handler(
+        action="create", name="demo-skill", content=SKILL_TEXT
+    )
+    stripped = "---\nname: demo-skill\ndescription: без метаданных\n---\n# Текст\n"
+    skill_registry.get("skill_manage").handler(
+        action="edit", name="demo-skill", content=stripped
+    )
+    text = (root / "demo-skill" / "SKILL.md").read_text(encoding="utf-8")
+    assert "origin: agent" in text
+    found = discover_skills([SkillStore(root, provenance="user")])
+    assert found[0].provenance == "agent"
+
+
+def test_archive_directory_is_not_discovered(tmp_path):
+    """Архив куратора скрыт: не попадает в обнаружение, список и индекс."""
+    root = tmp_path / "skills"
+    _write_skill(root, "live-skill")
+    archived = root / ".archive" / "old-skill"
+    archived.mkdir(parents=True)
+    (archived / "SKILL.md").write_text(
+        "---\nname: old-skill\ndescription: архивный\n---\n", encoding="utf-8"
+    )
+
+    names = {skill.name for skill in discover_skills([SkillStore(root)])}
+    assert names == {"live-skill"}
+
+    from prokop.skills.access import SkillsAccess
+
+    with pytest.raises(SkillError):
+        SkillsAccess(root).view("old-skill")
+
+
+def test_archive_never_deletes_existing_target(tmp_path):
+    """Существующий архив не затирается: перенос идёт с суффиксом."""
+    from prokop.skills import metrics as metrics_store
+
+    root = tmp_path / "skills"
+    path = _write_skill(root, "stale-agent", provenance="agent", age_days=90)
+    metrics_store.seed(root, "stale-agent")
+
+    previous = root / ".archive" / "stale-agent"
+    previous.mkdir(parents=True)
+    (previous / "SKILL.md").write_text("СТАРЫЙ АРХИВ", encoding="utf-8")
+
+    skill = Skill(
+        meta=SkillMeta(name="stale-agent", description="d"),
+        path=path,
+        provenance="agent",
+    )
+    archived = Curator(root).run([skill])
+
+    assert archived == ["stale-agent"]
+    assert (previous / "SKILL.md").read_text(encoding="utf-8") == "СТАРЫЙ АРХИВ"
+    copies = [p for p in (root / ".archive").glob("stale-agent.*")]
+    assert len(copies) == 1
+    assert (copies[0] / "SKILL.md").exists()
+
+
 
 

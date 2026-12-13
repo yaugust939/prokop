@@ -38,6 +38,9 @@ from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 #: Максимум ходов цикла на один вызов (защита от бесконечности).
 DEFAULT_MAX_ITERATIONS = 50
 
+#: Бюджет хука learning loop в финализации (секунды): медленный хук не тормозит ход.
+LEARNING_HOOK_TIMEOUT = 0.02
+
 log = get_logger("loop.turn")
 
 
@@ -306,14 +309,18 @@ class AgentTurn:
 
         Сообщение добавляется после синхронизации памяти: следующий ход его
         не увидит в API (фильтр в :meth:`_api_messages`), а оператор увидит в
-        ``TurnResult.messages``. Сбой хука не роняет ход.
+        ``TurnResult.messages``. Сбой и превышение бюджета хука (20 мс) не
+        роняют ход: пишется предупреждение, nudge не добавляется.
         """
         if self.learning is None:
             return
         try:
             body = self.learning.on_turn_end(self.messages)
             if inspect.isawaitable(body):
-                body = await body
+                body = await asyncio.wait_for(body, timeout=LEARNING_HOOK_TIMEOUT)
+        except asyncio.TimeoutError:
+            log.warning("learning loop: хук не уложился в %s с; nudge пропущен", LEARNING_HOOK_TIMEOUT)
+            return
         except Exception as exc:  # noqa: BLE001 — learning не отменяет ход
             log.warning("learning loop: nudge не собран: %s", exc)
             return

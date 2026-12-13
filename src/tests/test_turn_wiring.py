@@ -391,7 +391,12 @@ def test_skill_tools_use_turn_home(tmp_path):
     assert json.loads(seen["payload"])["ok"] is True
     created = tmp_path / "home" / "skills" / "turn-skill" / "SKILL.md"
     assert created.exists()
-    assert created.read_text(encoding="utf-8") == SKILL_TEXT
+    # Созданный агентом навык помечен origin: agent (иначе куратор его не видит),
+    # остальное содержимое и тело сохранены.
+    text = created.read_text(encoding="utf-8")
+    assert "origin: agent" in text
+    assert "Создан инструментом skill_manage." in text
+    assert "name: turn-skill" in text
 
 
 def test_skill_root_bound_during_toolbelt_build(tmp_path, monkeypatch):
@@ -606,6 +611,43 @@ def test_run_turn_collects_candidate_without_publishing(tmp_path):
     assert len(list(candidates_dir(tmp_path / "home").glob("*.json"))) == 1
     root = skills_root(tmp_path / "home")
     assert (list(root.rglob("SKILL.md")) if root.exists() else []) == []
+
+
+class FailingLearningTurn(LearningTurn):
+    """Цикл-заглушка, завершившийся ошибкой (result.failed)."""
+
+    async def run(self, prompt: str) -> _LearningTurnResult:
+        result = await super().run(prompt)
+        result.failed = True
+        return result
+
+
+def test_failed_turn_does_not_collect_candidate(tmp_path):
+    """Провальный ход не создаёт кандидата и не тратит суточный лимит."""
+    from prokop.learning.candidate import candidates_dir, read_state
+    from prokop.loop.messages import Message
+
+    LearningTurn.messages = [
+        Message(role="user", content="задача"),
+        *[Message(role="assistant", content=None) for _ in range(5)],
+        *[
+            Message(role="tool", content='{"ok": true}', tool_call_id=f"c{i}", tool_name="read")
+            for i in range(8)
+        ],
+        Message(role="assistant", content="готово"),
+    ]
+    try:
+        ctx = make_ctx(tmp_path, turn_factory=FailingLearningTurn)
+        result = asyncio.run(
+            commands.run_turn_once(ctx, PROFILE, "ключ", "fake-model", "привет")
+        )
+    finally:
+        LearningTurn.messages = []
+
+    assert result.failed is True
+    directory = candidates_dir(tmp_path / "home")
+    assert (list(directory.glob("*.json")) if directory.exists() else []) == []
+    assert read_state(tmp_path / "home")["created"] == 0
 
 
 def test_run_turn_survives_broken_learning_collection(tmp_path, monkeypatch):

@@ -270,6 +270,9 @@ def collect_learning_candidates(
     learning = getattr(config, "learning", None)
     if learning is None or not learning.enabled:
         return None
+    if getattr(result, "failed", False):
+        # Провальный ход не тратит суточный лимит кандидатов.
+        return None
     messages = getattr(result, "messages", None) or []
     if not messages:
         return None
@@ -1347,7 +1350,7 @@ def turn(
         "learning": {
             "enabled": learning_enabled,
             "max_candidates_per_day": int(learning.max_candidates_per_day)
-            if learning_enabled
+            if learning is not None
             else 0,
             "candidates_today": candidates_today(ctx.home) if learning_enabled else 0,
         },

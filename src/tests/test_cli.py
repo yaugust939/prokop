@@ -720,3 +720,48 @@ def test_skills_curate_empty_profile(tmp_path):
     payload = json.loads(out(ctx))
     assert payload["count"] == 0
     assert payload["stale"] == []
+
+
+def test_curate_apply_twice_keeps_archive_single(tmp_path):
+    """Регресс блокера: архив не обнаруживается и повторный curate ничего не ломает."""
+    ctx = make_ctx(tmp_path)
+    _stale_agent_skill(ctx.home)
+    archive = ctx.home / "skills" / ".archive" / "stale-agent" / "SKILL.md"
+
+    assert main(["--json", "skills", "curate", "--apply"], context=ctx) == EXIT_OK
+    first = json.loads(out(ctx))
+    assert first["archived"] == ["stale-agent"]
+    assert archive.exists()
+
+    # Архивный навык не попадает в список навыков.
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "list"], context=ctx) == EXIT_OK
+    assert json.loads(out(ctx))["count"] == 0
+
+    # Повторный curate: архив по-прежнему один, второго нажатия нет.
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "curate", "--apply"], context=ctx) == EXIT_OK
+    second = json.loads(out(ctx))
+    assert second["archived"] == []
+    assert second["count"] == 0
+    assert archive.exists()
+    assert list((ctx.home / "skills" / ".archive").rglob("SKILL.md")) == [archive]
+    assert not (ctx.home / "skills" / ".archive" / ".archive").exists()
+
+
+def test_turn_json_learning_disabled_keeps_configured_limit(tmp_path):
+    config = Config()
+    config.model.provider = "deepseek"
+    config.model.model = "deepseek-chat"
+    config.learning.enabled = False
+    config.learning.max_candidates_per_day = 5
+    ctx = make_ctx(
+        tmp_path,
+        env={"DEEPSEEK_API_KEY": "k"},
+        config_loader=lambda _home: config,
+    )
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    block = json.loads(out(ctx))["learning"]
+    assert block["enabled"] is False
+    assert block["max_candidates_per_day"] == 5
+    assert block["candidates_today"] == 0

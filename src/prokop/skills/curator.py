@@ -121,10 +121,28 @@ class Curator:
         return self._move_to_archive(skill)
 
     def _move_to_archive(self, skill: Skill) -> bool:
+        """Переместить навык в ``.archive/`` (никогда не удалять).
+
+        Если имя архива занято, используется суффикс ``<name>.<ts>``: прежний
+        архив сохраняется, новый не затирает его. Удалять архив нельзя — это
+        единственная защита от потери навыка.
+        """
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         target = self.archive_dir / skill.path.name
         if target.exists():
-            shutil.rmtree(target)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            candidate = self.archive_dir / f"{skill.path.name}.{stamp}"
+            counter = 1
+            while candidate.exists():
+                candidate = self.archive_dir / f"{skill.path.name}.{stamp}.{counter}"
+                counter += 1
+            log.warning(
+                "Архив %s уже существует; навык %s сохранён как %s",
+                target.name,
+                skill.name,
+                candidate.name,
+            )
+            target = candidate
         shutil.move(str(skill.path), str(target))
         log.info("Навык %s архивирован", skill.name)
         return True
