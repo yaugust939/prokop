@@ -69,6 +69,18 @@ BAD_CYCLE = """
         ], max_steps=10)
 """
 
+FANOUT = """
+    from prokop.graph import Graph, fan_out, step
+
+    def build():
+        return Graph("fanout", [
+            fan_out("split", [
+                [step("a1", "А1"), step("a2", "А2")],
+                [step("b1", "Б1")],
+            ], limit=2),
+        ], max_steps=10)
+"""
+
 GRAPH_VARIABLE = """
     from prokop.graph import Graph, step
 
@@ -386,6 +398,40 @@ def test_show_renders_nodes_and_pause(ctx, tmp_path):
 def test_show_unknown_run_is_usage_error(ctx):
     assert run_cli(ctx, "graph", "show", "nope") == 1
     assert "нет состояния графа" in err(ctx)
+
+
+def flatten_ids(nodes: list[dict]) -> list[str]:
+    ids: list[str] = []
+
+    def collect(node: dict) -> None:
+        ids.append(node["id"])
+        for branch in node.get("branches") or []:
+            collect(branch)
+
+    for node in nodes:
+        collect(node)
+    return ids
+
+
+def test_graph_run_and_show_do_not_repeat_nested_nodes(ctx, tmp_path):
+    """Вложенный узел печатается один раз: внутри ветки, а не плоским списком."""
+    path = write_graph(tmp_path, "fanout", FANOUT)
+    assert run_cli(ctx, "--json", "graph", "run", str(path), "--run", "fan-1") == 0
+    data = payload(ctx)
+
+    assert [node["id"] for node in data["nodes"]] == ["split"], "верхний уровень — только fan_out"
+    ids = flatten_ids(data["nodes"])
+    assert len(ids) == len(set(ids)), "ни один узел не повторяется"
+    # Служебные строки веток (``split#0``) — агрегаты, не узлы графа.
+    node_ids = [item for item in ids if "#" not in item]
+    assert sorted(node_ids) == ["a1", "a2", "b1", "split"]
+
+    assert run_cli(ctx, "--json", "graph", "show", "fan-1") == 0
+    rows = payload(ctx)["nodes"]
+    row_ids = [row["id"] for row in rows]
+    assert row_ids[0] == "split"
+    assert len(row_ids) == len(set(row_ids)), "ни один узел не повторяется в show"
+    assert sorted(item for item in row_ids if "#" not in item) == ["a1", "a2", "b1", "split"]
 
 
 # --- turns resume на граф-записи ------------------------------------------

@@ -227,21 +227,62 @@ def _resolve_scope(nodes: tuple[NodeOp, ...], fallback: tuple[str, ...]) -> tupl
     return tuple(resolved)
 
 
+def _const_fingerprint(value: Any) -> Any:
+    """Стабильный отпечаток константы кода — без ``repr`` и адресов объектов.
+
+    Строки, числа и ``None`` остаются собой; кортежи, ``bytes``, ``frozenset``,
+    типы и вложенные коды объектов представляются структурно, чтобы два
+    процесса давали одинаковый результат.
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return {"bytes": value.hex()}
+    if isinstance(value, tuple):
+        return {"tuple": [_const_fingerprint(item) for item in value]}
+    if isinstance(value, frozenset):
+        items = [_const_fingerprint(item) for item in value]
+        return {
+            "frozenset": sorted(
+                items,
+                key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False, default=str),
+            )
+        }
+    if isinstance(value, type):
+        return {
+            "type": f"{getattr(value, '__module__', '')}.{getattr(value, '__qualname__', getattr(value, '__name__', ''))}"
+        }
+    if hasattr(value, "co_code"):
+        return {"code": _code_fingerprint(value)}
+    return {"object": type(value).__qualname__}
+
+
+def _code_fingerprint(code: Any) -> dict[str, Any]:
+    """Отпечаток кода функции: байткод, константы и имена."""
+    return {
+        "code": code.co_code.hex(),
+        "consts": [_const_fingerprint(item) for item in code.co_consts],
+        "names": list(code.co_names),
+    }
+
+
 def _json_safe(value: Any) -> Any:
     """Значение для канонического JSON: функции — отпечатком кода.
 
     Предикат ``when``/``loop`` может быть функцией; в структурном хеше он
-    представляется байткодом и константами, поэтому две разные лямбды дают
-    разные хеши, а одинаковые — один и тот же.
+    представляется именем, байткодом, константами и ``co_names``, поэтому две
+    разные функции дают разные хеши, а одинаковые — один и тот же в любом
+    процессе.
     """
     if isinstance(value, _AutoNeeds):
         return "<auto>"
     if callable(value):
         code = getattr(value, "__code__", None)
-        fingerprint: dict[str, Any] = {"callable": getattr(value, "__qualname__", repr(value))}
+        fingerprint: dict[str, Any] = {
+            "callable": getattr(value, "__qualname__", type(value).__qualname__)
+        }
         if code is not None:
-            fingerprint["code"] = code.co_code.hex()
-            fingerprint["consts"] = [repr(item) for item in code.co_consts]
+            fingerprint.update(_code_fingerprint(code))
         return fingerprint
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -249,7 +290,7 @@ def _json_safe(value: Any) -> Any:
         return [_json_safe(item) for item in value]
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}
-    return repr(value)
+    return _const_fingerprint(value)
 
 
 @dataclass(frozen=True)

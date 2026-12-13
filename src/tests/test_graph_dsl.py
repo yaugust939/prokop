@@ -9,6 +9,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from dataclasses import FrozenInstanceError, asdict
 from pathlib import Path
 
@@ -33,6 +36,8 @@ from prokop.graph import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "graph"
+#: Каталог пакета — для ``PYTHONPATH`` дочерних процессов.
+SRC = Path(__file__).resolve().parents[1]
 
 
 def load_fixture(name: str) -> Graph:
@@ -364,6 +369,94 @@ def test_structure_hash_has_nested_nodes():
     flat = Graph("g", [step("a", "Шаг"), step("b", "Шаг")])
     nested = Graph("g", [step("a", "Шаг"), fan_out("b", [[step("b1", "Шаг")]])])
     assert flat.structure_hash() != nested.structure_hash()
+
+
+#: Скрипт дочернего процесса: два предиката и хеши их графов.
+HASH_SCRIPT = """
+import json
+
+from prokop.graph import Graph, when
+
+
+def check_a(ctx):
+    return ctx.done("a")
+
+
+def check_b(ctx):
+    return ctx.done("b")
+
+
+def build(pred):
+    return Graph("g", [when("w", pred, then=[])])
+
+
+print(json.dumps({"a": build(check_a).structure_hash(), "b": build(check_b).structure_hash()}))
+"""
+
+
+def run_hash_child(cwd: Path) -> dict[str, str]:
+    """Посчитать хеши в отдельном процессе (свой интерпретатор, свой PYTHONPATH)."""
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(SRC),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    completed = subprocess.run(
+        [sys.executable, "-c", HASH_SCRIPT],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=str(cwd),
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def test_structure_hash_is_stable_across_processes(tmp_path):
+    """Одинаковый граф — одинаковый хеш в разных процессах, разные предикаты — разный."""
+    first = run_hash_child(tmp_path)
+    second = run_hash_child(tmp_path)
+    assert first["a"] == second["a"], "хеш графа воспроизводим между процессами"
+    assert first["b"] == second["b"]
+    assert first["a"] != first["b"], "check_a и check_b различаются"
+
+
+def _allowed(ctx):
+    """Заглушка: существует только как имя в ``co_names`` предиката."""
+    return False
+
+
+def _denied(ctx):
+    """Заглушка: существует только как имя в ``co_names`` предиката."""
+    return False
+
+
+def test_structure_hash_senses_global_names():
+    """Функции с одинаковым байткодом, но разными именами (``co_names``) различаются."""
+    alpha = lambda ctx: _allowed(ctx)  # noqa: E731 — тело не вызывается
+    beta = lambda ctx: _denied(ctx)  # noqa: E731
+    first = Graph("g", [when("w", alpha, then=[])]).structure_hash()
+    second = Graph("g", [when("w", beta, then=[])]).structure_hash()
+    assert first != second
+
+
+def test_structure_hash_does_not_leak_object_addresses():
+    """В хеш не попадают адреса объектов: одинаковые значения — одинаковый хеш."""
+    class Marker:
+        pass
+
+    def predicate(ctx):
+        return isinstance(ctx, Marker)
+
+    first = Graph("g", [when("w", predicate, then=[])]).structure_hash()
+    second = Graph("g", [when("w", predicate, then=[])]).structure_hash()
+    assert first == second
+    assert "0x" not in json.dumps(
+        Graph("g", [when("w", predicate, then=[])]).structure_hash()
+    )
 
 
 # --- фикстуры -------------------------------------------------------------

@@ -19,6 +19,7 @@
 ``loop_bounds``        ``loop.max_iterations`` вне диапазона 1..100
 ``nested_loop``        ``loop`` внутри другого ``loop``
 ``wait_in_fan_out``    ``wait`` внутри ветки ``fan_out``
+``wait_in_loop``       ``wait`` внутри тела ``loop`` (пауза повторила бы шаги)
 ``max_steps_too_small`` ``max_steps`` меньше числа шагов графа
 =====================  =====================================================
 
@@ -71,6 +72,7 @@ CODES = (
     "loop_bounds",
     "nested_loop",
     "wait_in_fan_out",
+    "wait_in_loop",
     "max_steps_too_small",
 )
 
@@ -184,6 +186,17 @@ def _check_node(site: _Site) -> list[Issue]:
         isinstance(container, FanOutOp) for container in site.containers
     ):
         issues.append(Issue("wait_in_fan_out", path, "ветка не может ждать человека"))
+
+    if isinstance(op, WaitOp) and any(
+        isinstance(container, LoopOp) for container in site.containers
+    ):
+        issues.append(
+            Issue(
+                "wait_in_loop",
+                path,
+                "цикл не может ждать человека: на продолжении тело повторит шаги",
+            )
+        )
 
     return issues
 

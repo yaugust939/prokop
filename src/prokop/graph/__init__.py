@@ -61,9 +61,13 @@ from prokop.graph.state import (
     GRAPH_KEY,
     GraphSnapshot,
     ResumeRejected,
-    load as load_snapshot,
     require_match,
     require_resumable,
+)
+from prokop.graph.state import (
+    load as load_snapshot,
+)
+from prokop.graph.state import (
     save as save_snapshot,
 )
 from prokop.graph.validate import (

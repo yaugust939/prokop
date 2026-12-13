@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Any
 
 import pytest
 
-from prokop.graph import Graph, loop, when
+from prokop.graph import Graph, fan_out, loop, when
 from prokop.graph import step as make_step
 from prokop.graph.runner import (
     DONE,
@@ -47,6 +48,9 @@ from prokop.graph.runner import (
 )
 from prokop.graph.validate import ValidationError
 from prokop.runs.state import load as load_turn
+from prokop.security import audit as audit_module
+from prokop.security import policy as policy_module
+from prokop.security.policy import SecurityPolicy
 from prokop.store.sessions import SessionStore
 from prokop.subagents.model import SubagentResult
 from prokop.subagents.tree import TREE_EXHAUSTED_MESSAGE
@@ -82,11 +86,14 @@ class FakeEngine:
         fail_goals: tuple[str, ...] = (),
         reject: str | None = None,
         before_complete: Callable[[str, str], None] | None = None,
+        max_children: int | None = None,
     ) -> None:
         self.delay = delay
         self.fail_goals = set(fail_goals)
         self.reject = reject
         self.before_complete = before_complete
+        #: Потолок одновременных детей: как реестр движка, отказ при переполнении.
+        self.max_children = max_children
         self.calls: list[dict[str, str]] = []
         self.queue: asyncio.Queue[SubagentResult] = asyncio.Queue()
         self.active = 0
@@ -104,6 +111,8 @@ class FakeEngine:
         self.calls.append({"goal": goal or "", "context": context, "role": role})
         if self.reject is not None:
             return {"ok": False, "error": self.reject}
+        if self.max_children is not None and self.active >= self.max_children:
+            raise RuntimeError("реестр детей переполнен")
         self._counter += 1
         subagent_id = f"sa{self._counter}"
         self.active += 1
@@ -623,3 +632,131 @@ def test_exit_codes_by_status():
     assert exit_code(RUN_DONE) == 0
     assert exit_code(RUN_PAUSED) == EXIT_PAUSED == 3
     assert exit_code(RUN_FAILED) == EXIT_FAILED
+
+
+# --- вложенный fan_out и общий семафор ------------------------------------
+
+
+def test_nested_fan_out_keeps_peak_within_max_children():
+    """Вложенный fan_out не поднимает пик: семафор общий на прогон."""
+    graph = Graph(
+        "g",
+        [
+            fan_out(
+                "outer",
+                [
+                    [fan_out("inner_a", [[make_step("a1", "А1")], [make_step("a2", "А2")]], limit=2)],
+                    [fan_out("inner_b", [[make_step("b1", "Б1")], [make_step("b2", "Б2")]], limit=2)],
+                ],
+                limit=2,
+            )
+        ],
+        max_steps=20,
+    )
+    engine = FakeEngine(delay=0.01, max_children=2)
+    result, engine, _ = run_graph(graph, runtime=FakeRuntime(engine, max_children=2))
+
+    assert result.status == RUN_DONE, result.error
+    assert engine.peak <= 2, f"пик детей: {engine.peak} при max_children=2"
+    assert engine.peak == 2
+    assert len(engine.calls) == 4
+
+
+def test_nested_fan_out_with_lower_inner_limit_still_capped():
+    graph = Graph(
+        "g",
+        [
+            fan_out(
+                "outer",
+                [
+                    [fan_out("inner", [[make_step("a1", "А1")], [make_step("a2", "А2")]], limit=1)],
+                    [make_step("b1", "Б1")],
+                ],
+                limit=2,
+            )
+        ],
+        max_steps=20,
+    )
+    engine = FakeEngine(delay=0.01, max_children=2)
+    result, engine, _ = run_graph(graph, runtime=FakeRuntime(engine, max_children=2))
+    assert result.status == RUN_DONE, result.error
+    assert engine.peak <= 2
+
+
+# --- until_bash и политика ------------------------------------------------
+
+
+@pytest.fixture()
+def sandbox_policy(home, monkeypatch):
+    """Политика с deny-шаблоном и чистый журнал аудита профиля."""
+    audit_module.reset_audit()
+    monkeypatch.setattr(
+        policy_module,
+        "_policy",
+        SecurityPolicy(command_deny=("*graph-marker*",)),
+    )
+    yield
+    audit_module.reset_audit()
+
+
+def audit_rows() -> list[dict[str, Any]]:
+    path = audit_module.get_audit().path()
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_until_bash_denied_by_policy_is_not_executed(sandbox_policy, tmp_path, monkeypatch):
+    """DENY-команда условия не исполняется и попадает в журнал безопасности."""
+    monkeypatch.setenv("PROKOP_WORKSPACE", str(tmp_path))
+    marker = tmp_path / "graph-marker.txt"
+    command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"]
+    result, _engine, _ = run_graph(_loop_graph(until_bash=command, max_iterations=2))
+
+    assert result.status == RUN_FAILED
+    assert "запрещена политикой" in result.error
+    assert not marker.exists(), "запрещённая команда не исполнялась"
+
+    rows = [row for row in audit_rows() if row.get("source") == "graph:until_bash"]
+    assert rows, "решение политики записано в аудит"
+    assert rows[-1]["decision"] == "deny"
+    assert "graph-marker" in rows[-1]["subject"]
+
+
+def test_until_bash_ask_command_is_not_executed(sandbox_policy, tmp_path, monkeypatch):
+    """ASK-команда условия требует подтверждения и не исполняется."""
+    monkeypatch.setenv("PROKOP_WORKSPACE", str(tmp_path))
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    result, _engine, _ = run_graph(_loop_graph(until_bash="rm -rf victim", max_iterations=2))
+
+    assert result.status == RUN_FAILED
+    assert "требует подтверждения" in result.error
+    assert victim.exists(), "ASK-команда не исполнялась"
+
+    rows = [row for row in audit_rows() if row.get("source") == "graph:until_bash"]
+    assert rows and rows[-1]["decision"] == "ask"
+
+
+def test_until_bash_build_failure_fails_node_not_loop_exhausted(tmp_path, monkeypatch):
+    """Сбой сборки команды — внятная ошибка узла, а не «условие ложно»."""
+    monkeypatch.setenv("PROKOP_WORKSPACE", str(tmp_path))
+    result, _engine, _ = run_graph(_loop_graph(until_bash="echo a; echo b", max_iterations=3))
+
+    assert result.status == RUN_FAILED
+    assert "условие не собирается" in result.error
+    assert result.error != "loop.exhausted"
+    assert node_of(result, "fix").iterations == 1
+
+
+def test_until_bash_allowed_command_still_runs(tmp_path, monkeypatch):
+    """Разрешённая команда условия доходит до бэкенда и завершает цикл."""
+    monkeypatch.setenv("PROKOP_WORKSPACE", str(tmp_path))
+    (tmp_path / "done.flag").write_text("", encoding="utf-8")
+    result, engine, _ = run_graph(_loop_graph(until_bash=checker(tmp_path)))
+    assert result.status == RUN_DONE
+    assert len(engine.calls) == 1

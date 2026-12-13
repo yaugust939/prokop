@@ -2141,8 +2141,28 @@ def _graph_runtime_factory(ctx: Context, config: Config) -> Callable[[], Any]:
     return factory
 
 
+def _nested_node_ids(nodes: list[NodeResult]) -> set[str]:
+    """Идентификаторы узлов, которые печатаются внутри контейнеров."""
+    nested: set[str] = set()
+
+    def collect(node: NodeResult) -> None:
+        for branch in node.branches:
+            nested.add(branch.id)
+            collect(branch)
+
+    for node in nodes:
+        collect(node)
+    return nested
+
+
+def _top_level_nodes(nodes: list[NodeResult]) -> list[NodeResult]:
+    """Только узлы верхнего уровня: вложенные уже есть внутри веток."""
+    nested = _nested_node_ids(nodes)
+    return [node for node in nodes if node.id not in nested]
+
+
 def _graph_payload(result: GraphResult) -> dict[str, Any]:
-    """Итог прогона графа для ``--json``."""
+    """Итог прогона графа для ``--json`` (вложенные узлы — внутри веток)."""
     return {
         "status": result.status,
         "run_id": result.run_id,
@@ -2153,7 +2173,7 @@ def _graph_payload(result: GraphResult) -> dict[str, Any]:
         "paused_at": result.paused_at,
         "error": result.error,
         "exit_code": result.exit_code,
-        "nodes": [node.to_dict() for node in result.nodes],
+        "nodes": [node.to_dict() for node in _top_level_nodes(list(result.nodes))],
     }
 
 
@@ -2170,7 +2190,7 @@ def _graph_text(result: GraphResult) -> str:
         lines.append(f"продолжить: prokop graph resume {result.run_id}")
     if result.status in (RUN_FAILED, RUN_DENIED) and result.error:
         lines.append(f"ошибка: {result.error}")
-    for node in result.nodes:
+    for node in _top_level_nodes(list(result.nodes)):
         lines.append(f"  {node.id:<16} {node.status:<8} {node.error or node.summary}")
     return "\n".join(lines)
 
@@ -2309,7 +2329,7 @@ def graph_show(ctx: Context, run_id: str) -> Result:
             rows.extend(node_row(branch, depth + 1))
         return rows
 
-    rows = [row for node in nodes for row in node_row(node)]
+    rows = [row for node in _top_level_nodes(nodes) for row in node_row(node)]
     data = {
         "run_id": snapshot.run_id,
         "graph": snapshot.name,

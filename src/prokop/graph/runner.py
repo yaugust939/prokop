@@ -104,6 +104,19 @@ class GraphRunError(RuntimeError):
     """Граф нельзя исполнить: нет рантайма, порядок не определён."""
 
 
+class BashConditionError(RuntimeError):
+    """Условие ``until_bash`` не исполнено: политика, сборка или запуск команды."""
+
+
+def _command_text(command: Any) -> str:
+    """Текст команды условия для политики и журнала (argv → строка)."""
+    if isinstance(command, str):
+        return command.strip()
+    if isinstance(command, (list, tuple)):
+        return " ".join(str(part) for part in command)
+    return str(command)
+
+
 class _Completions:
     """Сводки детей одного прогона: один насос, адресация по ``subagent_id``.
 
@@ -371,6 +384,8 @@ class GraphRunner:
         self._ctx = GraphContext(run_id=self.run_id)
         self._completions: _Completions | None = None
         self._completions_runtime: Any | None = None
+        #: Общий семафор прогона: пик детей ограничен и для вложенных ``fan_out``.
+        self._semaphore: asyncio.Semaphore | None = None
         self._paused_gate: str | None = None
         self._pause_node = ""
 
@@ -413,6 +428,7 @@ class GraphRunner:
         self._results = []
         self._completions = None
         self._completions_runtime = None
+        self._semaphore = None
         self._paused_gate = None
         self._pause_node = ""
         self._ctx = GraphContext(graph_name=graph.name, run_id=self.run_id)
@@ -626,9 +642,16 @@ class GraphRunner:
     # --- ветки ---------------------------------------------------------------
 
     async def _run_fan_out(self, node: FanOutOp) -> NodeResult:
-        """Ветки параллельно под общим семафором; порядок — как объявлено."""
+        """Ветки параллельно под общим семафором прогона; порядок — как объявлено.
+
+        Семафор один на прогон: его ёмкость задаёт первый ``fan_out``
+        (``min(limit, max_children)``), поэтому вложенный ``fan_out`` не
+        поднимает пик детей выше потолка. Свой ``limit`` узла соблюдается
+        нарезкой веток на партии: одновременно стартует не больше ``limit``
+        веток этого узла.
+        """
         limit = self._effective_limit(node.limit)
-        semaphore = asyncio.Semaphore(limit)
+        semaphore = self._run_semaphore(limit)
 
         async def run_branch(index: int, branch: tuple[NodeOp, ...]) -> NodeResult:
             results: list[NodeResult] = []
@@ -648,9 +671,17 @@ class GraphRunner:
                 branches=tuple(results),
             )
 
-        branches = await asyncio.gather(
-            *(run_branch(index, branch) for index, branch in enumerate(node.branches))
-        )
+        branches: list[NodeResult] = []
+        for start in range(0, len(node.branches), limit):
+            batch = node.branches[start : start + limit]
+            branches.extend(
+                await asyncio.gather(
+                    *(
+                        run_branch(start + offset, branch)
+                        for offset, branch in enumerate(batch)
+                    )
+                )
+            )
         failed = [branch for branch in branches if branch.status != DONE]
         return NodeResult(
             node.id,
@@ -660,6 +691,12 @@ class GraphRunner:
             error=failed[0].error if failed else "",
             branches=tuple(branches),
         )
+
+    def _run_semaphore(self, limit: int) -> asyncio.Semaphore:
+        """Семафор прогона: создаётся первым ``fan_out``, дальше общий."""
+        if self._semaphore is None:
+            self._semaphore = asyncio.Semaphore(max(1, limit))
+        return self._semaphore
 
     async def _run_when(self, node: WhenOp) -> NodeResult:
         """Ветвление по предикату; исключение в предикате — узел ``failed``."""
@@ -712,7 +749,17 @@ class GraphRunner:
                         branches=tuple(history),
                     )
             if node.until_bash:
-                code, _output = await self._run_bash(node.until_bash)
+                try:
+                    code, _output = await self._run_bash(node.until_bash)
+                except BashConditionError as exc:
+                    return NodeResult(
+                        node.id,
+                        "loop",
+                        FAILED,
+                        error=str(exc),
+                        iterations=iterations,
+                        branches=tuple(history),
+                    )
                 if code == 0:
                     return NodeResult(
                         node.id,
@@ -769,7 +816,33 @@ class GraphRunner:
         )
 
     async def _run_bash(self, command: Any) -> tuple[int, str]:
-        """Условие ``until_bash``: одна команда без оболочки, только код возврата."""
+        """Условие ``until_bash``: команда без оболочки, только код возврата.
+
+        Команда проходит ту же политику, что и инструмент ``run_command``:
+        решение пишется в журнал безопасности (с замаскированным предметом),
+        ``DENY`` и ``ASK`` не исполняются — условие не вычислено.
+        """
+        text = _command_text(command)
+        from dataclasses import replace as dataclass_replace
+
+        from prokop.security.audit import get_audit
+        from prokop.security.policy import Decision, get_policy
+        from prokop.security.redact import mask_text
+
+        decision = get_policy().check_command(text)
+        get_audit().record(
+            dataclass_replace(decision, subject=mask_text(decision.subject)),
+            source="graph:until_bash",
+        )
+        if decision.decision is Decision.DENY:
+            raise BashConditionError(
+                f"команда условия запрещена политикой: {decision.reason}"
+            )
+        if decision.decision is Decision.ASK:
+            raise BashConditionError(
+                "команда условия требует подтверждения и не исполняется в условии цикла"
+            )
+
         try:
             from prokop.backends import resolve_backend
             from prokop.backends.config import backend_config_from_dict
@@ -778,7 +851,7 @@ class GraphRunner:
             argv = parse_argv(command)
             directory = resolve_cwd(None)
         except Exception as exc:  # noqa: BLE001 — команда условия не собралась
-            return 127, str(exc)
+            raise BashConditionError(f"условие не собирается: {exc}") from exc
 
         def execute() -> tuple[int, str]:
             backend = resolve_backend(
@@ -787,7 +860,10 @@ class GraphRunner:
             result = backend.run_argv(argv, cwd=str(directory), timeout=60.0)
             return int(result.exit_code), str(result.output or "")
 
-        return await asyncio.to_thread(execute)
+        try:
+            return await asyncio.to_thread(execute)
+        except Exception as exc:  # noqa: BLE001 — бэкенд не смог запустить команду
+            raise BashConditionError(f"условие не исполнилось: {exc}") from exc
 
     # --- пауза ---------------------------------------------------------------
 

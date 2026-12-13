@@ -48,6 +48,7 @@ EXPECTED_CODES = (
     "loop_bounds",
     "nested_loop",
     "wait_in_fan_out",
+    "wait_in_loop",
     "max_steps_too_small",
 )
 
@@ -408,7 +409,34 @@ def test_wait_in_loop_inside_fan_out():
         "g",
         [fan_out("split", [[loop("cycle", [wait("ask")], until="done")]])],
     )
-    assert "wait_in_fan_out" in codes_of(graph)
+    codes = codes_of(graph)
+    assert "wait_in_fan_out" in codes
+    assert "wait_in_loop" in codes
+
+
+def test_wait_in_loop_body_is_rejected():
+    """Пауза в теле цикла повторила бы шаги на продолжении — запрещено."""
+    graph = Graph(
+        "g",
+        [
+            loop(
+                "cycle",
+                [step("attempt", "Правка"), wait("ask", attention="человек")],
+                until="done",
+            )
+        ],
+    )
+    issues = validate(graph)
+    assert [issue.code for issue in issues] == ["wait_in_loop"]
+    assert issues[0].path == ("cycle", "ask")
+
+
+def test_wait_in_nested_loop_body_is_rejected():
+    graph = Graph(
+        "g",
+        [loop("cycle", [fan_out("split", [[wait("ask")]])], until="done")],
+    )
+    assert "wait_in_loop" in codes_of(graph)
 
 
 def test_wait_outside_fan_out_passes():
