@@ -26,8 +26,8 @@
 
 - [x] W9-11 `registry.py`: read-only чтение `opencode.db` — только `project`, `project_directory`, `session` (`ORDER BY time_updated DESC LIMIT n`), без `message`/`part`; graceful degrade (нет файла, чужая схема, битые строки — пусто/прежний снимок без исключения); снимок `home_dir()/orchestrator/registry.json` (`version`, `updated_at`, `projects`, `sessions`, `aliases`) атомарно — `tmp` + `os.replace` под `_FileLock`; `refresh()` → объект с `projects`/`sessions` — факт: на базе владельца 114 проектов / 200 сессий за 0.05 с.
 - [x] W9-12 Тесты реестра: подставной sqlite (урезанная схема без `session_input`, без `message`/`part`), отсутствующий файл, битые строки, сохранение ручных алиасов/`routing_keywords`/`default_agent`, атомарность записи (сбой `json.dump` не портит прежний снимок) — факт: прод-БД в тестах не читается (`OPENCODE_DB` на фикстуру).
-- [x] W9-13 `router.py`: порядок правил — явный `session_id`/путь/имя → тег `#project:<alias>`/алиас/`routing_keywords` → `global` → `cwd`; возврат `Route(project, agent, reason)`, без LLM; неоднозначность → `None` (`route_with_question` отдаёт один уточняющий вопрос).
-- [x] W9-14 Тесты роутера: явный путь, алиас, тег, `global`, `cwd`, неоднозначность (+ продолжение сессии и `routing_keywords`), детерминированность без сети.
+- [x] W9-13 `router.py`: порядок правил — явный `session_id` → путь → тег `#project:<alias>` → имя/алиас/`routing_keywords` → `global` → `cwd`; возврат `Route(project, agent, reason)`, без LLM; неоднозначность → `None` (`route_with_question` отдаёт один уточняющий вопрос). Тег стоит выше имени/алиаса намеренно: `#project:x` — машинное указание крона, иначе упоминание другого проекта в тексте перебивало бы его.
+- [x] W9-14 Тесты роутера: явный путь, алиас, тег (в т.ч. приоритет тега над именем в тексте), `global`, `cwd`, неоднозначность (+ продолжение сессии и `routing_keywords`), детерминированность без сети.
 
 Пункты 2.1–2.6 остаются открытыми: сканирование `D:\OBS_*`/`D:\opencode`, MCP-инструменты (`prokop_orchestrate_list`, `prokop_registry_refresh`), выбор проекта в `prokop_orchestrate`/`/dispatch` и smoke-тест этапа 2 — следующие шаги.
 

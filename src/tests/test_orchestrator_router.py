@@ -115,6 +115,17 @@ def test_project_tag_from_cron(snapshot, layout):
     assert unknown is None
 
 
+def test_tag_beats_project_name_in_text(snapshot, layout):
+    """Тег сильнее упоминания другого проекта: ``#project:x`` — машинное указание."""
+    result = route(
+        "#project:ranxigs проверь git status, OBS_API_Kladez не трогай",
+        registry=snapshot,
+    )
+    assert result is not None
+    assert result.project == reg.norm_path(layout["ranxigs"])
+    assert result.reason == "tag"
+
+
 def test_routing_keywords_match(snapshot, layout):
     """Ключевое слово проекта («вак-статья») выбирает проект без алиаса."""
     result = route("нужна вак-статья по безопасности", registry=snapshot)

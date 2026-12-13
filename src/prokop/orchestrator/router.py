@@ -4,10 +4,10 @@
 
 1. **явное указание** — ``session_id`` (``ses_…``) с известным проектом, затем
    путь каталога (``D:\\проект``, ``/srv/проект``, ``./проект``, ``~/проект``),
-   затем имя проекта (``name`` из реестра или имя каталога);
-2. **реестр** — тег ``#project:<alias>`` (самая явная форма: так тегируют
-   крон-задачи и автозадачи), иначе упоминание ``alias``, иначе
-   ``routing_keywords`` проекта (substring, регистронезависимо);
+   затем тег ``#project:<alias>`` (машинная форма: так тегируют крон-задачи и
+   автозадачи), затем имя проекта (``name`` из реестра или имя каталога);
+2. **реестр** — упоминание ``alias`` проекта, иначе ``routing_keywords``
+   (substring, регистронезависимо);
 3. **``global``** — системный/кросс-проектный запрос (``все проекты``,
    ``по всем проектам``, ``глобальн…``, ``кросс-проект…``);
 4. **``cwd``** — каталог вызова: проект, в чей каталог он вложен (самый
@@ -297,20 +297,7 @@ def route(
             session_id=session_id,
         )
 
-    # 1c. явное имя проекта.
-    named = _dedup(_name_candidates(prompt, snapshot))
-    if len(named) > 1:
-        return None
-    if named:
-        return _route(
-            named[0],
-            path=named[0].path,
-            agent=None,
-            reason="explicit:name",
-            session_id=session_id,
-        )
-
-    # 2. реестр: тег → алиас → routing_keywords.
+    # 1c. тег `#project:<alias>` — машинная форма явного указания.
     tags = _tag_aliases(prompt, tag)
     if tags:
         found = _dedup(
@@ -330,6 +317,20 @@ def route(
             session_id=session_id,
         )
 
+    # 1d. явное имя проекта (тег уже отработан и не участвует в сравнении).
+    named = _dedup(_name_candidates(prompt, snapshot))
+    if len(named) > 1:
+        return None
+    if named:
+        return _route(
+            named[0],
+            path=named[0].path,
+            agent=None,
+            reason="explicit:name",
+            session_id=session_id,
+        )
+
+    # 2. реестр: алиас → routing_keywords.
     alias_hits = _dedup(
         [
             project
