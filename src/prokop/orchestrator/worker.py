@@ -111,16 +111,27 @@ def _blocked(
 
 
 def run_task(task_id: str, *, path: Optional[Path] = None) -> int:
-    """Выполнить задачу ``task_id``; вернуть код возврата процесса."""
-    task = registry.get(task_id, path=path)
-    if task is None:
+    """Выполнить задачу ``task_id``; вернуть код возврата процесса.
+
+    Задача забирается атомарным переходом ``queued → running``: повторный
+    запуск (второй ``launch`` или ручной ``--task``) не создаёт второй прогон
+    и не перезапускает ``done``/``blocked``.
+    """
+    existing = registry.get(task_id, path=path)
+    if existing is None:
         print(f"задача не найдена: {task_id}", file=sys.stderr)
+        return EXIT_BLOCKED
+    task = registry.claim(task_id, pid=os.getpid(), path=path)
+    if task is None:
+        print(
+            f"задача {task_id} уже в статусе {existing.status}: повторный запуск отменён",
+            file=sys.stderr,
+        )
         return EXIT_BLOCKED
 
     log_path = Path(task.log_path) if task.log_path else registry.log_path_for(
         task.task_id, path=path
     )
-    task = registry.mark_running(task.task_id, pid=os.getpid(), path=path) or task
 
     prompt_file = registry.prompt_path_for(task.task_id, path=path)
     try:

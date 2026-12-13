@@ -31,7 +31,7 @@ from typing import Any, Iterator, Optional
 from prokop.cron.store import LOCK_TIMEOUT_SECONDS, _FileLock
 from prokop.home import home_dir
 
-#: Имя переменной окружения с корнем штаба (используется тестами через home).
+#: Имя файла реестра задач в каталоге ``orchestrator/`` профиля.
 TASKS_FILENAME = "tasks.json"
 LOCK_FILENAME = "tasks.lock"
 PROMPTS_DIRNAME = "prompts"
@@ -153,28 +153,59 @@ def _lock_path(path: Path) -> Path:
 
 @contextmanager
 def locked(path: Optional[Path] = None, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
-    """Межпроцессная блокировка реестра (по образцу ``JobStore.locked``)."""
+    """Межпроцессная блокировка реестра (по образцу ``JobStore.locked``).
+
+    Без блокировки тело не выполняется: ``TaskError`` с кодом
+    ``ACQUIRE_FAILED`` лучше потерянной задачи.
+    """
     registry = Path(path) if path else tasks_path()
     registry.parent.mkdir(parents=True, exist_ok=True)
     lock = _FileLock(_lock_path(registry), timeout=timeout)
-    acquired = lock.acquire()
+    if not lock.acquire():
+        raise TaskError(
+            f"ACQUIRE_FAILED: блокировка {_lock_path(registry).name} не взята за {timeout:g} с"
+        )
     try:
         yield
     finally:
-        if acquired:
-            lock.release()
+        lock.release()
 
 
-def _load(path: Path) -> builtins.list[Task]:
-    """Прочитать реестр; битый файл трактуется как пустой (graceful degrade)."""
+def _quarantine(path: Path) -> Optional[Path]:
+    """Отложить битый реестр в ``tasks.json.broken-<ts>`` (не затирать)."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    target = path.with_name(f"{path.name}.broken-{stamp}")
+    try:
+        os.replace(path, target)
+    except OSError:
+        return None
+    return target
+
+
+def _load(path: Path, *, strict: bool = False) -> builtins.list[Task]:
+    """Прочитать реестр.
+
+    Битый файл уводится в карантин ``tasks.json.broken-<ts>``. При
+    ``strict=True`` (запись) — ``TaskError``: пустым файлом не затираем.
+    При ``strict=False`` (чтение) — пустой список, чтобы диагностика
+    не падала из-за испорченного реестра.
+    """
     if not path.exists():
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        broken = _quarantine(path)
+        if strict:
+            where = broken.name if broken else "карантин не удался"
+            raise TaskError(
+                f"реестр задач повреждён ({path.name}, {exc.__class__.__name__}): {where}"
+            ) from None
         return []
     items = data.get("tasks") if isinstance(data, dict) else data
     if not isinstance(items, builtins.list):
+        if strict:
+            raise TaskError(f"реестр задач повреждён ({path.name}): нет списка tasks")
         return []
     tasks: builtins.list[Task] = []
     for item in items:
@@ -224,7 +255,7 @@ def create(
     new_id = str(task_id) if task_id is not None else uuid.uuid4().hex[:12]
 
     with locked(registry):
-        tasks = _load(registry)
+        tasks = _load(registry, strict=True)
         if any(t.task_id == new_id for t in tasks):
             raise TaskError(f"задача {new_id} уже есть в реестре")
         prompt_file = prompt_path_for(new_id, path=registry)
@@ -264,7 +295,7 @@ def update(task_id: str, *, path: Optional[Path] = None, **changes: Any) -> Opti
     registry = Path(path) if path else tasks_path()
     key = str(task_id)
     with locked(registry):
-        tasks = _load(registry)
+        tasks = _load(registry, strict=True)
         for task in tasks:
             if task.task_id != key:
                 continue
@@ -295,6 +326,38 @@ def list(
     return result
 
 
+def _claim_task(task: Task, *, pid: Optional[int]) -> None:
+    """Перевести задачу в ``running`` (вызывается под блокировкой)."""
+    task.status = STATUS_RUNNING
+    task.started_at = task.started_at or _now()
+    if pid is not None:
+        task.pid = int(pid)
+
+
+def claim(
+    task_id: str, *, pid: Optional[int] = None, path: Optional[Path] = None
+) -> Optional[Task]:
+    """Атомарно взять конкретную задачу: ``queued → running``.
+
+    Возвращает задачу, если она была в ``queued``; ``None`` — если её нет
+    или она уже ``running``/``done``/``blocked``/``failed``. Два запуска
+    одной задачи (повторный ``worker --task``) второй раз её не получат.
+    """
+    registry = Path(path) if path else tasks_path()
+    key = str(task_id)
+    with locked(registry):
+        tasks = _load(registry, strict=True)
+        for task in tasks:
+            if task.task_id != key:
+                continue
+            if task.status != STATUS_QUEUED:
+                return None
+            _claim_task(task, pid=pid)
+            _save(registry, tasks)
+            return task
+    return None
+
+
 def take_next(
     *,
     path: Optional[Path] = None,
@@ -308,16 +371,13 @@ def take_next(
     """
     registry = Path(path) if path else tasks_path()
     with locked(registry):
-        tasks = _load(registry)
+        tasks = _load(registry, strict=True)
         for task in tasks:
             if task.status != STATUS_QUEUED:
                 continue
             if project is not None and task.project != project:
                 continue
-            task.status = STATUS_RUNNING
-            task.started_at = _now()
-            if pid is not None:
-                task.pid = int(pid)
+            _claim_task(task, pid=pid)
             _save(registry, tasks)
             return task
     return None
@@ -380,6 +440,7 @@ __all__ = [
     "TASKS_FILENAME",
     "Task",
     "TaskError",
+    "claim",
     "create",
     "get",
     "hash_prompt",

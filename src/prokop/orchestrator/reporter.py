@@ -11,8 +11,10 @@
 - ``file`` — строка в ``<project>/.prokop/tasks.md`` (или ``PROKOP_TRACKER``)
   под межпроцессной блокировкой; при ``PROKOP_TRACKER_READONLY=1`` запись
   запрещена — зеркало только для чтения не портим;
-- ``mcp``  — JSON-RPC ``task_add``/``task_update`` на ``PROKOP_TRACKER_URL``
-  (stdlib ``urllib``, таймаут); id задачи выдаёт трекер. Сетевая ошибка не
+- ``mcp``  — MCP-трекер по ``PROKOP_TRACKER_URL`` (stdlib ``urllib``,
+  ``Accept: application/json, text/event-stream``, сессия ``Mcp-Session-Id``,
+  инструменты ``task_add``/``task_update``, ответ SSE); id задачи выдаёт трекер,
+  статусы переводятся в ``active|waiting|done|blocked``. Сетевая ошибка не
   исключение, а результат ``blocked``.
 
 Локальный id ``#id = max+1`` выдаётся **только** при явном
@@ -41,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from prokop.cron.store import _FileLock, LOCK_TIMEOUT_SECONDS
+from prokop.home import DEFAULT_PROFILE, home_dir, profile_name, root_dir
 
 #: Имя переменной окружения, переопределяющей путь к глобальному трекеру.
 ENV_TRACKER = "PROKOP_TRACKER"
@@ -52,9 +55,6 @@ ENV_READONLY = "PROKOP_TRACKER_READONLY"
 ENV_URL = "PROKOP_TRACKER_URL"
 #: Таймаут обращения к MCP-трекеру, секунды.
 ENV_TIMEOUT = "PROKOP_TRACKER_TIMEOUT"
-
-#: Каталог штаба PROKOP в домашнем каталоге пользователя (``~/.prokop``).
-TRACKER_HOME = Path.home() / ".prokop"
 
 MODE_OFF = "off"
 MODE_FILE = "file"
@@ -91,6 +91,19 @@ STATUS_WAITING = " "
 STATUS_RUNNING = "~"
 STATUS_DONE = "x"
 STATUS_BLOCKED = "!"
+
+#: Локальный маркер строки трекера → имя статуса MCP-трекера.
+_LOCAL_TO_TRACKER: dict[str, str] = {
+    STATUS_WAITING: "waiting",
+    STATUS_RUNNING: "active",
+    STATUS_DONE: "done",
+    STATUS_BLOCKED: "blocked",
+}
+
+#: Имя статуса MCP-трекера → локальный маркер строки трекера.
+_TRACKER_TO_LOCAL: dict[str, str] = {
+    name: marker for marker, name in _LOCAL_TO_TRACKER.items()
+}
 
 #: Значения, считающиеся «да» для флагов окружения.
 _TRUTHY = frozenset({"1", "true", "yes", "on", "да"})
@@ -163,15 +176,20 @@ def tracker_timeout() -> float:
 
 
 def global_tracker() -> Path:
-    """Путь к глобальному трекеру PROKOP (без обращения к диску).
+    """Путь к глобальному трекеру PROKOP.
 
-    Приоритет: ``PROKOP_TRACKER`` → ``~/.prokop/tasks.md``. Раскладка
-    одинакова на всех платформах; личных абсолютных путей в ядре нет.
+    Приоритет: ``PROKOP_TRACKER`` → трекер профиля. Профиль ``default`` живёт
+    в корне штаба (``~/.prokop/tasks.md``) — именно этот файл читает MCP-трекер
+    fin-memory (``tracker: prokop``); непустой ``PROKOP_PROFILE`` даёт
+    ``~/.prokop/<профиль>/tasks.md``. Корень учитывает ``PROKOP_HOME``,
+    поэтому тесты и изолированные прогоны не трогают живой трекер.
     """
     override = os.environ.get(ENV_TRACKER)
     if override:
         return Path(override).expanduser()
-    return TRACKER_HOME / "tasks.md"
+    if profile_name() == DEFAULT_PROFILE:
+        return root_dir() / "tasks.md"
+    return home_dir() / "tasks.md"
 
 
 def resolve_tracker(project: Optional[str]) -> Path:
@@ -190,15 +208,22 @@ def locked_tracker(path: Path, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterato
     ``_FileLock`` не различает потоки одного процесса, а MCP-сервер
     оркестратора пишет из нескольких потоков сразу — поэтому сверху стоит
     ``RLock`` (реентерабельный: вложенная запись не блокирует сама себя).
+
+    Не взяли блокировку за ``timeout`` → ``TrackerError`` (``ACQUIRE_FAILED``):
+    писать без блокировки нельзя, иначе строки теряются.
     """
     with _THREAD_LOCK:
-        lock = _FileLock(path.with_suffix(path.suffix + ".lock"), timeout=timeout)
-        acquired = lock.acquire()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        lock = _FileLock(lock_path, timeout=timeout)
+        if not lock.acquire():
+            raise TrackerError(
+                f"ACQUIRE_FAILED: блокировка {lock_path.name} не взята за {timeout:g} с"
+            )
         try:
             yield
         finally:
-            if acquired:
-                lock.release()
+            lock.release()
 
 
 def _read_lines(path: Path) -> list[str]:
@@ -278,20 +303,19 @@ def add_task_line(
     executor: str = "прокопий",
     description: str,
     task_id: Optional[int] = None,
-    allow_local_ids: Optional[bool] = None,
+    allow_local_ids: bool = False,
 ) -> int:
     """Добавить строку задачи в файловый трекер (атомарно, под блокировкой).
 
-    ``task_id=None`` требует ``allow_local_ids=True`` (или явного ``tracker``,
-    т.е. прямого низкоуровневого вызова): id считается как max+1 **внутри**
-    блокировки, иначе два процесса получили бы один и тот же номер.
+    ``task_id=None`` требует явного ``allow_local_ids=True``: id считается
+    как max+1 **внутри** блокировки. Без флага локальные id не выдаются —
+    иначе два процесса получили бы один и тот же номер.
     """
     path = tracker or resolve_tracker(project)
-    local_ids = allow_local_ids if allow_local_ids is not None else tracker is not None
     with locked_tracker(path):
         lines = _read_lines(path)
         if task_id is None:
-            if not local_ids:
+            if not allow_local_ids:
                 raise TrackerError(
                     "id задачи выдаёт трекер: локальные id запрещены без allow_local_ids"
                 )
@@ -322,7 +346,7 @@ def update_task_line(
             return False
         old = _TRACKER_LINE_RE.match(lines[idx])
         if not old:
-            # Строка не парсится — дописываем статус в начало хвоста.
+            # Строка не в формате трекера — править нечего, ничего не пишем.
             return False
         new_status = status if status is not None else old.group("status")
         new_priority = priority if priority is not None else old.group("priority")
@@ -335,52 +359,269 @@ def update_task_line(
     return True
 
 
-# --- MCP-трекер (JSON-RPC поверх HTTP, stdlib) -----------------------------
+# --- MCP-трекер (MCP поверх HTTP: JSON-RPC + SSE, stdlib) -------------------
+#
+# Живой fin-memory (1.29.x) требует:
+# - ``Accept: application/json, text/event-stream`` — иначе HTTP 406;
+# - ``initialize`` → заголовок ``Mcp-Session-Id``, затем ``notifications/
+#   initialized``; без сессии ``tools/call`` даёт HTTP 400;
+# - вызов инструмента — MCP ``tools/call`` с именем ``task_add`` /
+#   ``task_update``; ответ приходит SSE-потоком (``data: {json}``);
+# - статусы задачи — ``active|waiting|done|blocked`` (маркеры ``[~]``/``[ ]``
+#   сам трекер выводит в тексте ответа), ``priority`` — целое 0..2;
+# - id задачи возвращается текстом ``OK: #1733 добавлена …`` — парсим ``#id``.
 
 
-def _mcp_request(
-    url: str,
-    method: str,
-    params: dict[str, Any],
-    *,
-    timeout: float = DEFAULT_TIMEOUT,
-    request_id: int = 1,
-) -> Any:
-    """Вызвать метод MCP-трекера и вернуть ``result`` ответа JSON-RPC.
+class _McpError(TrackerError):
+    """Ошибка обмена с MCP-трекером; ``code`` — HTTP-код, если он был."""
 
-    Сеть, таймаут, не-JSON и JSON-RPC-ошибка превращаются в ``TrackerError``
-    (вызывающий делает из неё результат ``blocked``).
+    def __init__(self, message: str, *, code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+#: Заголовок сессии MCP (сервер отдаёт его на ``initialize``).
+SESSION_HEADER = "Mcp-Session-Id"
+
+#: Версия протокола MCP, которую объявляем в ``initialize``.
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+
+def to_tracker_status(value: str) -> str:
+    """Локальный статус/маркер → имя статуса MCP-трекера.
+
+    ``' '``→``waiting``, ``'~'``→``active``, ``'x'``→``done``, ``'!'``→``blocked``;
+    принимаются и канонические имена, и записи вида ``[~]``/``[ ]``.
     """
-    body = json.dumps(
-        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-    )
+    raw = (value or " ").strip()
+    if not raw:
+        # Пробел — это маркер «ожидает»; strip() его съедает, поэтому раньше.
+        return "waiting"
+    if raw in _LOCAL_TO_TRACKER:
+        return _LOCAL_TO_TRACKER[raw]
+    if raw.startswith("[") and raw.endswith("]") and len(raw) == 3:
+        marker = raw[1]
+        if marker in _LOCAL_TO_TRACKER:
+            return _LOCAL_TO_TRACKER[marker]
+    lowered = raw.lower()
+    if lowered in _TRACKER_TO_LOCAL:
+        return lowered
+    raise TrackerError(f"неизвестный статус задачи: {value!r}")
+
+
+def from_tracker_status(value: str) -> str:
+    """Имя статуса/маркер из ответа трекера → локальный маркер строки.
+
+    Нужен для чтения ``tasks_list``/эха ответа: там статус приходит и как
+    ``active``, и как готовая строка ``- [~] P1 · …``.
+    """
+    raw = (value or "").strip()
+    lowered = raw.lower()
+    if lowered in _TRACKER_TO_LOCAL:
+        return _TRACKER_TO_LOCAL[lowered]
+    if raw in _LOCAL_TO_TRACKER:
+        return raw
+    match = re.match(r"^-\s*\[(?P<marker>[\s~x!])\]", raw)
+    if match:
+        return match.group("marker")
+    if raw.startswith("[") and raw.endswith("]") and len(raw) == 3:
+        return raw[1]
+    raise TrackerError(f"неизвестный статус трекера: {value!r}")
+
+
+def _priority_int(priority: str) -> int:
+    """Приоритет в целое 0..2: схема ``task_add`` ждёт ``integer``, не строку."""
+    try:
+        value = int(_normalize_priority(priority))
+    except (TypeError, ValueError):
+        return 1
+    return min(2, max(0, value))
+
+
+def _parse_sse(raw: str) -> Optional[dict[str, Any]]:
+    """Достать JSON-RPC сообщение из SSE-потока (``data: {json}``)."""
+    messages: list[dict[str, Any]] = []
+    for block in raw.replace("\r\n", "\n").split("\n\n"):
+        data_lines = [
+            line[len("data:"):].strip()
+            for line in block.split("\n")
+            if line.startswith("data:")
+        ]
+        if not data_lines:
+            continue
+        payload = "\n".join(data_lines).strip()
+        if not payload:
+            continue
+        try:
+            message = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(message, dict):
+            messages.append(message)
+    for message in messages:
+        if "id" in message:
+            return message
+    return messages[0] if messages else None
+
+
+def _mcp_post(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    session: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """POST JSON-RPC в MCP-трекер: вернуть (сообщение, ``Mcp-Session-Id``).
+
+    Понимает оба формата ответа: обычный JSON и SSE (``text/event-stream``),
+    который отдаёт живой fin-memory.
+    """
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        # Оба типа обязательны: иначе MCP-сервер отвечает 406 Not Acceptable.
+        "Accept": "application/json, text/event-stream",
+    }
+    if session:
+        headers[SESSION_HEADER] = session
+    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", "replace")
+            session_id = response.headers.get(SESSION_HEADER) or session
+            content_type = (response.headers.get("Content-Type") or "").lower()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        message = _jsonrpc_error_text(detail) or f"HTTP {exc.code}"
+        raise _McpError(f"трекер ответил HTTP {exc.code}: {message}", code=exc.code) from None
     except (urllib.error.URLError, OSError) as exc:
-        raise TrackerError(f"трекер недоступен: {exc.__class__.__name__}") from None
+        raise _McpError(f"трекер недоступен: {exc.__class__.__name__}") from None
+
+    if not raw.strip():
+        return None, session_id
+    message: Optional[dict[str, Any]]
+    if "text/event-stream" in content_type or raw.lstrip().startswith("event:"):
+        message = _parse_sse(raw)
+        if message is None:
+            raise _McpError("трекер вернул SSE без JSON-события")
+    else:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            raise _McpError("трекер вернул не JSON") from None
+        message = parsed if isinstance(parsed, dict) else None
+        if message is None:
+            raise _McpError("ответ трекера — не JSON-объект")
+    return message, session_id
+
+
+def _jsonrpc_error_text(raw: str) -> Optional[str]:
+    """Текст ошибки из тела JSON-RPC ответа (для сообщения об исключении)."""
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        raise TrackerError("трекер вернул не JSON") from None
-    if not isinstance(data, dict):
-        raise TrackerError("ответ трекера — не JSON-объект")
-    error = data.get("error")
+        return raw.strip()[:200] or None
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error)
+        if error:
+            return str(error)
+    return None
+
+
+def _mcp_session(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
+    """Пройти ``initialize`` и вернуть ``Mcp-Session-Id`` сессии."""
+    message, session_id = _mcp_post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "prokop", "version": "0.2.0"},
+            },
+        },
+        timeout=timeout,
+    )
+    _raise_on_rpc_error(message)
+    if not session_id:
+        raise _McpError("трекер не выдал Mcp-Session-Id")
+    # Уведомление об окончании инициализации; тело и код не важны.
+    try:
+        _mcp_post(
+            url,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            session=session_id,
+            timeout=timeout,
+        )
+    except _McpError:
+        pass
+    return session_id
+
+
+def _raise_on_rpc_error(message: Optional[dict[str, Any]]) -> None:
+    if not message:
+        return
+    error = message.get("error")
     if error:
-        message = error.get("message") if isinstance(error, dict) else error
-        raise TrackerError(f"трекер вернул ошибку: {message}")
-    return data.get("result")
+        text = error.get("message") if isinstance(error, dict) else error
+        raise _McpError(f"трекер вернул ошибку: {text}")
+
+
+def _mcp_tool_call(
+    url: str,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> str:
+    """Вызвать инструмент MCP-трекера и вернуть текст ответа."""
+    session = _mcp_session(url, timeout=timeout)
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    }
+    try:
+        message, _session = _mcp_post(url, payload, session=session, timeout=timeout)
+    except _McpError as exc:
+        # Сессия могла истечь: один повтор с новой сессией.
+        if exc.code not in (400, 404):
+            raise
+        session = _mcp_session(url, timeout=timeout)
+        message, _session = _mcp_post(url, payload, session=session, timeout=timeout)
+    _raise_on_rpc_error(message)
+    result = (message or {}).get("result") or {}
+    if result.get("isError"):
+        raise _McpError(f"трекер вернул ошибку инструмента: {_content_text(result)}")
+    text = _content_text(result)
+    if text.startswith("ERROR:") or text.startswith("Input validation error:"):
+        # fin-memory отдаёт часть ошибок в тексте при isError=false.
+        raise _McpError(f"трекер не выполнил {tool}: {text[:300]}")
+    return text
+
+
+def _content_text(result: dict[str, Any]) -> str:
+    """Склеить ``content[].text`` ответа MCP-инструмента."""
+    content = result.get("content") or []
+    parts = [
+        item.get("text", "")
+        for item in content
+        if isinstance(item, dict) and item.get("type", "text") == "text"
+    ]
+    return "\n".join(part for part in parts if part)
 
 
 def _extract_id(value: Any) -> Optional[int]:
-    """Достать id задачи из ответа трекера (id/task_id/вложенный task/content)."""
+    """Достать id задачи из ответа трекера.
+
+    Живой трекер отвечает текстом ``OK: #1733 добавлена …``, поэтому сначала
+    ищем ``#<цифры>``, затем структурные варианты (``id``/``task_id``).
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -389,6 +630,9 @@ def _extract_id(value: Any) -> Optional[int]:
         text = value.strip()
         if text.isdigit():
             return int(text)
+        match = re.search(r"#\s*(\d+)", text)
+        if match:
+            return int(match.group(1))
         try:
             return _extract_id(json.loads(text))
         except json.JSONDecodeError:
@@ -554,27 +798,31 @@ def _report_mcp(
     url: str,
     timeout: float,
 ) -> TrackerResult:
-    """Запись через MCP-трекер: id выдаёт трекер, локальный max+1 не считается."""
-    params: dict[str, Any] = {
-        "project": project,
-        "status": status,
-        "priority": _normalize_priority(priority),
+    """Запись через MCP-трекер: id выдаёт трекер, локальный max+1 не считается.
+
+    Проекта в схеме ``task_add`` нет (трекер глобальный), поэтому ``project``
+    в MCP-запрос не уходит — это ограничение трекера, а не потеря данных.
+    """
+    del project  # схема task_add не знает проекта; в file-режиме он работает
+    arguments: dict[str, Any] = {
+        "status": to_tracker_status(status),
+        "priority": _priority_int(priority),
         "executor": executor,
     }
     if description is not None:
-        params["description"] = description
+        arguments["description"] = description
     if task_id is None:
-        method = "task_add"
+        tool = "task_add"
     else:
-        method = "task_update"
-        params["task_id"] = task_id
+        tool = "task_update"
+        arguments["task_id"] = int(task_id)
     try:
-        payload = _mcp_request(url, method, params, timeout=timeout)
+        text = _mcp_tool_call(url, tool, arguments, timeout=timeout)
     except TrackerError as exc:
         return TrackerResult(
             ok=False, status=RESULT_BLOCKED, mode=MODE_MCP, task_id=task_id, reason=str(exc)
         )
-    new_id = _extract_id(payload)
+    new_id = _extract_id(text)
     if new_id is None:
         # Своего id не придумываем: без номера от трекера строка бесполезна.
         return TrackerResult(
@@ -582,7 +830,7 @@ def _report_mcp(
             status=RESULT_BLOCKED,
             mode=MODE_MCP,
             task_id=task_id,
-            reason="трекер не вернул id задачи",
+            reason=f"трекер не вернул id задачи: {text[:120]}",
         )
     return TrackerResult(
         ok=True, status=RESULT_WRITTEN, mode=MODE_MCP, task_id=new_id, reason=url
@@ -605,19 +853,21 @@ __all__ = [
     "RESULT_BLOCKED",
     "RESULT_SKIPPED",
     "RESULT_WRITTEN",
+    "SESSION_HEADER",
     "STATUS_BLOCKED",
     "STATUS_DONE",
     "STATUS_RUNNING",
     "STATUS_WAITING",
-    "TRACKER_HOME",
     "TrackerError",
     "TrackerResult",
     "add_task_line",
+    "from_tracker_status",
     "global_tracker",
     "locked_tracker",
     "next_task_id",
     "report_task",
     "resolve_tracker",
+    "to_tracker_status",
     "tracker_mode",
     "tracker_readonly",
     "tracker_timeout",
