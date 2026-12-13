@@ -5,17 +5,18 @@
 ## What Changes
 
 - Новый Python-модуль `src/prokop/orchestrator/` (ядро оркестратора):
-  - `registry.py` — реестр проектов и сессий: источник истины `opencode.db` (только чтение), обогащённый снимок `~/.prokop/registry.json` (атомарная перезапись).
-  - `router.py` — правила маршрутизации запроса на проект и агента (явное имя/путь/session_id → ключевые слова проекта → `#project:<alias>` → global).
   - `spawn.py` — запуск headless-сессии `opencode run --dir <проект> --agent <имя> --format json [--session X --continue|--fork]` через subprocess (список аргументов, CREATE_NO_WINDOW).
   - `collect.py` — построчный парсинг NDJSON-событий, извлечение финального `result`/`cost`/`tokens`/`sessionId`, таймауты по приоритету, retry с `--fork`.
-  - `reporter.py` — запись/обновление строк в `tasks.md` (глобальном и проектных) с файловой блокировкой (паттерн `_FileLock` из `prokop/cron/store.py`).
-  - `sweeper.py` — поиск и kill зависших/orphan процессов `opencode run`.
-  - `queue.py` — файловая очередь задач с семафором 2–3 параллельных spawn (этап 3).
-- Расширение `prokop_mcp.py` новыми MCP-инструментами: `prokop_orchestrate`, `prokop_orchestrate_status`, `prokop_orchestrate_list`, `prokop_registry_refresh`.
-- Новый агент `~/.config/opencode/agent/orchestrator.md` (mode: primary, permission `prokop_*: allow`) и команда `/dispatch`.
-- Расширение планировщика prokop: новый delivery-target `"opencode"` в `prokop/cron/executor.py` — Ticker вместо `AgentTurn` вызывает `orchestrator.spawn()` с промптом задания.
-- Опционально (этап 4): суточный лимит токенов `budget.py`, флоу `--fork`/`--continue`, runner-сессии через `--port`/`--attach`, отчёт `/report` по всем проектам.
+  - `tasks.py` — реестр задач `orchestrator/tasks.json`: атомарная запись под файловой блокировкой, `create/get/update/list/take_next/claim/mark_*`, карантин битого файла.
+  - `worker.py` — detached-исполнитель `python -m prokop.orchestrator.worker --task <id>`: NDJSON-лог, статусы `done`/`blocked`, отказ от повторного прогона.
+  - `reporter.py` — отчётность в трекер в режимах `off`/`file`/`mcp` (MCP-контракт fin-memory: Accept+SSE+`Mcp-Session-Id`, статусы `active|waiting|done|blocked`, id из `OK: #<id>`), read-only зеркало.
+  - `registry.py` (0.3.1) — реестр проектов и сессий: источник истины `opencode.db` (только чтение), обогащённый снимок `~/.prokop/registry.json` (атомарная перезапись).
+  - `router.py` (0.3.1) — правила маршрутизации запроса на проект и агента (явное имя/путь/session_id → ключевые слова проекта → `#project:<alias>` → global).
+  - `queue.py` / `sweeper.py` (0.3.1) — файловая очередь с семафором 2–3 параллельных spawn и поиск/убийство зависших процессов `opencode run`.
+- Расширение `prokop_mcp.py` MCP-инструментами: `prokop_orchestrate` (async — `{task_id, status}`, `wait=true` не дольше 45 с) и `prokop_orchestrate_status` (статус/метрики/лог из `tasks.json`); в 0.3.1 — `prokop_orchestrate_list`, `prokop_registry_refresh`.
+- Новый агент `~/.config/opencode/agent/orchestrator.md` (permission `prokop_*: allow`) и команда `/dispatch`.
+- Расширение планировщика prokop (0.3.1): delivery-target `"opencode"` — Ticker ставит задачу в реестр и поднимает воркер вместо удержания headless-сессии внутри тика.
+- Опционально (0.4.0): суточный лимит токенов `budget.py`, форсированный `--model`, runner-сессии через `--port`/`--attach`, отчёт `/report` по всем проектам.
 
 ## Capabilities
 

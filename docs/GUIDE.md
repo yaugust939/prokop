@@ -380,11 +380,53 @@ MCP-сервер `prokop` даёт инструменты:
 | `prokop_agent_list_jobs` | список заданий |
 | `prokop_agent_run_ticker` | исполнить наступившие задания |
 | `prokop_agent_run_command` | команда через терминальный бэкенд |
+| `prokop_orchestrate` | поставить задачу оркестратора в очередь (async) |
+| `prokop_orchestrate_status` | статус, метрики и лог задачи оркестратора |
 | `prokop_computer_use` | GUI-автоматизация: захват экрана/окон, клики, ввод |
 
 В переключателе агентов opencode доступен агент **prokop** (личность — `SOUL.md`).
 
 > После правки конфигурации opencode **перезапустите**, чтобы подхватить изменения.
+
+#### Оркестратор: `prokop_orchestrate` и `prokop_orchestrate_status`
+
+`prokop_orchestrate` — асинхронная точка входа «дал задачу — получил результат»
+поверх любого проекта. Аргументы: `prompt` (обязателен), `project` (абсолютный
+путь, по умолчанию cwd), `agent` (по умолчанию «прокопий»), `priority`
+(`P0`/`P1`/`P2`), `tracker` (`off`|`file`|`mcp` — переопределяет
+`PROKOP_TRACKER_MODE`), `wait` (ждать завершения, но не дольше 45 с),
+`model` (зарезервировано — действует модель агента из `opencode.json`).
+
+Вызов **не держит** headless-сессию в ответе: задача пишется в реестр
+`orchestrator/tasks.json` (промпт — в `orchestrator/prompts/<task_id>.txt`),
+поднимается detached-воркер `python -m prokop.orchestrator.worker --task <task_id>`,
+и сразу возвращается `{ok, task_id, status, pid, log_path, …}`. Статусы:
+`queued` → `running` → `done` / `blocked`. Повторный запуск завершённой или уже
+выполняемой задачи отклоняется (переход `queued→running` атомарный).
+
+`prokop_orchestrate_status` принимает `task_id` и возвращает `status`,
+`session_id`, `cost`, `tokens_input`, `tokens_output`, `result`, `log_path`,
+`last_event` (последняя строка NDJSON-лога) и `tracker` (что записано в трекер).
+С `wait=true` первая же выдача может содержать финальный статус либо
+`timed_out: true` — задача при этом продолжает идти в воркере.
+
+```json
+// prokop_orchestrate
+{"prompt": "перечисли файлы проекта", "project": "D:/OBS_API_Kladez"}
+// → {"ok": true, "task_id": "a1b2c3d4e5f6", "status": "running", "pid": 24680, ...}
+
+// prokop_orchestrate_status
+{"task_id": "a1b2c3d4e5f6"}
+// → {"ok": true, "status": "done", "session_id": "ses_…", "cost": 0.0123,
+//    "tokens_input": 1200, "tokens_output": 340, "result": "…", "last_event": {...}}
+```
+
+Отчётность в трекер задаётся режимом (`PROKOP_TRACKER_MODE`): `file` — строка в
+`tasks.md` под файловой блокировкой, `mcp` — трекер fin-memory
+(`http://127.0.0.1:8771/s/fin-memory`: Accept `application/json, text/event-stream`,
+статусы `active|waiting|done|blocked`, номер задачи возвращает трекер), `off` —
+не писать. `PROKOP_TRACKER_READONLY=1` запрещает любую запись (зеркало только
+для чтения).
 
 ### GUI-автоматизация (`computer_use`)
 

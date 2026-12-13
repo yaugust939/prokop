@@ -7,6 +7,51 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+### Добавлено
+
+- **Оркестратор: MVP W9** (`orchestrator`, `prokop_mcp`, `docs`): кросс-проектная
+  диспетчеризация задач через headless-сессии opencode. `prokop_orchestrate`
+  асинхронен: задача пишется в реестр `orchestrator/tasks.json` (`queued`), промпт —
+  в `orchestrator/prompts/<id>.txt`, поднимается detached-воркер
+  `python -m prokop.orchestrator.worker --task <id>`, ответ — `{task_id, status}`
+  сразу; `prokop_orchestrate_status` отдаёт статус, `session_id`, стоимость, токены,
+  итог и последнюю строку NDJSON-лога. Реестр задач: атомарная запись
+  (`tmp` + `os.replace` + `fsync`) под `_FileLock`, карантин битого файла
+  (`tasks.json.broken-<ts>`) вместо затирания пустым, взятие задачи — атомарный
+  переход `queued→running` (`claim`/`take_next`), повторный запуск завершённой или
+  уже выполняемой задачи отклоняется. Блокировка перестала «сдаваться» на исчезнувшем
+  маркере: ретраит до дедлайна, не теряет fd на POSIX, а при неудаче отдаёт
+  `ACQUIRE_FAILED` вместо записи без сериализации (регресс: 8 процессов × 20 записей →
+  160/160 задач и 160/160 строк трекера).
+- **Трекер-адаптер с режимами** (`orchestrator.reporter`): `PROKOP_TRACKER_MODE` =
+  `off` (трекер не трогаем) / `file` (строка в `tasks.md` под `_FileLock` + `RLock`) /
+  `mcp` (MCP-трекер fin-memory: `Accept: application/json, text/event-stream`, SSE,
+  `Mcp-Session-Id`, `tools/call` `task_add`/`task_update`, статусы
+  `active|waiting|done|blocked`, номер задачи — из ответа `OK: #<id>`).
+  `PROKOP_TRACKER_READONLY=1` запрещает любую запись (зеркало только для чтения);
+  локальный `#id = max+1` — только при явном `allow_local_ids=True`, иначе строку не
+  пишем; глобальный трекер резолвится от профиля (`PROKOP_HOME`/`PROKOP_PROFILE`).
+- **Сбор результата и retry** (`orchestrator.collect`): `--fork` отправляется только
+  вместе с `--session <id>` первой попытки или `--continue` (требование opencode
+  1.19.6), отсутствие бинаря — `OrchestratorError` без значений окружения; разбор
+  NDJSON проверен синтетической фикстурой 1.19.6 (BOM, мусорные строки,
+  `message.updated`, финальный `result` с cost/tokens/durationMs).
+- **Документация**: раздел «Через opencode (MCP)» в `docs/GUIDE.md` —
+  `prokop_orchestrate` и `prokop_orchestrate_status`; строка кросс-проектной
+  диспетчеризации в `docs/PARITY.md`; дельты спеки `orchestrator` (dispatch — async
+  orchestrate и статусы, tracker-reporting — режимы/read-only/tasks.json/worker,
+  registry — фактическая схема 1.19.6 без `session_input`,
+  scheduler-orchestration — target `opencode` через воркер).
+
+### Изменено
+
+- Планировщик (`cron.store`): `JobStore.locked()` больше не выполняет тело без
+  блокировки — при неудаче бросает `LockError` с кодом `ACQUIRE_FAILED`; `_FileLock`
+  на POSIX не удаляет lock-файл (снимает только `flock`), чтобы ожидающий не взял
+  блокировку на уже удалённом inode.
+
 ## [0.2.0] - 2026-12-13
 
 ### Добавлено
