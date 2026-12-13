@@ -1,0 +1,93 @@
+# Спека эксперимента B2 (W10-7). Заполнена ДО прогона: правило вердикта не меняется.
+id: B2
+title: "Профильные субагенты: достаточна ли глубина 2?"
+status: planned            # planned | running | done | decided
+owner: кодер (W10-7)
+date: 2026-12-14
+branch: feat/w10-b2
+base_commit: 0dcb4e8       # main, от которого создана ветка
+
+# Вопрос эксперимента — на него отвечает report.md.
+question: >
+  Достаточна ли глубина делегирования 2 для коротких задач: не теряет ли
+  качество и не вырастает ли время больше чем на 30 % по сравнению с одним
+  агентом без делегирования?
+
+# Замороженный вход: копия + sha256. sha256 канонического JSON совпадает с sha256 файла.
+input:
+  file: work/input/tasks.json
+  source: константа TASKS в run.py
+  sha256: "1efa80e4178e113af471285ca75cdf532102dfb61e28b41728d8fdfd63e8c1c1"
+  tasks:
+    - id: T1
+      kind: арифметика
+      answer: "582"
+      check: целое число из ответа
+    - id: T2
+      kind: извлечение факта
+      answer: "Северный путь"
+      check: нормализованная подстрока (регистр/ё не важны)
+    - id: T3
+      kind: подсчёт
+      answer: "5"
+      check: целое число из ответа
+
+# Варианты — отличаются только глубиной/числом листьев. Все остальные условия равны.
+variants:
+  - name: depth1
+    delegation: none
+    subagents_enabled: false
+    max_depth: 1
+    note: "один агент решает все 3 задачи последовательно"
+  - name: depth2a
+    delegation: "1 лист (T2)"
+    subagents_enabled: true
+    max_depth: 2
+    note: "родитель делегирует T2, T1 и T3 решает сам"
+  - name: depth2b
+    delegation: "2 листа (T1, T3)"
+    subagents_enabled: true
+    max_depth: 2
+    note: "родитель делегирует T1 и T3 двум листьям, T2 решает сам"
+repeats: 2
+# По правилу experiments/README.md: разброс метрики > 20 % → 3–5 повторов.
+repeat_escalation: "если разброс wall_s > 20 %, добавить повторы до 3"
+model: deepseek/deepseek-chat
+delegation_mode: scripted   # скриптовый транспорт родителя вызывает delegate детерминированно
+
+# Метрики: по строке results.jsonl на задачу прогона; медианы — по прогонам.
+metrics:
+  - quality            # доля верных из 3, машинная проверка
+  - wall_s             # весь прогон: родитель + ожидание дерева + доставки
+  - cost               # оценка по тарифу deepseek-chat
+  - tokens_in
+  - tokens_out
+  - iterations         # вызовы цикла: родитель + доставки + дети
+  - subagents_spawned
+  - max_depth
+
+# Правило вердикта объявлено до прогона и не меняется после.
+verdict:
+  by: machine
+  rule: >
+    Глубина 2 достаточна, если quality(depth2b) >= quality(depth1)
+    и wall_s(depth2b) <= 1.3 * wall_s(depth1).
+  on_fail: >
+    Вердикт «глубина 2 не достаточна» с указанием, какое из двух условий нарушено;
+    прогоны и цифры не пересчитываются под желаемый ответ.
+
+checks:
+  - run: >
+      python -c "import json,pathlib; rows=[json.loads(l) for l in
+      pathlib.Path('experiments/2026-12-14_B2-subagenty/results.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()];
+      print(len(rows), sorted({r['variant'] for r in rows}))"
+    expect: ">=6 строк, 3 варианта"
+  - run: 'Select-String experiments/2026-12-14_B2-subagenty/report.md -Pattern "вердикт"'
+    expect: ">=1 совпадение"
+
+budget: { usd: 1.0, minutes: 30 }
+outputs:
+  results: results.jsonl
+  report: report.md
+  logs: logs/            # gitignored
+  work: work/            # gitignored (копия входа, профили прогонов)
