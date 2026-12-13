@@ -1,4 +1,8 @@
-"""Фикстура: ветвление when с ветками then/else и шагом после."""
+"""Фикстура: ветвление when с ветками then/else и шагом после.
+
+Предикат — выражение над ``ctx`` (состояние прогона): ветка ``then`` идёт,
+когда первый шаг завершился успешно.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ def build() -> Graph:
             step("start", "Прочитать вход"),
             when(
                 "choice",
-                "rc == 0",
+                'ctx.status("start") == "done"',
                 then=[
                     step("good", "Разобрать успешный результат"),
                 ],
@@ -24,5 +28,5 @@ def build() -> Graph:
             ),
             step("finish", "Зафиксировать итог"),
         ],
-        description="when: rc == 0 → good, иначе bad → retry",
+        description='when: start done → good, иначе bad → retry',
     )

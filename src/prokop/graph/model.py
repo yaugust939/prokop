@@ -109,10 +109,13 @@ class FanOutOp:
 
 @dataclass(frozen=True)
 class WhenOp:
-    """Ветвление по условию ``pred``: ``then`` или ``else_``."""
+    """Ветвление по условию ``pred``: ``then`` или ``else_``.
+
+    ``pred`` — выражение над ``ctx`` (строка) или функция ``pred(ctx) -> bool``.
+    """
 
     id: str
-    pred: str
+    pred: Any
     then: tuple[Any, ...] = ()
     else_: tuple[Any, ...] = ()
     needs: Needs = ()
@@ -138,12 +141,16 @@ class WaitOp:
 
 @dataclass(frozen=True)
 class LoopOp:
-    """Цикл по телу ``body`` до условия ``until`` или успеха ``until_bash``."""
+    """Цикл по телу ``body`` до условия ``until`` или успеха ``until_bash``.
+
+    ``until`` — выражение над ``ctx`` (строка) или функция ``until(ctx) -> bool``;
+    ``until_bash`` — команда по правилам ``run_command`` (argv без оболочки).
+    """
 
     id: str
     body: tuple[Any, ...] = ()
-    until: str | None = None
-    until_bash: str | None = None
+    until: Any = None
+    until_bash: Any = None
     max_iterations: int = 10
     needs: Needs = ()
 
@@ -220,6 +227,31 @@ def _resolve_scope(nodes: tuple[NodeOp, ...], fallback: tuple[str, ...]) -> tupl
     return tuple(resolved)
 
 
+def _json_safe(value: Any) -> Any:
+    """Значение для канонического JSON: функции — отпечатком кода.
+
+    Предикат ``when``/``loop`` может быть функцией; в структурном хеше он
+    представляется байткодом и константами, поэтому две разные лямбды дают
+    разные хеши, а одинаковые — один и тот же.
+    """
+    if isinstance(value, _AutoNeeds):
+        return "<auto>"
+    if callable(value):
+        code = getattr(value, "__code__", None)
+        fingerprint: dict[str, Any] = {"callable": getattr(value, "__qualname__", repr(value))}
+        if code is not None:
+            fingerprint["code"] = code.co_code.hex()
+            fingerprint["consts"] = [repr(item) for item in code.co_consts]
+        return fingerprint
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    return repr(value)
+
+
 @dataclass(frozen=True)
 class Graph:
     """Готовый граф: имя, узлы, лимит шагов и необязательное описание."""
@@ -238,7 +270,7 @@ class Graph:
         payload = {
             "name": self.name,
             "max_steps": self.max_steps,
-            "nodes": [asdict(op) for op in self.nodes],
+            "nodes": [_json_safe(asdict(op)) for op in self.nodes],
         }
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

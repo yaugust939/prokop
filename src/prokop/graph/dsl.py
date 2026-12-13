@@ -113,15 +113,17 @@ def fan_out(
 
 def when(
     name: str,
-    pred: str,
+    pred: Any,
     *,
     then: Iterable[Any] = (),
     else_: Iterable[Any] = (),
     needs: Iterable[str] | None = None,
 ) -> WhenOp:
-    """Ветвление по условию ``pred``: узлы ``then`` или узлы ``else_``."""
-    if not isinstance(pred, str) or not pred.strip():
-        raise ValueError(f"when «{name}»: pred должен быть непустой строкой, получено {pred!r}")
+    """Ветвление по условию ``pred``: выражение над ``ctx`` или функция ``pred(ctx)``."""
+    if not (callable(pred) or (isinstance(pred, str) and pred.strip())):
+        raise ValueError(
+            f"when «{name}»: pred должен быть непустой строкой или функцией, получено {pred!r}"
+        )
     return WhenOp(
         id=name,
         pred=pred,
