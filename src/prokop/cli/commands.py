@@ -61,6 +61,9 @@ from prokop.skills.curator import Curator
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.store.search import ensure_fts, search_sessions
 from prokop.store.sessions import LEGACY_DB_FILENAME, SessionStore
+from prokop.subagents.pump import deliver_pending, deliver_waiting
+from prokop.subagents.runtime import SessionRuntime
+from prokop.subagents.tool import DELEGATION_TOOL_NAME, bind_engine, reset_engine
 from prokop.tools.registry import ToolRegistry
 from prokop.tools.toolsets import build_toolbelt, restrict_registry
 from prokop.transport.http_transport import ChatCompletionsTransport
@@ -127,6 +130,9 @@ class Context:
     pricing_provider: Optional[Callable[[], Any]] = None
     #: Бюджеты хода от обвязки доступа: фабрика вызывается на каждый ход.
     budget_provider: Optional[Callable[[], Any]] = None
+    #: Фабрика транспорта ребёнка-субагента (тесты/обвязка); ``None`` — штатный
+    #: HTTP-транспорт из конфигурации модели.
+    subagents_transport_factory: Optional[Callable[..., Any]] = None
 
 
 def make_context(
@@ -225,6 +231,50 @@ def build_turn_tools(config: Config) -> tuple[Optional[ToolRegistry], list[dict[
         return None, []
 
 
+def _subagents_enabled(config: Config) -> bool:
+    """Включено ли делегирование в профиле (по умолчанию выключено)."""
+    section = getattr(config, "subagents", None)
+    return bool(section is not None and getattr(section, "enabled", False))
+
+
+def build_session_runtime(
+    ctx: Context,
+    config: Config,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+    *,
+    cost_per_1k_in: float = 0.0,
+    cost_per_1k_out: float = 0.0,
+) -> Optional[SessionRuntime]:
+    """Сессионный runtime делегирования; ``None`` — делегирование выключено."""
+    if not _subagents_enabled(config):
+        return None
+    return SessionRuntime(
+        config,
+        profile=profile,
+        api_key=api_key,
+        parent_model=model_name,
+        cost_per_1k_in=cost_per_1k_in,
+        cost_per_1k_out=cost_per_1k_out,
+        transport_factory=ctx.subagents_transport_factory,
+    )
+
+
+def _delegation_last(schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Поставить схему ``delegate`` в конец списка (порядок стабилен)."""
+    rest: list[dict[str, Any]] = []
+    delegation: list[dict[str, Any]] = []
+    for schema in schemas:
+        function = schema.get("function") if isinstance(schema, dict) else None
+        name = (function or {}).get("name") if isinstance(function, dict) else None
+        if name == DELEGATION_TOOL_NAME:
+            delegation.append(schema)
+        else:
+            rest.append(schema)
+    return [*rest, *delegation]
+
+
 def _bind_skills_root(home: Path) -> Any:
     """Привязать корень навыков к контексту хода (fallback в инструменте — home_dir)."""
     try:
@@ -299,12 +349,18 @@ async def run_turn_once(
     callbacks: Any = None,
     budgets: Any = None,
     pricing: Any = None,
+    runtime: Optional[SessionRuntime] = None,
 ) -> Any:
     """Один ход через транспорт ядра с памятью и инструментами профиля.
 
     ``budgets`` (``Budgets``) и ``pricing`` (объект с ``input_per_1k``/
     ``output_per_1k``) приходят из обвязки доступа. Ядро само тарифов не
     знает: без ``pricing`` себестоимость хода считается нулевой.
+
+    ``runtime`` (``SessionRuntime``) — живой контур делегирования сессии.
+    Если он не передан, а ``subagents.enabled`` включён, runtime создаётся на
+    этот ход и возвращается через ``result.session_runtime``; движок
+    привязывается к контексту только на время ``turn.run``.
     """
     config = ctx.config_loader(ctx.home)
 
@@ -351,6 +407,27 @@ async def run_turn_once(
             cost_per_1k_out = float(pricing.output_per_1k)
         else:
             cost_per_1k_in = cost_per_1k_out = 0.0
+        # Runtime делегирования: сессионный (передан) или на один ход.
+        if runtime is None:
+            runtime = build_session_runtime(
+                ctx,
+                config,
+                profile,
+                api_key,
+                model_name,
+                cost_per_1k_in=cost_per_1k_in,
+                cost_per_1k_out=cost_per_1k_out,
+            )
+        else:
+            runtime.update_credentials(
+                profile=profile, api_key=api_key, parent_model=model_name
+            )
+            runtime.cost_per_1k_in = cost_per_1k_in
+            runtime.cost_per_1k_out = cost_per_1k_out
+        if runtime is not None:
+            # Схема делегирования — последней: порядок стабилен для кэша.
+            schemas = _delegation_last(schemas)
+            runtime.set_parent_context(schemas, registry)
         turn_kwargs: dict[str, Any] = {
             "transport": transport,
             "model": model_name,
@@ -370,7 +447,18 @@ async def run_turn_once(
         if budgets is not None:
             turn_kwargs["budgets"] = budgets
         turn = ctx.turn_factory(**turn_kwargs)
-        result = await turn.run(prompt)
+        token = bind_engine(runtime.engine) if runtime is not None else None
+        try:
+            result = await turn.run(prompt)
+        finally:
+            reset_engine(token)
+        if runtime is not None:
+            # Самодостаточный снимок для вызывающего и отчёта `--json`.
+            try:
+                result.session_runtime = runtime
+                result.subagents_usage = runtime.snapshot()
+            except AttributeError:  # результат-заглушка без __dict__
+                pass
         collect_learning_candidates(ctx, config, result)
         return result
     finally:
@@ -1324,29 +1412,62 @@ def turn(
     provider: Optional[str] = None,
     model: Optional[str] = None,
 ) -> Result:
-    """Один ход агента через модель из конфигурации профиля."""
+    """Один ход агента через модель из конфигурации профиля.
+
+    При включённом делегировании после ответа ждёт дерево не дольше
+    ``tree_wall_seconds`` и доставляет не больше ``delivery_max_turns`` ходов со
+    сводками, затем отменяет оставшихся детей (``STOPPED``) — без сирот.
+    """
+    return asyncio.run(_turn_async(ctx, prompt, provider=provider, model=model))
+
+
+async def _turn_async(
+    ctx: Context,
+    prompt: str,
+    *,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Result:
+    """Тело одноразового хода: ход, доставка дерева, отчёт."""
     profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
-    result = asyncio.run(run_turn_once(ctx, profile, api_key, model_name, prompt))
+    result = await run_turn_once(ctx, profile, api_key, model_name, prompt)
+    runtime = getattr(result, "session_runtime", None)
+    delivered: list[Any] = []
+    if runtime is not None:
+        history = list(getattr(result, "messages", None) or [])
+        try:
+            delivered = await _deliver_tree(
+                ctx, runtime, profile, api_key, model_name, history
+            )
+        finally:
+            await runtime.aclose()
     _record_turn_usage(ctx, model_name, result)
     if result.failed:
         raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
 
     text = result.final_response or ""
+    for item in reversed(delivered):
+        if not getattr(item, "failed", False) and getattr(item, "final_response", None):
+            text = item.final_response
+            break
     config = ctx.config_loader(ctx.home)
     learning = getattr(config, "learning", None)
     learning_enabled = bool(learning is not None and learning.enabled)
+    usage: dict[str, Any] = {
+        "iterations": result.api_calls,
+        "tokens_in": getattr(result, "tokens_in", 0),
+        "tokens_out": getattr(result, "tokens_out", 0),
+        "tool_calls": getattr(result, "tool_calls", 0),
+        "wall_s": getattr(result, "wall_s", 0.0),
+    }
+    if runtime is not None:
+        usage["subagents"] = runtime.snapshot()
     data = {
         "response": text,
         "model": model_name,
         "provider": profile.name,
         "api_calls": result.api_calls,
-        "usage": {
-            "iterations": result.api_calls,
-            "tokens_in": getattr(result, "tokens_in", 0),
-            "tokens_out": getattr(result, "tokens_out", 0),
-            "tool_calls": getattr(result, "tool_calls", 0),
-            "wall_s": getattr(result, "wall_s", 0.0),
-        },
+        "usage": usage,
         "learning": {
             "enabled": learning_enabled,
             "max_candidates_per_day": int(learning.max_candidates_per_day)
@@ -1355,7 +1476,40 @@ def turn(
             "candidates_today": candidates_today(ctx.home) if learning_enabled else 0,
         },
     }
+    if runtime is not None:
+        data["delivered"] = len(delivered)
     return Result(data=data, text=text)
+
+
+async def _deliver_tree(
+    ctx: Context,
+    runtime: SessionRuntime,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+    history: list[Any],
+) -> list[Any]:
+    """Дождаться дерева в рамках бюджетов сессии и доставить сводки."""
+
+    async def run_turn(prompt: str, hist: list[Any]) -> Any:
+        return await run_turn_once(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            prompt,
+            history=hist,
+            runtime=runtime,
+        )
+
+    section = runtime.subagents
+    return await deliver_waiting(
+        runtime,
+        run_turn,
+        history,
+        limit=getattr(section, "delivery_max_turns", 0),
+        timeout=getattr(section, "tree_wall_seconds", None),
+    )
 
 
 def _is_tty(stream: TextIO) -> bool:
@@ -1386,25 +1540,99 @@ def chat(
 ) -> Result:
     """Линейный цикл «запрос → ход → ответ» в рамках одной сессии."""
     profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
+    return asyncio.run(_chat_async(ctx, profile, api_key, model_name))
 
+
+async def _chat_async(
+    ctx: Context,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+) -> Result:
+    """Сессия чата: один событийный цикл на всю сессию.
+
+    Движок, дерево и очередь завершений создаются один раз и живут между
+    ходами; готовые сводки субагентов доставляются отдельными ходами сразу
+    после ответа, пока сессия свободна. Чтение строки — в рабочем потоке,
+    чтобы цикл не блокировался.
+    """
+    config = ctx.config_loader(ctx.home)
+    runtime = build_session_runtime(ctx, config, profile, api_key, model_name)
     history: Optional[list[Any]] = None
     turns = 0
-    while True:
-        line = _read_line(ctx)
-        if line is None:
-            break
-        text = line.strip()
-        if not text:
-            continue
-        if text.lower() in _EXIT_WORDS:
-            break
-        result = asyncio.run(
-            run_turn_once(ctx, profile, api_key, model_name, text, history=history)
-        )
-        if result.failed:
-            raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
-        history = result.messages
-        turns += 1
-        print(result.final_response or "", file=ctx.stdout, flush=True)
+    delivered_total = 0
+    try:
+        while True:
+            line = await asyncio.to_thread(_read_line, ctx)
+            if line is None:
+                break
+            text = line.strip()
+            if not text:
+                continue
+            if text.lower() in _EXIT_WORDS:
+                break
+            result = await run_turn_once(
+                ctx,
+                profile,
+                api_key,
+                model_name,
+                text,
+                history=history,
+                runtime=runtime,
+            )
+            if result.failed:
+                raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
+            history = list(result.messages or [])
+            turns += 1
+            print(result.final_response or "", file=ctx.stdout, flush=True)
+            if runtime is not None:
+                delivered = await _deliver_pending_turns(
+                    ctx, runtime, profile, api_key, model_name, history
+                )
+                delivered_total += len(delivered)
+                for item in delivered:
+                    if getattr(item, "failed", False):
+                        print(
+                            f"ошибка доставки: {item.error or 'сводка не доставлена'}",
+                            file=ctx.stdout,
+                            flush=True,
+                        )
+                    elif getattr(item, "final_response", None):
+                        print(item.final_response, file=ctx.stdout, flush=True)
+    finally:
+        if runtime is not None:
+            await runtime.aclose()
 
-    return Result(data={"turns": turns, "model": model_name}, text="")
+    return Result(
+        data={"turns": turns, "delivered": delivered_total, "model": model_name},
+        text="",
+    )
+
+
+async def _deliver_pending_turns(
+    ctx: Context,
+    runtime: SessionRuntime,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+    history: list[Any],
+) -> list[Any]:
+    """Доставить готовые сводки ходами, пока сессия свободна."""
+
+    async def run_turn(prompt: str, hist: list[Any]) -> Any:
+        return await run_turn_once(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            prompt,
+            history=hist,
+            runtime=runtime,
+        )
+
+    return await deliver_pending(
+        runtime,
+        run_turn,
+        history,
+        getattr(runtime.subagents, "delivery_max_turns", 0),
+    )

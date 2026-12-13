@@ -29,6 +29,7 @@ TOOL_REGISTRARS = (
     ("prokop.checkpoints.tool", "register_tools"),
     ("prokop.skills.tools", "register_tools"),
     ("prokop.tools.command", "register_tools"),
+    ("prokop.subagents.tool", "register_tools"),
 )
 
 
@@ -93,6 +94,15 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         name="checkpoints",
         description="Снимки состояния и откат.",
         tools=["checkpoint"],
+    ),
+    #: Делегирование подзадач субагентам. Набор включается только при
+    #: ``subagents.enabled: true``; capability нужна обвязке доступа, чтобы
+    #: отличать право делегировать от простого наличия инструмента.
+    "subagents": Toolset(
+        name="subagents",
+        description="Делегирование подзадач субагентам.",
+        tools=["delegate"],
+        capabilities=("delegation",),
     ),
 }
 
@@ -257,9 +267,11 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
     """Собрать реестр и схемы инструментов по конфигурации профиля.
 
     Наборы берутся из ``toolsets.enabled`` (пусто → ``core``), отключённые
-    вычитаются существующим механизмом. Схемы возвращаются упорядоченно и
-    только для доступных инструментов. Схемы инструментов памяти добавляет
-    вызывающий: они живут в менеджере памяти, а не в реестре.
+    вычитаются существующим механизмом. Набор ``subagents`` добавляется в конец
+    только при ``subagents.enabled: true`` — по умолчанию ``delegate`` нет.
+    Схемы возвращаются упорядоченно и только для доступных инструментов. Схемы
+    инструментов памяти добавляет вызывающий: они живут в менеджере памяти, а не
+    в реестре.
     """
     reg = discover_tools()
     requested = _as_names(config.toolsets.enabled)
@@ -271,6 +283,11 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
             "Ошибка конфигурации: наборы %r не найдены; используется core", requested
         )
         enabled = list(DEFAULT_ENABLED)
+    # Делегирование включается флагом ``subagents.enabled`` и добавляется в
+    # конец списка наборов: схема ``delegate`` стабильно последняя.
+    subagents = getattr(config, "subagents", None)
+    if bool(getattr(subagents, "enabled", False)) and "subagents" not in enabled:
+        enabled = [*enabled, "subagents"]
     disabled = _as_names(config.toolsets.disabled)
     schemas = get_tool_definitions(enabled, disabled, registry=reg)
     return reg, schemas

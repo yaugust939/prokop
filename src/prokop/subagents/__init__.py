@@ -45,6 +45,7 @@ from prokop.subagents.model import (
     TreeBudget,
     new_subagent_id,
 )
+from prokop.subagents.pump import deliver_pending, deliver_waiting, format_completion
 from prokop.subagents.queue import CompletionQueue
 from prokop.subagents.registry import RegistrySaturatedError, SubagentRegistry
 from prokop.subagents.roles import (
@@ -55,11 +56,17 @@ from prokop.subagents.roles import (
     resolve_role,
     validate_depth,
 )
+from prokop.subagents.runtime import USAGE_KEYS, CountingTransport, SessionRuntime
 from prokop.subagents.tool import (
     DELEGATION_TOOL_NAME,
+    DELEGATION_TOOLSET,
+    bind_engine,
     build_delegation_handler,
+    current_engine,
     delegation_tool_schema,
     make_delegation_tool,
+    register_tools,
+    reset_engine,
 )
 from prokop.subagents.tree import (
     TREE_EXHAUSTED_MESSAGE,
@@ -98,6 +105,9 @@ __all__ = [
     "SubagentStatus",
     "TreeBudget",
     "new_subagent_id",
+    "deliver_pending",
+    "deliver_waiting",
+    "format_completion",
     "CompletionQueue",
     "RegistrySaturatedError",
     "SubagentRegistry",
@@ -107,10 +117,18 @@ __all__ = [
     "normalize_max_depth",
     "resolve_role",
     "validate_depth",
+    "USAGE_KEYS",
+    "CountingTransport",
+    "SessionRuntime",
     "DELEGATION_TOOL_NAME",
+    "DELEGATION_TOOLSET",
+    "bind_engine",
     "build_delegation_handler",
+    "current_engine",
     "delegation_tool_schema",
     "make_delegation_tool",
+    "register_tools",
+    "reset_engine",
     "TREE_EXHAUSTED_MESSAGE",
     "DelegationTree",
     "TreeBoundBudget",

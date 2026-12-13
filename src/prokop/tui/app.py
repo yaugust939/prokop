@@ -18,11 +18,13 @@ from prokop.cli.commands import (
     EXIT_USAGE,
     CliError,
     Context,
+    build_session_runtime,
     resolve_credentials,
     run_turn_once,
 )
 from prokop.loop.streaming import StreamCallbacks
 from prokop.store.sessions import SessionStore
+from prokop.subagents.pump import deliver_pending
 from prokop.tui.state import (
     ACTION_HANDLED,
     ACTION_PROMPT,
@@ -134,11 +136,31 @@ def _loop(
     *,
     read_line: Any = None,
 ) -> None:
-    """Цикл интерфейса: ввод → разбор → ход → вывод.
+    """Цикл интерфейса: один событийный цикл на всю сессию.
 
-    ``read_line`` принимает состояние и возвращает строку; конец ввода —
-    исключение ``EOFError``. Параметр нужен тестам: цикл проверяется без
-    терминала и без `prompt_toolkit`.
+    Обёртка для совместимости: запускает :func:`_loop_async` через
+    ``asyncio.run`` один раз. ``read_line`` принимает состояние и возвращает
+    строку; конец ввода — исключение ``EOFError``. Параметр нужен тестам: цикл
+    проверяется без терминала и без `prompt_toolkit`.
+    """
+    asyncio.run(
+        _loop_async(ctx, profile, api_key, model_name, read_line=read_line)
+    )
+
+
+async def _loop_async(
+    ctx: Context,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+    *,
+    read_line: Any = None,
+) -> None:
+    """Тело TUI-цикла: ввод в рабочем потоке, ход и доставка — в одном цикле.
+
+    Движок, дерево и очередь делегирования создаются один раз на сессию и не
+    пересоздаются на ход; готовые сводки субагентов доставляются отдельными
+    ходами после ответа.
     """
     reader = read_line if read_line is not None else _prompt_toolkit_reader()
 
@@ -153,10 +175,15 @@ def _loop(
     current_key = api_key
     current_model = model_name
 
+    config = ctx.config_loader(ctx.home)
+    runtime = build_session_runtime(
+        ctx, config, current_profile, current_key, current_model
+    )
+
     try:
         while True:
             try:
-                line = reader(state)
+                line = await asyncio.to_thread(reader, state)
             except (EOFError, KeyboardInterrupt):
                 break
 
@@ -178,6 +205,12 @@ def _loop(
                         current_profile, current_key, current_model = resolve_credentials(
                             ctx, provider=state.provider, model=state.model
                         )
+                        if runtime is not None:
+                            runtime.update_credentials(
+                                profile=current_profile,
+                                api_key=current_key,
+                                parent_model=current_model,
+                            )
                     except CliError as exc:
                         _print(ctx, f"ошибка: {exc}")
                         state.provider = current_profile.name
@@ -197,16 +230,15 @@ def _loop(
                 streamed.append(delta)
                 _stream(ctx, delta)
 
-            result = asyncio.run(
-                run_turn_once(
-                    ctx,
-                    current_profile,
-                    current_key,
-                    current_model,
-                    outcome.text,
-                    history=state.history,
-                    callbacks=StreamCallbacks(on_text=on_text),
-                )
+            result = await run_turn_once(
+                ctx,
+                current_profile,
+                current_key,
+                current_model,
+                outcome.text,
+                history=state.history,
+                callbacks=StreamCallbacks(on_text=on_text),
+                runtime=runtime,
             )
 
             if result.failed:
@@ -223,8 +255,48 @@ def _loop(
                 state.turns += 1
 
             state.history = list(result.messages or [])
+            if runtime is not None:
+                await _deliver_ready(ctx, runtime, current_profile, current_key, current_model, state)
     finally:
+        if runtime is not None:
+            await runtime.aclose()
         store.close()
+
+
+async def _deliver_ready(
+    ctx: Context,
+    runtime: Any,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+    state: TuiState,
+) -> None:
+    """Доставить готовые сводки субагентов отдельными ходами."""
+
+    async def run_turn(prompt: str, hist: list[Any]) -> Any:
+        return await run_turn_once(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            prompt,
+            history=hist,
+            runtime=runtime,
+        )
+
+    delivered = await deliver_pending(
+        runtime,
+        run_turn,
+        state.history,
+        getattr(runtime.subagents, "delivery_max_turns", 0),
+    )
+    for item in delivered:
+        if getattr(item, "failed", False):
+            _print(ctx, f"\nошибка доставки: {item.error or 'сводка не доставлена'}")
+            continue
+        text = getattr(item, "final_response", "") or ""
+        if text:
+            _print(ctx, text)
 
 
 def _stream(ctx: Context, delta: str) -> None:
