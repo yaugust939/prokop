@@ -120,7 +120,7 @@ disclosure, компрессия контекста и FTS-индекс **нап
 |---|---|---|---|
 | W1 | M-1: включить память, навыки и инструменты в ход (`prokop-memory-learning-mvp`) | **сделано 25.11**: 660 passed (было 549), коммит `fc16239` (docs — `d8c7cee`) | **P0** |
 | W2 | M-2: индекс памяти SQLite+FTS5, гибридный recall, дедуп/TTL/полное забывание | открыта | P1 |
-| W3 | M-3: Learning Loop — nudge, кандидаты в навыки, куратор по метрикам (не mtime) | открыта | P1 |
+| W3 | M-3: Learning Loop — nudge, кандидаты в навыки, куратор по метрикам (не mtime) | **сделано 13.12**: сигналы/nudge, кандидаты+`promote`, метрики и куратор, стык SERV_PRACTICA; 913 passed; change `prokop-memory-learning-mvp` в архиве | P1 |
 | W4 | Подключить `compress_context` и инкрементальный `index_message` (написаны, не вызваны) | открыта | P1 |
 | W5 | Security: командная политика привязана к незарегистрированному `run_command` — зарегистрировать и покрыть тестом | открыта | P1 |
 | W6 | После MVP: Docker (opt-in)/SSH backends, gateway RU (VK/MAX/Telegram), model router, Task Engine, голос (форк) | очередь | P2 |

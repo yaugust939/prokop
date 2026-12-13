@@ -51,16 +51,16 @@
 
 ## 3. M-3. Learning Loop: nudge, кандидаты, куратор по метрикам (≤ 5 дней)
 
-- [ ] 3.1 `learning/signals.py` + `learning/nudge.py`: nudge tool-сообщением в конце хода
+- [x] 3.1 `learning/signals.py` + `learning/nudge.py`: nudge tool-сообщением в конце хода
       (не правка промпта), вычищается скраббером, `learning.enabled` — выключатель, ошибки
       глотаются. Тесты: новый `tests/test_learning.py`, `tests/test_loop.py`.
-- [ ] 3.2 `learning/candidate.py`: кандидат в навык по эвристикам сложности; публикация только
+- [x] 3.2 `learning/candidate.py`: кандидат в навык по эвристикам сложности; публикация только
       `prokop skills promote <id>`; в `<профиль>/skills/` до `promote` пусто; `promote`
       инкрементирует generation индекса. CLI `skills candidates [--json]` / `skills promote`.
-- [ ] 3.3 `skills/curator.py` + `skills/model.py`: счётчики `use_count`/`patch_count`/`last_used`
+- [x] 3.3 `skills/curator.py` + `skills/model.py`: счётчики `use_count`/`patch_count`/`last_used`
       инкрементируются; устаревание по метрикам, mtime — fallback; `pinned`/`builtin`/`hub`
       не трогаются; навыки без счётчиков (legacy) — 0 архивов. Тест: `tests/test_skills.py`.
-- [ ] 3.4 Спеки `skills`/`agent-loop`/`cli` синхронизировать; `CHANGELOG.md`; change в `archive/`.
+- [x] 3.4 Спеки `skills`/`agent-loop`/`cli` синхронизировать; `CHANGELOG.md`; change в `archive/`.
 
 **Приёмка M-3:** 1 кандидат и 0 автопубликаций на фикстуру; overhead финализации ≤ 20 мс;
 `sha256` промпта стабилен; полный прогон зелёный.

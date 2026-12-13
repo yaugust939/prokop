@@ -42,7 +42,7 @@ M-1 этапа `prokop-memory-learning-mvp`: ход подключает пам�
 - **WHEN** выполняется `prokop doctor` и в профиле есть файл памяти
 - **THEN** в отчёте указаны провайдер, путь и размер файла памяти
 
-### Requirement: Забывание памяти из командной строки
+### Requirement: Подкоманда `memory`
 
 `prokop memory forget <ключ>` SHALL удалять факты с ключом и дайджесты, содержащие
 то же слово (сравнение по основе, `ё`/`е` не различаются), а
@@ -75,6 +75,8 @@ JSONL, индекс памяти, полнотекстовые индексы с
 - **WHEN** выполнено `prokop memory forget` без ключа и без `--all`
 - **THEN** выводится ошибка использования, код возврата `1`, данные не меняются
 
+## ADDED Requirements
+
 ### Requirement: Проверка базы и памяти в doctor
 
 Проверка окружения (`doctor`) MUST показывать базу состояния профиля — путь
@@ -99,3 +101,70 @@ JSONL, индекс памяти, полнотекстовые индексы с
 - **WHEN** в профиле есть `memory.db`
 - **THEN** в отчёте указаны размер индекса, число записей, `schema_version` и режим `index`
 
+### Requirement: Кандидаты, публикация и куратор навыков в CLI
+
+CLI SHALL предоставлять подкоманды `skills candidates [--json]`,
+`skills promote <id> [--json]` и `skills curate [--apply] [--json]`. Команды
+MUST быть локальными и MUST NOT требовать ключа модели. `candidates` MUST
+показывать кандидатов (вид, имя, статус, `seen_count`, сигналы, источник) и MUST
+поддерживать `--import-practices` и `--path` для переноса карточек SERV_PRACTICA
+(источник читается только на чтение). `promote` MUST публиковать кандидата и
+выводить имя навыка, путь и `generation`; отсутствие кандидата или занятое имя
+MUST давать код `1` без изменения файлов. `curate` MUST по умолчанию работать в
+режиме dry-run и MUST архивировать навыки только с флагом `--apply`; `--json`
+MUST содержать `applied`, `count`, `stale`, `archived`.
+
+#### Scenario: Кандидаты из хода
+
+- **WHEN** выполнен `prokop skills candidates --json`
+- **THEN** вывод содержит кандидатов профиля, их вид и источник; код возврата `0`
+
+#### Scenario: Импорт практик
+
+- **WHEN** выполнен `prokop skills candidates --import-practices --path <корень PRACTICA>`
+- **THEN** карточки `validated`/`validating` с evidence становятся кандидатами, а `<профиль>/skills/` остаётся без навыков
+
+#### Scenario: Публикация
+
+- **WHEN** выполнен `prokop skills promote <id> --json`
+- **THEN** выводится путь навыка и `generation`, файл `SKILL.md` существует
+
+#### Scenario: Неизвестный кандидат
+
+- **WHEN** выполнен `prokop skills promote` с несуществующим идентификатором
+- **THEN** код возврата `1`, файлы не меняются
+
+#### Scenario: Куратор dry-run
+
+- **WHEN** выполнен `prokop skills curate` без `--apply`
+- **THEN** вывод перечисляет кандидатов на архив, а `.archive/` не создаётся
+
+#### Scenario: Куратор с применением
+
+- **WHEN** выполнен `prokop skills curate --apply`
+- **THEN** устаревшие навыки агента перемещены в `.archive/`, `archived` содержит их имена
+
+### Requirement: Настройка learning loop
+
+Конфигурация профиля SHALL поддерживать секцию `learning` с ключами `enabled`
+(по умолчанию `true`), `max_candidates_per_day` (по умолчанию `3`) и
+`practices_dir` (каталог PRACTICA, по умолчанию не задан). При
+`learning.enabled: false` nudge и сбор кандидатов MUST NOT выполняться, а
+команда хода MUST NOT писать в `<профиль>/learning/`. `--json` команды `turn`
+MUST содержать блок `learning` с `enabled`, `max_candidates_per_day` и
+`candidates_today`.
+
+#### Scenario: Learning включён по умолчанию
+
+- **WHEN** в профиле нет секции `learning`
+- **THEN** `turn --json` показывает `learning.enabled: true` и лимит `3`
+
+#### Scenario: Выключение одной строкой
+
+- **WHEN** в конфигурации указано `learning.enabled: false`
+- **THEN** кандидаты не собираются, `<профиль>/learning/` не создаётся
+
+#### Scenario: Лимит из конфигурации
+
+- **WHEN** задано `learning.max_candidates_per_day: 1`
+- **THEN** за сутки создаётся не больше одного кандидата
