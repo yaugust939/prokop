@@ -10,6 +10,12 @@
 бюджета дерева порождение отклоняется с ``ok: false`` и текстом
 «бюджет дерева исчерпан». Логика глубины, ролей, потолка детей, реестра, очереди
 завершений и параллельного исполнения пакета реализована автономно.
+
+Верификация сводки (``subagents.verify = "reviewer"``) выполняется после
+статуса ребёнка и до постановки сводки в очередь завершений: отдельный
+``leaf``-ребёнок без инструментов получает вердикт в границах бюджета дерева.
+Отказ не меняет статус и не блокирует доставку — результат лишь получает поля
+``verified``/``verify_issues``/``verify_correction``.
 """
 
 from __future__ import annotations
@@ -31,6 +37,15 @@ from prokop.subagents.queue import CompletionQueue
 from prokop.subagents.registry import RegistrySaturatedError, SubagentRegistry
 from prokop.subagents.roles import Role, RoleError, resolve_role, validate_depth
 from prokop.subagents.tree import DelegationTree, TreeExhaustedError
+from prokop.subagents.verify import (
+    VERIFY_OFF,
+    VERIFY_PURPOSE,
+    VERIFY_REVIEWER,
+    build_reviewer_spec,
+    deterministic_precheck,
+    normalize_verify_mode,
+    parse_verdict,
+)
 
 #: Колбэк порождения ребёнка (совместимость): (цель, контекст, роль) -> результат.
 SpawnFn = Callable[[str, str, str], Awaitable[SubagentResult]]
@@ -69,6 +84,18 @@ class DelegationEngine:
         self.completions = CompletionQueue()
         self._tasks: dict[str, asyncio.Task] = {}
         self._tasks_lock = threading.Lock()
+        #: Счётчики верификации сводок (режим ``reviewer`` в этом движке).
+        self._verify_stats: dict[str, Any] = {
+            "mode": normalize_verify_mode(getattr(self.config, "verify", VERIFY_OFF)),
+            "spawned": 0,
+            "api_calls": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost": 0.0,
+            "ok": 0,
+            "rejected": 0,
+            "skipped": 0,
+        }
 
     # --- публичное API ------------------------------------------------------
 
@@ -140,6 +167,17 @@ class DelegationEngine:
         if not subagent_id:
             return False
         return self.registry.steer(subagent_id, text)
+
+    def verify_stats(self) -> dict[str, Any]:
+        """Счётчики верификации сводок (режимы ``reviewer`` этого движка).
+
+        ``mode`` — режим из секции; ``spawned``/``api_calls``/``tokens_*``/
+        ``cost`` — расход проверяющих; ``ok``/``rejected`` — исходы вердиктов;
+        ``skipped`` — проверка не запускалась (предфильтр, бюджет, нет
+        вердикта). Токены и стоимость берутся из результата проверяющего,
+        если транспорт их отдал.
+        """
+        return dict(self._verify_stats)
 
     # --- порождение ------------------------------------------------------------
 
@@ -289,6 +327,94 @@ class DelegationEngine:
         # где совпадают запись реестра и готовый результат.
         result.subagent_id = record.id
         self.registry.remove(record.id)
+        # Проверка сводки — после статуса и до ``completions.put``: отказ не
+        # меняет статус, не блокирует доставку и лишь дополняет результат.
+        return await self._verify_result(goal, context, result)
+
+    async def _verify_result(
+        self, goal: str, context: str, result: SubagentResult
+    ) -> SubagentResult:
+        """Вынести вердикт проверяющего ребёнка (режим ``reviewer``).
+
+        Проверяющий — отдельный ``leaf``-ребёнок без инструментов на той же
+        глубине, что и проверяемый, и без собственной верификации
+        (``verify = "off"``), поэтому рекурсии нет. Проверка идёт в границах
+        общего бюджета дерева; если резерв не дали, бюджет исчерпан,
+        предфильтр не пропустил или вердикт не разобрался — ``verified = None``
+        без падения и без изменения текста сводки.
+        """
+        mode = normalize_verify_mode(getattr(self.config, "verify", VERIFY_OFF))
+        if mode != VERIFY_REVIEWER or result.verified is not None:
+            return result
+        if deterministic_precheck(result) is not None:
+            self._verify_stats["skipped"] += 1
+            return result
+        if self.spawn_child is None:
+            self._verify_stats["skipped"] += 1
+            return result
+        budget = self.tree.reserve_child(
+            child_limit=self.config.child_iteration_budget
+        )
+        if budget is None:
+            self._verify_stats["skipped"] += 1
+            return result
+        reviewer = build_reviewer_spec(
+            goal,
+            context,
+            result.summary,
+            depth=self.depth + 1,
+            model=getattr(self.config, "verify_model", None),
+        )
+        spec = ChildSpec(
+            goal=reviewer.goal,
+            context=reviewer.context,
+            role=reviewer.role,
+            depth=reviewer.depth,
+            config=self.config,
+            tree=self.tree,
+            model=reviewer.model,
+            iteration_budget=budget,
+            verify=VERIFY_OFF,
+            purpose=VERIFY_PURPOSE,
+            allow_tools=False,
+        )
+        self._verify_stats["spawned"] += 1
+        try:
+            verifier = await self.spawn_child(spec)
+        except Exception:  # noqa: BLE001 — сбой проверки не роняет доставку
+            self._verify_stats["skipped"] += 1
+            return result
+        self._verify_stats["api_calls"] += max(
+            0, int(getattr(verifier, "api_calls", 0) or 0)
+        )
+        self._verify_stats["tokens_in"] += max(
+            0, int(getattr(verifier, "tokens_in", 0) or 0)
+        )
+        self._verify_stats["tokens_out"] += max(
+            0, int(getattr(verifier, "tokens_out", 0) or 0)
+        )
+        try:
+            self._verify_stats["cost"] += max(
+                0.0, float(getattr(verifier, "cost", 0.0) or 0.0)
+            )
+        except (TypeError, ValueError):
+            pass
+        status = str(getattr(verifier, "status", "") or "")
+        if status != SubagentStatus.DONE.value:
+            self._verify_stats["skipped"] += 1
+            return result
+        verdict = parse_verdict(str(getattr(verifier, "summary", "") or ""))
+        if verdict is None:
+            self._verify_stats["skipped"] += 1
+            return result
+        result.verified = bool(verdict.ok)
+        result.verify_mode = VERIFY_REVIEWER
+        result.verify_issues = list(verdict.issues)
+        result.verify_correction = "" if verdict.ok else (verdict.corrected or "")
+        if verdict.ok:
+            self._verify_stats["ok"] += 1
+        else:
+            self._verify_stats["rejected"] += 1
         return result
 
     async def _deliver(self, child: asyncio.Task) -> None:
@@ -321,10 +447,24 @@ def consolidate_batch_results(
     else:
         status = SubagentStatus.DONE.value
     summary = "\n".join(
-        f"[{r.subagent_id or '?'}] {r.summary}" for r in results if r.summary
+        f"[{r.subagent_id or '?'}, проверка не пройдена] {r.summary}"
+        if r.verified is False
+        else f"[{r.subagent_id or '?'}] {r.summary}"
+        for r in results
+        if r.summary or r.verified is False
     )
     models = {r.model for r in results if r.model}
     errors = [r.error for r in results if r.error]
+    flags = [r.verified for r in results]
+    if any(flag is False for flag in flags):
+        verified: Optional[bool] = False
+    elif flags and all(flag is True for flag in flags):
+        verified = True
+    else:
+        verified = None
+    issues = [issue for r in results for issue in r.verify_issues]
+    corrections = [r.verify_correction for r in results if r.verify_correction]
+    verify_mode = next((r.verify_mode for r in results if r.verify_mode), "")
     return SubagentResult(
         goal=f"пакет из {len(results)} задач ({delegation_id})",
         status=status,
@@ -333,4 +473,8 @@ def consolidate_batch_results(
         model=", ".join(sorted(models)),
         error="; ".join(errors) or None,
         subagent_id=delegation_id,
+        verified=verified,
+        verify_mode=verify_mode,
+        verify_issues=issues,
+        verify_correction="\n".join(corrections),
     )
