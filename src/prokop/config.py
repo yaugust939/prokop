@@ -4,7 +4,8 @@
 ``model.*`` — основная модель, ``memory.provider`` — постоянная память,
 ``toolsets.*`` — наборы инструментов, ``auxiliary.*`` — вспомогательные модели
 (компрессия, зрение, заголовки, поиск по сессиям, переписывание запросов памяти),
-``subagents.*`` — делегирование (по умолчанию выключено).
+``subagents.*`` — делегирование (по умолчанию выключено), ``gates.*`` — паузы на
+подтверждение (по умолчанию выключены), ``runs.*`` — журнал прогонов.
 
 Запись на диск — атомарная (временный файл + ``os.replace``).
 """
@@ -33,6 +34,9 @@ AUXILIARY_TASKS = (
     "memory_query_rewrite",
     "embeddings",
 )
+
+#: Значения, которые считаются «истиной» при разборе строковых флагов.
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y", "да", "вкл"})
 
 
 def _default_subagents() -> "SubagentsConfig":
@@ -135,6 +139,114 @@ class LearningConfig:
         )
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """Разобрать флаг из bool/строки/числа; мусор — ``default``."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_STRINGS
+    return bool(value)
+
+
+def _non_negative_int(value: Any, default: int) -> int:
+    """Целое не меньше нуля; нечисловое значение — ``default``."""
+    if value is None or value == "":
+        return default
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _string_list(value: Any) -> list[str]:
+    """Список строк без пустых элементов и повторов, порядок сохраняется."""
+    if isinstance(value, str):
+        items: list[str] = [value]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return result
+
+
+@dataclass
+class GatesConfig:
+    """Конфигурация гейтов (паузы на подтверждение).
+
+    По умолчанию выключена: ``gates.enabled=false`` сохраняет текущее
+    поведение — опасная команда спрашивает подтверждение в ходе диалога и
+    не превращается в отложенный ход. ``tools`` — список инструментов, для
+    которых гейт создаётся (пусто — только решения политики ``ask``);
+    ``pause_on`` — решения, на которых ход встаёт на паузу.
+    """
+
+    enabled: bool = False
+    tools: list[str] = field(default_factory=list)
+    pause_on: list[str] = field(default_factory=lambda: ["ask"])
+
+    def __post_init__(self) -> None:
+        self.enabled = _as_bool(self.enabled)
+        self.tools = _string_list(self.tools)
+        pause_on = _string_list(self.pause_on)
+        self.pause_on = pause_on or ["ask"]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Представление секции для записи в файл профиля."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict[str, Any]]) -> "GatesConfig":
+        """Разобрать секцию; отсутствие и мусор — значения по умолчанию."""
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            enabled=data.get("enabled", False),
+            tools=data.get("tools", []),
+            pause_on=data.get("pause_on", ["ask"]),
+        )
+
+
+@dataclass
+class RunsConfig:
+    """Конфигурация прогонов (журнал ``log.jsonl`` и срез событий).
+
+    По умолчанию включена и ничего не меняет: прогон пишет журнал, хранит
+    не больше ``keep`` последних прогонов и отдаёт в ``handoff`` не больше
+    ``export_events`` событий.
+    """
+
+    enabled: bool = True
+    keep: int = 200
+    export_events: int = 200
+
+    def __post_init__(self) -> None:
+        self.enabled = _as_bool(self.enabled, True)
+        self.keep = _non_negative_int(self.keep, 200)
+        self.export_events = _non_negative_int(self.export_events, 200)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Представление секции для записи в файл профиля."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict[str, Any]]) -> "RunsConfig":
+        """Разобрать секцию; отсутствие и мусор — значения по умолчанию."""
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            enabled=data.get("enabled", True),
+            keep=data.get("keep", 200),
+            export_events=data.get("export_events", 200),
+        )
+
+
 @dataclass
 class Config:
     """Полная конфигурация профиля."""
@@ -157,6 +269,10 @@ class Config:
     security: dict[str, Any] = field(default_factory=dict)
     #: Секция learning loop (``learning``): nudge, кандидаты в навыки.
     learning: LearningConfig = field(default_factory=LearningConfig)
+    #: Секция гейтов (``gates``): пауза на подтверждение, выключена по умолчанию.
+    gates: GatesConfig = field(default_factory=GatesConfig)
+    #: Секция прогонов (``runs``): журнал ``log.jsonl`` и срез событий.
+    runs: RunsConfig = field(default_factory=RunsConfig)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -183,6 +299,8 @@ class Config:
         checkpoints = data.get("checkpoints")
         security = data.get("security")
         learning = LearningConfig.from_dict(data.get("learning"))
+        gates = GatesConfig.from_dict(data.get("gates"))
+        runs = RunsConfig.from_dict(data.get("runs"))
         subagents = _parse_subagents(data.get("subagents"))
         return cls(
             model=model,
@@ -195,6 +313,8 @@ class Config:
             checkpoints=checkpoints if isinstance(checkpoints, dict) else {},
             security=security if isinstance(security, dict) else {},
             learning=learning,
+            gates=gates,
+            runs=runs,
             subagents=subagents,
         )
 

@@ -5,7 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 
 from prokop import home as home_mod
-from prokop.config import Config, load_config, save_config, config_path
+from prokop.config import (
+    Config,
+    GatesConfig,
+    RunsConfig,
+    load_config,
+    save_config,
+    config_path,
+)
 from prokop.timeutil import now, reset_cache
 from prokop.logging_setup import configure, get_logger
 
@@ -54,3 +61,91 @@ def test_logger_namespaced():
     configure(level="WARNING")
     logger = get_logger("tools")
     assert logger.name == "prokop.tools"
+
+
+# --- секции gates и runs (M2) ---------------------------------------------
+
+
+def test_gates_defaults_are_off():
+    """Гейты по умолчанию выключены — текущее поведение не меняется."""
+    config = Config()
+    assert isinstance(config.gates, GatesConfig)
+    assert config.gates.enabled is False
+    assert config.gates.tools == []
+    assert config.gates.pause_on == ["ask"]
+    assert config.to_dict()["gates"] == {
+        "enabled": False,
+        "tools": [],
+        "pause_on": ["ask"],
+    }
+
+
+def test_runs_defaults_keep_current_behaviour():
+    """Прогоны включены и ничего не меняют: журнал, 200 прогонов, 200 событий."""
+    config = Config()
+    assert isinstance(config.runs, RunsConfig)
+    assert config.runs.enabled is True
+    assert config.runs.keep == 200
+    assert config.runs.export_events == 200
+    assert config.to_dict()["runs"] == {
+        "enabled": True,
+        "keep": 200,
+        "export_events": 200,
+    }
+
+
+def test_config_parses_gates_and_runs_sections():
+    config = Config.from_dict(
+        {
+            "gates": {
+                "enabled": True,
+                "tools": ["run_command"],
+                "pause_on": ["ask", "deny"],
+            },
+            "runs": {"enabled": False, "keep": 10, "export_events": 5},
+        }
+    )
+    assert config.gates.enabled is True
+    assert config.gates.tools == ["run_command"]
+    assert config.gates.pause_on == ["ask", "deny"]
+    assert config.runs.enabled is False
+    assert (config.runs.keep, config.runs.export_events) == (10, 5)
+
+
+def test_config_without_new_sections_keeps_defaults():
+    config = Config.from_dict({"model": {"provider": "deepseek"}})
+    assert config.model.provider == "deepseek"
+    assert config.gates == GatesConfig()
+    assert config.runs == RunsConfig()
+    assert Config.from_dict(None).gates.enabled is False
+    assert Config.from_dict({"gates": "мусор", "runs": 7}).runs == RunsConfig()
+
+
+def test_gates_section_normalizes_values():
+    gates = GatesConfig.from_dict(
+        {"enabled": "да", "tools": [" run_command ", "", "run_command"], "pause_on": []}
+    )
+    assert gates.enabled is True
+    assert gates.tools == ["run_command"]
+    assert gates.pause_on == ["ask"], "пустой pause_on — значение по умолчанию"
+    assert GatesConfig.from_dict({"enabled": "off"}).enabled is False
+
+
+def test_runs_section_clamps_values():
+    assert RunsConfig.from_dict({"keep": -5}).keep == 0
+    assert RunsConfig.from_dict({"keep": "abc"}).keep == 200
+    assert RunsConfig.from_dict({"export_events": "7"}).export_events == 7
+    assert RunsConfig.from_dict({"enabled": "off"}).enabled is False
+    assert RunsConfig.from_dict({"enabled": None}).enabled is True
+
+
+def test_config_gates_runs_roundtrip_through_yaml(home):
+    config = Config()
+    config.gates = GatesConfig(enabled=True, tools=["run_command"], pause_on=["ask", "deny"])
+    config.runs = RunsConfig(keep=20, export_events=50)
+    save_config(config, home)
+
+    loaded = load_config(home)
+    assert loaded.gates == config.gates
+    assert loaded.runs == config.runs
+    assert config_path(home).exists()
