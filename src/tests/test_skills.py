@@ -438,5 +438,188 @@ def test_skill_view_returns_normalized_name(home, skill_registry):
     assert "Демо" in payload["content"]
 
 
+# --- метрики навыков, provenance и куратор по метрикам (M-3) ---------------
+
+DAY = 24 * 3600
+
+
+def _skills_root(home) -> Path:
+    from prokop import paths
+
+    return paths.resolve_home() / "skills"
+
+
+def _write_skill(
+    root: Path,
+    name: str,
+    *,
+    provenance: str | None = None,
+    pinned: bool = False,
+    age_days: int = 0,
+) -> Path:
+    """Создать навык на диске (метаданные -- из ``metadata.prokop``)."""
+    path = root / name
+    path.mkdir(parents=True, exist_ok=True)
+    lines = ["---", f"name: {name}", "description: тестовый навык"]
+    if provenance or pinned:
+        lines += ["metadata:", "  prokop:"]
+        if provenance:
+            lines.append(f"    provenance: {provenance}")
+        if pinned:
+            lines.append("    pinned: true")
+    lines += ["---", "# Тело", "Шаг."]
+    skill_file = path / "SKILL.md"
+    skill_file.write_text("\n".join(lines), encoding="utf-8")
+    if age_days:
+        stamp = time.time() - age_days * DAY
+        os.utime(skill_file, (stamp, stamp))
+    return path
+
+
+def _metrics(root: Path) -> dict:
+    from prokop.skills import metrics as metrics_store
+
+    return metrics_store.load(root)
+
+
+def test_skill_view_increments_use_count(home, skill_registry):
+    root = _skills_root(home)
+    skill_registry.get("skill_manage").handler(
+        action="create", name="demo-skill", content=SKILL_TEXT
+    )
+    assert _metrics(root)["demo-skill"]["use_count"] == 0
+
+    # Листинг счётчики не трогает.
+    skill_registry.get("skills_list").handler()
+    assert _metrics(root)["demo-skill"]["use_count"] == 0
+
+    skill_registry.get("skill_view").handler(name="demo-skill")
+    entry = _metrics(root)["demo-skill"]
+    assert entry["use_count"] == 1
+    assert entry["last_used"] > 0
+
+    skill_registry.get("skill_view").handler(name="demo-skill")
+    assert _metrics(root)["demo-skill"]["use_count"] == 2
+
+
+def test_patch_increments_patch_count(home, skill_registry):
+    root = _skills_root(home)
+    skill_registry.get("skill_manage").handler(
+        action="create", name="demo-skill", content=SKILL_TEXT
+    )
+    for _ in range(2):
+        skill_registry.get("skill_manage").handler(
+            action="patch",
+            name="demo-skill",
+            old_string="что-то полезное",
+            new_string="что-то полезное",
+        )
+    assert _metrics(root)["demo-skill"]["patch_count"] == 2
+
+
+def test_curator_fresh_last_used_is_not_stale(tmp_path):
+    from prokop.skills import metrics as metrics_store
+
+    root = tmp_path / "skills"
+    path = _write_skill(root, "agent-skill", provenance="agent", age_days=60)
+    metrics_store.record(root, "agent-skill", last_used=time.time())
+    skill = Skill(
+        meta=SkillMeta(name="agent-skill", description="d"),
+        path=path,
+        provenance="agent",
+    )
+    assert Curator(root).is_stale(skill) is False
+
+
+def test_curator_legacy_without_metrics_not_archived(tmp_path):
+    """Legacy-навык без записи в метриках не архивируется (0 архивов)."""
+    root = tmp_path / "skills"
+    path = _write_skill(root, "legacy-agent", provenance="agent", age_days=90)
+    skill = Skill(
+        meta=SkillMeta(name="legacy-agent", description="d"),
+        path=path,
+        provenance="agent",
+    )
+    curator = Curator(root)
+    assert curator.is_stale(skill) is False
+    assert curator.run([skill]) == []
+    assert path.exists()
+
+
+def test_curator_pinned_builtin_hub_not_archived(tmp_path):
+    from prokop.skills import metrics as metrics_store
+
+    root = tmp_path / "skills"
+    pinned = _write_skill(root, "pinned-agent", provenance="agent", pinned=True, age_days=90)
+    builtin = _write_skill(root, "builtin-skill", provenance="builtin", age_days=90)
+    hub = _write_skill(root, "hub-skill", provenance="hub", age_days=90)
+    control = _write_skill(root, "stale-agent", provenance="agent", age_days=90)
+    for name in ("pinned-agent", "builtin-skill", "hub-skill", "stale-agent"):
+        metrics_store.seed(root, name)  # запись есть, использования не было → mtime
+
+    curator = Curator(root)
+    skills = [
+        Skill(meta=SkillMeta(name=name, description="d"), path=root / name, provenance=prov)
+        for name, prov in (
+            ("pinned-agent", "agent"),
+            ("builtin-skill", "builtin"),
+            ("hub-skill", "hub"),
+            ("stale-agent", "agent"),
+        )
+    ]
+    # pinned читается из метаданных при обнаружении, но куратор смотрит на поле.
+    skills[0].pinned = True
+    archived = curator.run(skills)
+    assert archived == ["stale-agent"]
+    assert pinned.exists() and builtin.exists() and hub.exists()
+    assert not control.exists()
+
+
+def test_curate_dry_run_does_not_touch_disk(home, tmp_path):
+    """`skills curate` без `--apply` ничего не переносит; с `--apply` — архивирует."""
+    import io
+
+    from prokop.cli import commands
+    from prokop.skills import metrics as metrics_store
+
+    root = _skills_root(home)
+    _write_skill(root, "stale-agent", provenance="agent", age_days=90)
+    metrics_store.seed(root, "stale-agent")
+
+    ctx = commands.Context(
+        home=_skills_root(home).parent,
+        profile="test",
+        env={},
+        stdin=io.StringIO(""),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    dry = commands.skills_curate(ctx, apply=False)
+    assert dry.data["count"] == 1
+    assert dry.data["archived"] == []
+    assert not (root / ".archive").exists()
+    assert (root / "stale-agent").exists()
+
+    applied = commands.skills_curate(ctx, apply=True)
+    assert applied.data["archived"] == ["stale-agent"]
+    assert (root / ".archive" / "stale-agent" / "SKILL.md").exists()
+    assert not (root / "stale-agent").exists()
+
+
+def test_discovery_reads_provenance_pinned_and_metrics(tmp_path):
+    from prokop.skills import metrics as metrics_store
+
+    root = tmp_path / "skills"
+    _write_skill(root, "agent-skill", provenance="agent", pinned=True)
+    metrics_store.record(root, "agent-skill", use=2)
+
+    found = discover_skills([SkillStore(root, provenance="user")])
+    skill = found[0]
+    assert skill.provenance == "agent"
+    assert skill.pinned is True
+    assert skill.use_count == 2
+    assert skill.last_used > 0
+
+
 
 

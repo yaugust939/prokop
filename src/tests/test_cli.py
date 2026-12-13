@@ -667,3 +667,56 @@ def test_skills_promote_unknown_candidate_is_usage_error(tmp_path):
     assert main(["skills", "promote", "LC-000000000000"], context=ctx) == EXIT_USAGE
     assert "не найден" in err(ctx)
     assert not (ctx.home / "skills").exists()
+
+
+# --- skills curate: dry-run по умолчанию -----------------------------------
+
+
+def _stale_agent_skill(home: Path, name: str = "stale-agent") -> Path:
+    """Навык агента с записью метрик без использования и старым mtime."""
+    import os
+    import time
+
+    from prokop.skills import metrics as metrics_store
+
+    root = home / "skills"
+    path = root / name
+    path.mkdir(parents=True)
+    (path / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: старый навык\n"
+        "metadata:\n  prokop:\n    provenance: agent\n---\n# Тело\n",
+        encoding="utf-8",
+    )
+    stamp = time.time() - 90 * 24 * 3600
+    os.utime(path / "SKILL.md", (stamp, stamp))
+    metrics_store.seed(root, name)
+    return path
+
+
+def test_skills_curate_dry_run_then_apply(tmp_path):
+    ctx = make_ctx(tmp_path)
+    skill_dir = _stale_agent_skill(ctx.home)
+
+    assert main(["--json", "skills", "curate"], context=ctx) == EXIT_OK
+    dry = json.loads(out(ctx))
+    assert dry["applied"] is False
+    assert dry["stale"] == ["stale-agent"]
+    assert dry["archived"] == []
+    assert skill_dir.exists()
+    assert not (ctx.home / "skills" / ".archive").exists()
+
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "curate", "--apply"], context=ctx) == EXIT_OK
+    applied = json.loads(out(ctx))
+    assert applied["applied"] is True
+    assert applied["archived"] == ["stale-agent"]
+    assert not skill_dir.exists()
+    assert (ctx.home / "skills" / ".archive" / "stale-agent" / "SKILL.md").exists()
+
+
+def test_skills_curate_empty_profile(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "skills", "curate"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["count"] == 0
+    assert payload["stale"] == []

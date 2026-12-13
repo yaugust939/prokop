@@ -33,6 +33,7 @@ import yaml
 
 from prokop.learning.redact import redact
 from prokop.learning.signals import Signals, analyze_messages, normalize_sequence
+from prokop.skills import metrics as skill_metrics
 from prokop.skills.access import validate_category, validate_name
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.skills.index import SkillsIndex
@@ -42,7 +43,6 @@ from prokop.timeutil import now
 LEARNING_DIRNAME = "learning"
 CANDIDATES_DIRNAME = "candidates"
 STATE_FILENAME = "state.json"
-METRICS_FILENAME = "metrics.json"
 
 #: Суточный лимит кандидатов по умолчанию.
 DEFAULT_MAX_PER_DAY = 3
@@ -82,11 +82,6 @@ def candidates_dir(home: Path) -> Path:
 def state_path(home: Path) -> Path:
     """Файл суточного счётчика кандидатов."""
     return learning_dir(home) / STATE_FILENAME
-
-
-def metrics_path(home: Path) -> Path:
-    """Файл метрик навыков (сеются при публикации)."""
-    return learning_dir(home) / METRICS_FILENAME
 
 
 def skills_root(home: Path) -> Path:
@@ -361,24 +356,13 @@ def list_candidates(home: Path) -> list[dict[str, Any]]:
 
 
 def seed_metrics(home: Path, name: str, identifier: str) -> dict[str, Any]:
-    """Посеять метрики нового навыка (нулевые счётчики) в ``learning/metrics.json``."""
-    payload = _read_json(metrics_path(home))
-    if not isinstance(payload, dict):
-        payload = {}
-    skills = payload.get("skills")
-    if not isinstance(skills, dict):
-        skills = {}
-    entry = {
-        "candidate_id": identifier,
-        "use_count": 0,
-        "view_count": 0,
-        "patch_count": 0,
-        "created": now().isoformat(),
-    }
-    skills[name] = entry
-    payload["skills"] = skills
-    _atomic_write_json(metrics_path(home), payload)
-    return entry
+    """Посеять метрики нового навыка в ``<skills_root>/.metrics.json``.
+
+    Единственный источник счётчиков — :mod:`prokop.skills.metrics`: публикация
+    обязана завести запись той же формы, что и обычное создание навыка, иначе
+    куратор увидел бы навык как legacy.
+    """
+    return skill_metrics.seed(skills_root(home), name, candidate_id=identifier)
 
 
 def _skill_text(candidate: dict[str, Any]) -> str:

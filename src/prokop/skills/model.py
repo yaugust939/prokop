@@ -64,6 +64,8 @@ class Skill:
     use_count: int = 0
     view_count: int = 0
     patch_count: int = 0
+    #: Время последнего использования по метрикам (0 — записей ещё нет).
+    last_used: float = 0.0
     state: str = "active"  # active | stale | archived
 
     @property

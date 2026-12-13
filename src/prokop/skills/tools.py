@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from prokop.logging_setup import get_logger
+from prokop.skills import metrics as metrics_store
 from prokop.skills.access import MANAGE_ACTIONS, SkillsAccess, validate_name
 from prokop.tools.registry import ToolRegistry, get_registry, register
 
@@ -203,13 +204,21 @@ def handle_skill_view(
     file_path: Optional[str] = None,
     **_: Any,
 ) -> str:
-    """Показать полный текст навыка или связанного файла."""
+    """Показать полный текст навыка или связанного файла.
+
+    Просмотр — единственное место, где растёт ``use_count`` и ``last_used``:
+    ``skills_list`` счётчики не трогает (иначе листинг «оживлял» бы всё).
+    """
     try:
         safe_name = validate_name(name)
         text = _access().view(safe_name, file_path)
     except Exception as exc:  # noqa: BLE001 — SkillError и path traversal → JSON
         log.warning("skill_view завершился ошибкой: %s", exc)
         return _error(str(exc))
+    try:
+        metrics_store.bump_use(skills_root(), safe_name)
+    except Exception as exc:  # noqa: BLE001 — метрики не отменяют просмотр
+        log.warning("Метрики просмотра %s не обновлены: %s", safe_name, exc)
     return json.dumps(
         {"name": safe_name, "file_path": file_path, "content": text}, ensure_ascii=False
     )

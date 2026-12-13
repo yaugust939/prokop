@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import platform
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from prokop.logging_setup import get_logger
+from prokop.skills import metrics as metrics_store
 from prokop.skills.model import SKILL_FILENAME, Skill, parse_skill_file
 
 log = get_logger("skills.discovery")
@@ -72,11 +73,16 @@ def discover_skills(
     disabled: Optional[list[str]] = None,
     trusted_projects: Optional[set[str]] = None,
     cache: Optional[dict[str, _CacheEntry]] = None,
+    metrics: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[Skill]:
     """Найти навыки во всех каталогах.
 
     Ненадёжные проектные навыки (каталог не в ``trusted_projects``)
     пропускаются. Результат кэшируется по сигнатуре каталога.
+
+    ``metrics`` — готовые счётчики (``{имя: запись}``); если не переданы,
+    читаются из ``.metrics.json`` каждого каталога. Счётчики подмешиваются
+    поверх кэша, поэтому просмотр навыка сразу виден следующему обнаружению.
     """
     disabled_set = set(disabled or [])
     trusted = trusted_projects or set()
@@ -96,13 +102,47 @@ def discover_skills(
         else:
             candidates = _scan(store)
             local_cache[str(store.path)] = _CacheEntry(signature, candidates)
+        counters = metrics if metrics is not None else metrics_store.load(store.path)
         for skill in candidates:
             if skill.name in disabled_set:
                 continue
             if not _platform_ok(skill.meta.platforms):
                 continue
-            results.append(skill)
+            results.append(_with_counters(skill, counters))
     return results
+
+
+def _with_counters(skill: Skill, counters: Optional[dict[str, dict[str, Any]]]) -> Skill:
+    """Наложить счётчики ``.metrics.json`` на обнаруженный навык."""
+    entry = (counters or {}).get(skill.name)
+    if not isinstance(entry, dict):
+        return skill
+    try:
+        use_count = max(0, int(entry.get("use_count", 0) or 0))
+        patch_count = max(0, int(entry.get("patch_count", 0) or 0))
+        last_used = max(0.0, float(entry.get("last_used", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return skill
+    return replace(
+        skill,
+        use_count=use_count,
+        view_count=use_count,
+        patch_count=patch_count,
+        last_used=last_used,
+    )
+
+
+def _provenance(meta: Any, store: SkillStore) -> tuple[str, bool]:
+    """Происхождение и закрепление из ``metadata.prokop`` (иначе — из каталога).
+
+    ``origin`` — ключ, который пишет публикация кандидата (``origin: agent``);
+    ``provenance`` — явный ключ для остальных источников. Оба равнозначны.
+    """
+    block = meta.metadata.get("prokop") if isinstance(meta.metadata, dict) else None
+    if not isinstance(block, dict):
+        return store.provenance, False
+    provenance = str(block.get("provenance") or block.get("origin") or store.provenance)
+    return provenance, bool(block.get("pinned", False))
 
 
 def _scan(store: SkillStore) -> list[Skill]:
@@ -116,12 +156,14 @@ def _scan(store: SkillStore) -> list[Skill]:
             log.warning("Навык %s пропущен: %s", skill_file, exc)
             continue
         category = skill_file.parent.parent.name if skill_file.parent != store.path else ""
+        provenance, pinned = _provenance(meta, store)
         skills.append(
             Skill(
                 meta=meta,
                 path=skill_file.parent,
                 category=category,
-                provenance=store.provenance,
+                provenance=provenance,
+                pinned=pinned,
             )
         )
     return skills

@@ -23,7 +23,6 @@ from prokop.learning.candidate import (
     save_candidate,
     skills_root,
     state_path,
-    metrics_path,
 )
 from prokop.learning.nudge import (
     NUDGE_CLOSE,
@@ -43,6 +42,7 @@ from prokop.learning.signals import (
     analyze_messages,
     normalize_sequence,
 )
+from prokop.skills.metrics import metrics_path
 from prokop.loop.messages import Message
 from prokop.loop.system_prompt import prompt_hash
 from prokop.loop.turn import AgentTurn
@@ -412,7 +412,7 @@ def test_promote_generation_increments_and_index_has_name(home):
     assert "origin: agent" in text
     assert f"candidate_id: {candidate['id']}" in text
 
-    metrics = json.loads(metrics_path(home).read_text(encoding="utf-8"))
+    metrics = json.loads(metrics_path(root).read_text(encoding="utf-8"))
     assert metrics["skills"][info["name"]]["use_count"] == 0
 
     promoted = json.loads(

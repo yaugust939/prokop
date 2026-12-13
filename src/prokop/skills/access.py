@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from prokop.logging_setup import get_logger
+from prokop.skills import metrics as metrics_store
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.skills.model import (
     SKILL_FILENAME,
@@ -86,6 +87,17 @@ def ensure_inside(root: Path, target: Path) -> Path:
     if target_resolved != root_resolved and root_resolved not in target_resolved.parents:
         raise SkillError(f"Путь вне корня навыков: {target}")
     return Path(target)
+
+
+def _touch_metrics(root: Path, name: str, *, action: str) -> None:
+    """Учесть мутацию навыка в ``.metrics.json``; сбой метрик не отменяет операцию."""
+    try:
+        if action == "create":
+            metrics_store.seed(root, name)
+        else:
+            metrics_store.bump_patch(root, name)
+    except Exception as exc:  # noqa: BLE001 — доступ важнее счётчиков
+        log.warning("Метрики навыка %s не обновлены: %s", name, exc)
 
 
 class SkillsAccess:
@@ -192,12 +204,14 @@ class SkillsAccess:
             raise SkillError(f"Навык уже существует: {name}")
         target.mkdir(parents=True, exist_ok=True)
         (target / SKILL_FILENAME).write_text(content, encoding="utf-8")
+        _touch_metrics(self.root, name, action="create")
         return json.dumps({"ok": True, "created": name}, ensure_ascii=False)
 
     def _edit(self, name: str, content: str) -> str:
         parse_skill_file(content)
         target = self._find_dir(name)
         (target / SKILL_FILENAME).write_text(content, encoding="utf-8")
+        _touch_metrics(self.root, name, action="patch")
         return json.dumps({"ok": True, "edited": name}, ensure_ascii=False)
 
     def _patch(self, name: str, old_string: str, new_string: str, replace_all: bool) -> str:
@@ -211,11 +225,16 @@ class SkillsAccess:
             raise SkillError("old_string встречается более одного раза; уточните контекст или включите replace_all")
         patched = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
         target.write_text(patched, encoding="utf-8")
+        _touch_metrics(self.root, name, action="patch")
         return json.dumps({"ok": True, "patched": name}, ensure_ascii=False)
 
     def _delete(self, name: str) -> str:
         target = self._find_dir(name)
         shutil.rmtree(target)
+        try:
+            metrics_store.forget(self.root, name)
+        except Exception as exc:  # noqa: BLE001 — метрики не мешают удалению
+            log.warning("Метрики навыка %s не удалены: %s", name, exc)
         return json.dumps({"ok": True, "deleted": name}, ensure_ascii=False)
 
     def _write_file(self, name: str, file_path: str, file_content: str) -> str:

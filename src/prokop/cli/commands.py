@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, TextIO
@@ -35,6 +36,7 @@ from prokop.learning.candidate import (
     promote_candidate,
 )
 from prokop.learning.nudge import NudgeHook
+from prokop.learning.practices import import_practices
 from prokop.logging_setup import get_logger
 from prokop.loop.turn import AgentTurn
 from prokop.mcp.client import McpClient
@@ -54,6 +56,8 @@ from prokop.paths import database_path
 from prokop.providers.registry import ProviderRegistry
 from prokop.security.audit import DEFAULT_TAIL, AuditLog
 from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
+from prokop.skills import metrics as skill_metrics
+from prokop.skills.curator import Curator
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.store.search import ensure_fts, search_sessions
 from prokop.store.sessions import LEGACY_DB_FILENAME, SessionStore
@@ -668,8 +672,27 @@ def skills_list(ctx: Context) -> Result:
     return Result(data={"skills": rows, "count": len(rows)}, text=text)
 
 
-def skills_candidates(ctx: Context) -> Result:
-    """Перечислить кандидатов в навыки (learning loop)."""
+def skills_candidates(
+    ctx: Context,
+    *,
+    import_cards: bool = False,
+    path: Optional[str] = None,
+) -> Result:
+    """Перечислить кандидатов в навыки (learning loop).
+
+    ``--import-practices``/``--path`` дополнительно переносят карточки практик
+    SERV_PRACTICA в кандидатов (источник читается только на чтение).
+    """
+    config = ctx.config_loader(ctx.home)
+    learning = getattr(config, "learning", None)
+    imported: Optional[dict[str, Any]] = None
+    if import_cards or path:
+        imported = import_practices(
+            ctx.home,
+            practices_dir=getattr(learning, "practices_dir", None) if path is None else None,
+            path=path,
+            max_per_day=getattr(learning, "max_candidates_per_day", 3),
+        )
     items = list_candidates(ctx.home)
     rows = [
         {
@@ -679,25 +702,66 @@ def skills_candidates(ctx: Context) -> Result:
             "status": item.get("status"),
             "seen_count": item.get("seen_count", 1),
             "signals": item.get("signals", {}),
+            "source": item.get("source", {}),
             "created": item.get("created"),
         }
         for item in items
     ]
     if rows:
         text = "\n".join(
-            f"{row['id']}  [{row['status']}]  {row['name']}  seen={row['seen_count']}"
+            f"{row['id']}  [{row['kind']}/{row['status']}]  {row['name']}  "
+            f"seen={row['seen_count']}"
             for row in rows
         )
     else:
         text = "Кандидатов нет."
+    if imported is not None:
+        text = "\n".join(
+            [
+                text,
+                f"Импорт практик: {imported.get('source') or '—'}; "
+                f"карточек {imported.get('cards', 0)}, пропущено "
+                f"{imported.get('skipped', 0)}, создано {imported.get('created', 0)}"
+                + (f" ({imported['reason']})" if imported.get("reason") else ""),
+            ]
+        )
     return Result(
         data={
             "candidates": rows,
             "count": len(rows),
             "candidates_today": candidates_today(ctx.home),
+            "imported": imported,
         },
         text=text,
     )
+
+
+def skills_curate(ctx: Context, *, apply: bool = False) -> Result:
+    """Показать (по умолчанию) или применить архив устаревших навыков агента."""
+    root = ctx.home / SKILLS_DIR
+    counters = skill_metrics.load(root)
+    skills = discover_skills([SkillStore(root, provenance="user")], metrics=counters)
+    curator = Curator(root)
+    now_ts = time.time()
+    stale = [skill.name for skill in skills if curator.is_stale(skill, counters, now_ts)]
+    archived = curator.run(skills) if apply else []
+    data = {
+        "applied": bool(apply),
+        "count": len(stale),
+        "stale": stale,
+        "archived": archived,
+        "archive_dir": str(curator.archive_dir),
+        "metrics": str(skill_metrics.metrics_path(root)),
+    }
+    if not skills:
+        text = "Навыков нет."
+    elif not stale:
+        text = "Устаревших навыков нет."
+    elif apply:
+        text = "Архивировано: " + (", ".join(archived) or "—")
+    else:
+        text = "Будут архивированы (dry-run, добавьте --apply): " + ", ".join(stale)
+    return Result(data=data, text=text)
 
 
 def skills_promote(ctx: Context, candidate_id: str) -> Result:

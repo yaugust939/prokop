@@ -86,12 +86,30 @@ def build_parser() -> argparse.ArgumentParser:
     skills_candidates_p = skills_sub.add_parser(
         "candidates", help="кандидаты в навыки (learning loop)"
     )
+    skills_candidates_p.add_argument(
+        "--import-practices",
+        action="store_true",
+        help="перенести карточки практик SERV_PRACTICA в кандидатов",
+    )
+    skills_candidates_p.add_argument(
+        "--path",
+        help="корень PRACTICA (по умолчанию learning.practices_dir)",
+    )
     _add_json_flag(skills_candidates_p)
     skills_promote_p = skills_sub.add_parser(
         "promote", help="опубликовать кандидата как навык"
     )
     skills_promote_p.add_argument("candidate_id", help="идентификатор кандидата")
     _add_json_flag(skills_promote_p)
+    skills_curate_p = skills_sub.add_parser(
+        "curate", help="архивировать устаревшие навыки агента"
+    )
+    skills_curate_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="применить архивацию (по умолчанию dry-run)",
+    )
+    _add_json_flag(skills_curate_p)
 
     # providers list
     providers_p = sub.add_parser("providers", help="провайдеры моделей")
@@ -240,14 +258,22 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
 
     if command == "skills":
         sub = _require_subcommand(
-            args.skills_command, "skills", "list|candidates|promote <id>"
+            args.skills_command,
+            "skills",
+            "list|candidates|promote <id>|curate",
         )
         if sub == "list":
             return commands.skills_list(ctx)
         if sub == "candidates":
-            return commands.skills_candidates(ctx)
+            return commands.skills_candidates(
+                ctx,
+                import_cards=bool(args.import_practices),
+                path=args.path,
+            )
         if sub == "promote":
             return commands.skills_promote(ctx, args.candidate_id)
+        if sub == "curate":
+            return commands.skills_curate(ctx, apply=bool(args.apply))
         raise CliError(f"неизвестная подкоманда skills {sub!r}", EXIT_USAGE)
 
     if command == "providers":
