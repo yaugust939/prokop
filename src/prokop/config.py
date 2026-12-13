@@ -3,7 +3,8 @@
 Ключи соответствуют спецификации ``specs/memory`` и ``specs/providers``:
 ``model.*`` — основная модель, ``memory.provider`` — постоянная память,
 ``toolsets.*`` — наборы инструментов, ``auxiliary.*`` — вспомогательные модели
-(компрессия, зрение, заголовки, поиск по сессиям, переписывание запросов памяти).
+(компрессия, зрение, заголовки, поиск по сессиям, переписывание запросов памяти),
+``subagents.*`` — делегирование (по умолчанию выключено).
 
 Запись на диск — атомарная (временный файл + ``os.replace``).
 """
@@ -14,9 +15,12 @@ import os
 import tempfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import yaml
+
+if TYPE_CHECKING:  # секция субагентов импортируется лениво, чтобы не ловить цикл
+    from prokop.subagents.config import SubagentsConfig
 
 CONFIG_FILENAME = "config.yaml"
 
@@ -29,6 +33,20 @@ AUXILIARY_TASKS = (
     "memory_query_rewrite",
     "embeddings",
 )
+
+
+def _default_subagents() -> "SubagentsConfig":
+    """Секция субагентов по умолчанию (ленивый импорт против цикла пакетов)."""
+    from prokop.subagents.config import SubagentsConfig
+
+    return SubagentsConfig()
+
+
+def _parse_subagents(data: Any) -> "SubagentsConfig":
+    """Разобрать секцию субагентов из словаря конфигурации."""
+    from prokop.subagents.config import SubagentsConfig
+
+    return SubagentsConfig.from_dict(data)
 
 
 @dataclass
@@ -139,6 +157,8 @@ class Config:
     security: dict[str, Any] = field(default_factory=dict)
     #: Секция learning loop (``learning``): nudge, кандидаты в навыки.
     learning: LearningConfig = field(default_factory=LearningConfig)
+    #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
+    subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
     def aux(self, task: str) -> AuxiliaryModelConfig:
         """Вспомогательная модель для задачи; пустая, если не задана."""
@@ -163,6 +183,7 @@ class Config:
         checkpoints = data.get("checkpoints")
         security = data.get("security")
         learning = LearningConfig.from_dict(data.get("learning"))
+        subagents = _parse_subagents(data.get("subagents"))
         return cls(
             model=model,
             memory=memory,
@@ -174,6 +195,7 @@ class Config:
             checkpoints=checkpoints if isinstance(checkpoints, dict) else {},
             security=security if isinstance(security, dict) else {},
             learning=learning,
+            subagents=subagents,
         )
 
 
