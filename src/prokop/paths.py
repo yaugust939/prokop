@@ -36,6 +36,15 @@ LOGS_DIR = "logs"
 #: Имя подкаталога памяти профиля (JSONL и индекс памяти).
 MEMORY_DIR = "memory"
 
+#: Имя подкаталога прогонов (журнал хода ``log.jsonl``).
+RUNS_DIR = "runs"
+
+#: Имя подкаталога сводного журнала прогонов (``journal/<run_id>.jsonl``).
+JOURNAL_DIR = "journal"
+
+#: Имя подкаталога карточек передачи (``handoff/<run_id>.json|.md``).
+HANDOFF_DIR = "handoff"
+
 #: Имя файла базы состояния профиля (сессии, сообщения, мета).
 DATABASE_NAME = "state.db"
 
@@ -120,6 +129,21 @@ def resolve_providers_dir(profile: str | None = None) -> Path:
 def resolve_memory_providers_dir(profile: str | None = None) -> Path:
     """Возвращает каталог пользовательских провайдеров памяти профиля."""
     return resolve_home(profile) / MEMORY_PROVIDERS_DIR
+
+
+def resolve_runs_path(profile: str | None = None) -> Path:
+    """Возвращает каталог прогонов профиля (журналы ``runs/<run_id>.jsonl``)."""
+    return resolve_home(profile) / RUNS_DIR
+
+
+def resolve_journal_path(profile: str | None = None) -> Path:
+    """Возвращает каталог сводных журналов прогонов профиля."""
+    return resolve_home(profile) / JOURNAL_DIR
+
+
+def resolve_handoff_path(profile: str | None = None) -> Path:
+    """Возвращает каталог карточек передачи прогона профиля."""
+    return resolve_home(profile) / HANDOFF_DIR
 
 
 def ensure_home(profile: str | None = None) -> Path:
