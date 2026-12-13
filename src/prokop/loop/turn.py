@@ -198,16 +198,7 @@ class AgentTurn:
     async def _prologue(self, user_input: str) -> str:
         """Одноразовая настройка хода. Возвращает финальный текст ввода."""
         text = sanitize_text(user_input) or ""
-
-        if self.system_prompt_state.content is None or is_stale(
-            self.system_prompt_state, model=self.model, provider=self.provider, platform=self.platform
-        ):
-            self.system_prompt_state = build_system_prompt(
-                identity=self.identity,
-                model=self.model,
-                provider=self.provider,
-                platform=self.platform,
-            )
+        self._ensure_system_prompt()
 
         memory_context = ""
         if self.memory is not None:
@@ -237,18 +228,45 @@ class AgentTurn:
         await self._finalize()
         return self._finish(result, started_at)
 
+    def _ensure_system_prompt(self) -> None:
+        """Собрать системный промпт, если он отсутствует или устарел.
+
+        Одна и та же сборка на первом ходе и на продолжении: продолжение
+        живёт в другом процессе, где состояния промпта нет, а модель обязана
+        видеть тот же system-промпт (кэш префикса и поведение модели).
+        Пользовательское сообщение и контекст памяти здесь не добавляются:
+        пролог не повторяется, добавляется только системный промпт.
+        """
+        if self.system_prompt_state.content is not None and not is_stale(
+            self.system_prompt_state,
+            model=self.model,
+            provider=self.provider,
+            platform=self.platform,
+        ):
+            return
+        self.system_prompt_state = build_system_prompt(
+            identity=self.identity,
+            model=self.model,
+            provider=self.provider,
+            platform=self.platform,
+        )
+
     async def resume(self, *, approved: bool, note: str = "") -> TurnResult:
         """Продолжить ход с паузы: закрыть незавершённые вызовы и вернуться в цикл.
 
-        Пролог не повторяется (системный промпт и контекст памяти уже не
-        меняются): сообщения восстанавливаются из истории хода. По каждому
-        незавершённому ``tool_call`` кладётся tool-результат: одобрено —
-        инструмент исполняется с принудительным подтверждением, отклонено —
-        JSON-ошибка «отклонено человеком».
+        Контекст памяти и пользовательский ввод не пересобираются: сообщения
+        восстанавливаются из истории хода. Системный промпт, наоборот,
+        восстанавливается (:meth:`_ensure_system_prompt`): пауза переживает
+        перезапуск процесса, и продолжение обязано уйти в модель с тем же
+        промптом, что и обычный ход. По каждому незавершённому ``tool_call``
+        кладётся tool-результат: одобрено — инструмент исполняется с
+        принудительным подтверждением, отклонено — JSON-ошибка «отклонено
+        человеком».
         """
         result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
         self.budgets.start()
+        self._ensure_system_prompt()
         self._journal(
             "turn.resume",
             turn_id=self.turn_id,
