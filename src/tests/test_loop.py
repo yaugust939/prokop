@@ -285,3 +285,56 @@ def test_lease_serializes_sessions(home):
     with SessionLease(store, sid, owner="второй") as lease:
         assert lease.held
     store.close()
+
+
+# --- learning loop в цикле хода (M-3) --------------------------------------
+
+
+def _tool_call_responses() -> list[ModelResponse]:
+    """5 ответов с tool-calls (8 вызовов) и финальный ответ."""
+    responses = []
+    for index in range(5):
+        count = 2 if index < 3 else 1
+        responses.append(
+            ModelResponse(
+                tool_calls=[
+                    {"id": f"c{index}-{n}", "name": "echo", "arguments": {}}
+                    for n in range(count)
+                ]
+            )
+        )
+    responses.append(ModelResponse(content="финальный ответ"))
+    return responses
+
+
+def test_turn_learning_nudge_in_history_but_not_in_api():
+    from prokop.learning.nudge import NUDGE_TOOL_NAME, NudgeHook, is_nudge_message
+
+    turn = AgentTurn(
+        transport=FakeTransport(_tool_call_responses()),
+        learning=NudgeHook(),
+        model="m1",
+        provider="fake",
+    )
+    result = asyncio.run(turn.run("сложная работа"))
+
+    last = result.messages[-1]
+    assert is_nudge_message(last)
+    assert last.tool_name == NUDGE_TOOL_NAME
+    # Nudge не уходит провайдеру: ни в запросе, ни в системном промпте.
+    api = turn._api_messages()
+    assert all(message.get("name") != NUDGE_TOOL_NAME for message in api)
+    assert result.final_response == "финальный ответ"
+
+
+def test_turn_without_learning_has_no_nudge():
+    from prokop.learning.nudge import is_nudge_message
+
+    turn = AgentTurn(
+        transport=FakeTransport(_tool_call_responses()),
+        model="m1",
+        provider="fake",
+    )
+    result = asyncio.run(turn.run("сложная работа"))
+    assert not any(is_nudge_message(message) for message in result.messages)
+    assert [m.role for m in result.messages].count("tool") == 8

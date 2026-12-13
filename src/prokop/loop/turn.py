@@ -10,10 +10,17 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from prokop.learning.nudge import (
+    NUDGE_TOOL_CALL_ID,
+    NUDGE_TOOL_NAME,
+    is_nudge_message,
+    wrap_nudge,
+)
 from prokop.loop.budgets import Budgets
 from prokop.loop.compressor import compress_context
 from prokop.loop.control import TurnControl
@@ -75,6 +82,7 @@ class AgentTurn:
         history: Optional[list[Message]] = None,
         cost_per_1k_in: float = 0.0,
         cost_per_1k_out: float = 0.0,
+        learning: Optional[Any] = None,
     ) -> None:
         self.transport = transport
         self.tool_registry = tool_registry
@@ -94,6 +102,9 @@ class AgentTurn:
         #: хода, чтобы потолок ``Budgets.cost_budget`` работал по факту.
         self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
         self.cost_per_1k_out = max(0.0, float(cost_per_1k_out))
+        #: Хук learning loop: `on_turn_end(messages)` в финализации. Результат —
+        #: текст nudge; сообщение остаётся в истории, но модели не уходит.
+        self.learning = learning
         self.messages: list[Message] = list(history or [])
 
     # --- пролог ---------------------------------------------------------
@@ -227,11 +238,16 @@ class AgentTurn:
         )
 
     def _api_messages(self) -> list[dict[str, Any]]:
-        """История для API: системный промпт + клонированные сообщения."""
+        """История для API: системный промпт + клонированные сообщения.
+
+        Nudge-сообщения learning loop в API не попадают: провайдер их не
+        видит, дополнительных вызовов модели и пересборки промпта нет.
+        """
         api = []
         if self.system_prompt_state.content:
             api.append({"role": "system", "content": self.system_prompt_state.content})
-        api.extend(to_api_messages(self.messages))
+        visible = [message for message in self.messages if not is_nudge_message(message)]
+        api.extend(to_api_messages(visible))
         return api
 
     # --- исполнение инструментов ---------------------------------------------
@@ -282,6 +298,36 @@ class AgentTurn:
                 await self.memory.sync_turn(user_text, assistant_text, to_api_messages(self.messages))
             except Exception:  # noqa: BLE001 — сбой синхронизации не роняет ход
                 pass
+
+        await self._learning_nudge()
+
+    async def _learning_nudge(self) -> None:
+        """Спросить learning loop о nudge и добавить его в историю.
+
+        Сообщение добавляется после синхронизации памяти: следующий ход его
+        не увидит в API (фильтр в :meth:`_api_messages`), а оператор увидит в
+        ``TurnResult.messages``. Сбой хука не роняет ход.
+        """
+        if self.learning is None:
+            return
+        try:
+            body = self.learning.on_turn_end(self.messages)
+            if inspect.isawaitable(body):
+                body = await body
+        except Exception as exc:  # noqa: BLE001 — learning не отменяет ход
+            log.warning("learning loop: nudge не собран: %s", exc)
+            return
+        content = wrap_nudge(body or "")
+        if not content:
+            return
+        self.messages.append(
+            Message(
+                role="tool",
+                content=content,
+                tool_call_id=NUDGE_TOOL_CALL_ID,
+                tool_name=NUDGE_TOOL_NAME,
+            )
+        )
 
     def _last_assistant_text(self) -> Optional[str]:
         for message in reversed(self.messages):

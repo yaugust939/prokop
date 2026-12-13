@@ -86,6 +86,38 @@ class LoggingConfig:
 
 
 @dataclass
+class LearningConfig:
+    """Конфигурация learning loop (M-3).
+
+    ``enabled`` по умолчанию включён: nudge и сбор кандидатов работают «из
+    коробки», а одна строка ``learning.enabled: false`` их выключает.
+    ``practices_dir`` — каталог практик для кандидатов вида ``practice``
+    (источник, а не место записи); ``None`` — только ходы агента.
+    """
+
+    enabled: bool = True
+    max_candidates_per_day: int = 3
+    practices_dir: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict[str, Any]]) -> "LearningConfig":
+        if not isinstance(data, dict):
+            return cls()
+        enabled = data.get("enabled", True)
+        enabled = True if enabled is None else bool(enabled)
+        try:
+            limit = int(data.get("max_candidates_per_day", 3))
+        except (TypeError, ValueError):
+            limit = 3
+        practices = data.get("practices_dir")
+        return cls(
+            enabled=enabled,
+            max_candidates_per_day=max(0, limit),
+            practices_dir=str(practices) if practices not in (None, "") else None,
+        )
+
+
+@dataclass
 class Config:
     """Полная конфигурация профиля."""
 
@@ -105,6 +137,8 @@ class Config:
     #: Секция политик безопасности (``security``). Разбор — в
     #: :mod:`prokop.security.policy`.
     security: dict[str, Any] = field(default_factory=dict)
+    #: Секция learning loop (``learning``): nudge, кандидаты в навыки.
+    learning: LearningConfig = field(default_factory=LearningConfig)
 
     def aux(self, task: str) -> AuxiliaryModelConfig:
         """Вспомогательная модель для задачи; пустая, если не задана."""
@@ -128,6 +162,7 @@ class Config:
         mcp = data.get("mcp")
         checkpoints = data.get("checkpoints")
         security = data.get("security")
+        learning = LearningConfig.from_dict(data.get("learning"))
         return cls(
             model=model,
             memory=memory,
@@ -138,6 +173,7 @@ class Config:
             mcp=mcp if isinstance(mcp, dict) else {},
             checkpoints=checkpoints if isinstance(checkpoints, dict) else {},
             security=security if isinstance(security, dict) else {},
+            learning=learning,
         )
 
 

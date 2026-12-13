@@ -580,3 +580,90 @@ def test_cli_sources_resolve_state_through_kernel():
     source = (package / "commands.py").read_text(encoding="utf-8")
     assert "from prokop.home import" in source
     assert "from prokop.paths import" in source
+
+
+# --- learning loop: candidates / promote -----------------------------------
+
+
+def _learning_messages() -> list[Any]:
+    from prokop.loop.messages import Message
+
+    return [
+        Message(role="user", content="задача"),
+        *[Message(role="assistant", content=None) for _ in range(5)],
+        *[
+            Message(role="tool", content='{"ok": true}', tool_call_id=f"c{i}", tool_name="read")
+            for i in range(8)
+        ],
+        Message(role="assistant", content="готово"),
+    ]
+
+
+class CandidateTurn(FakeTurn):
+    """Цикл-заглушка: возвращает историю, из которой собирается кандидат."""
+
+    async def run(self, prompt: str) -> FakeTurnResult:
+        return FakeTurnResult(
+            final_response=f"эхо: {prompt}",
+            messages=_learning_messages(),
+            api_calls=6,
+        )
+
+
+def test_skills_candidates_empty_profile(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "skills", "candidates"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["count"] == 0
+    assert payload["candidates"] == []
+
+
+def test_turn_json_has_learning_block(tmp_path):
+    ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"})
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    block = payload["learning"]
+    assert block["enabled"] is True
+    assert block["max_candidates_per_day"] == 3
+    assert block["candidates_today"] == 0
+
+
+def test_turn_collects_candidate_but_skills_list_stays_empty(tmp_path):
+    ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"}, turn_factory=CandidateTurn)
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "candidates"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["count"] == 1
+    assert payload["candidates"][0]["status"] == "new"
+    assert payload["candidates_today"] == 1
+
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "list"], context=ctx) == EXIT_OK
+    assert json.loads(out(ctx))["count"] == 0
+
+
+def test_skills_promote_publishes_skill_and_bumps_generation(tmp_path):
+    ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"}, turn_factory=CandidateTurn)
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "candidates"], context=ctx) == EXIT_OK
+    candidate_id = json.loads(out(ctx))["candidates"][0]["id"]
+
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "promote", candidate_id], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["generation"] == 1
+    assert Path(payload["path"]).exists()
+
+    ctx.stdout = io.StringIO()
+    assert main(["--json", "skills", "list"], context=ctx) == EXIT_OK
+    assert json.loads(out(ctx))["count"] == 1
+
+
+def test_skills_promote_unknown_candidate_is_usage_error(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["skills", "promote", "LC-000000000000"], context=ctx) == EXIT_USAGE
+    assert "не найден" in err(ctx)
+    assert not (ctx.home / "skills").exists()

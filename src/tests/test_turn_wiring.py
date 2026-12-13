@@ -538,3 +538,107 @@ def test_run_turn_without_pricing_counts_zero(tmp_path):
 
     assert result.api_calls == 2
     assert result.final_response == "??????"
+
+
+# --- M-3: learning loop в обвязке хода -------------------------------------
+
+
+class _LearningTurnResult:
+    """Результат фейкового хода с историей для learning loop."""
+
+    def __init__(self, messages: list[Any], api_calls: int = 6) -> None:
+        self.messages = messages
+        self.api_calls = api_calls
+        self.final_response = "готово"
+        self.failed = False
+
+
+class LearningTurn:
+    """Фейковый цикл: возвращает заранее собранную историю."""
+
+    messages: list[Any] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        LearningTurn.last_kwargs = kwargs
+
+    async def run(self, prompt: str) -> _LearningTurnResult:
+        return _LearningTurnResult(list(self.messages), api_calls=6)
+
+    last_kwargs: Optional[dict[str, Any]] = None
+
+
+def test_turn_passes_learning_hook_by_default(tmp_path):
+    ctx = make_ctx(tmp_path, turn_factory=LearningTurn)
+    asyncio.run(commands.run_turn_once(ctx, PROFILE, "ключ", "fake-model", "привет"))
+    hook = (LearningTurn.last_kwargs or {}).get("learning")
+    assert hook is not None
+    assert hook.max_candidates_per_day == 3
+
+
+def test_turn_learning_disabled_passes_no_hook(tmp_path):
+    config = Config()
+    config.learning.enabled = False
+    ctx = make_ctx(tmp_path, config=config, turn_factory=LearningTurn)
+    asyncio.run(commands.run_turn_once(ctx, PROFILE, "ключ", "fake-model", "привет"))
+    assert "learning" not in (LearningTurn.last_kwargs or {})
+
+
+def test_run_turn_collects_candidate_without_publishing(tmp_path):
+    from prokop.learning.candidate import candidates_dir, skills_root
+    from prokop.loop.messages import Message
+
+    LearningTurn.messages = [
+        Message(role="user", content="задача"),
+        *[Message(role="assistant", content=None) for _ in range(5)],
+        *[
+            Message(role="tool", content='{"ok": true}', tool_call_id=f"c{i}", tool_name="read")
+            for i in range(8)
+        ],
+        Message(role="assistant", content="готово"),
+    ]
+    try:
+        ctx = make_ctx(tmp_path, turn_factory=LearningTurn)
+        asyncio.run(commands.run_turn_once(ctx, PROFILE, "ключ", "fake-model", "привет"))
+    finally:
+        LearningTurn.messages = []
+
+    assert len(list(candidates_dir(tmp_path / "home").glob("*.json"))) == 1
+    root = skills_root(tmp_path / "home")
+    assert (list(root.rglob("SKILL.md")) if root.exists() else []) == []
+
+
+def test_run_turn_survives_broken_learning_collection(tmp_path, monkeypatch):
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("learning недоступен")
+
+    monkeypatch.setattr(commands, "collect_turn_candidate", boom)
+    ctx = make_ctx(tmp_path, turn_factory=AgentTurn)
+    result = asyncio.run(
+        commands.run_turn_once(ctx, PROFILE, "ключ", "fake-model", "привет")
+    )
+    assert result.completed is True
+    assert result.final_response == "ответ"
+
+
+def test_turn_learning_disabled_writes_nothing(tmp_path):
+    from prokop.learning.candidate import learning_dir
+    from prokop.loop.messages import Message
+
+    config = Config()
+    config.learning.enabled = False
+    LearningTurn.messages = [
+        Message(role="user", content="задача"),
+        *[Message(role="assistant", content=None) for _ in range(5)],
+        *[
+            Message(role="tool", content='{"ok": true}', tool_call_id=f"c{i}", tool_name="read")
+            for i in range(8)
+        ],
+    ]
+    try:
+        ctx = make_ctx(tmp_path, config=config, turn_factory=LearningTurn)
+        asyncio.run(commands.run_turn_once(ctx, PROFILE, "ключ", "fake-model", "привет"))
+    finally:
+        LearningTurn.messages = []
+
+    assert not learning_dir(tmp_path / "home").exists()

@@ -83,6 +83,15 @@ def build_parser() -> argparse.ArgumentParser:
     skills_sub = skills_p.add_subparsers(dest="skills_command", metavar="<подкоманда>")
     skills_list_p = skills_sub.add_parser("list", help="перечислить навыки")
     _add_json_flag(skills_list_p)
+    skills_candidates_p = skills_sub.add_parser(
+        "candidates", help="кандидаты в навыки (learning loop)"
+    )
+    _add_json_flag(skills_candidates_p)
+    skills_promote_p = skills_sub.add_parser(
+        "promote", help="опубликовать кандидата как навык"
+    )
+    skills_promote_p.add_argument("candidate_id", help="идентификатор кандидата")
+    _add_json_flag(skills_promote_p)
 
     # providers list
     providers_p = sub.add_parser("providers", help="провайдеры моделей")
@@ -230,9 +239,15 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         raise CliError(f"неизвестная подкоманда sessions {sub!r}", EXIT_USAGE)
 
     if command == "skills":
-        sub = _require_subcommand(args.skills_command, "skills", "list")
+        sub = _require_subcommand(
+            args.skills_command, "skills", "list|candidates|promote <id>"
+        )
         if sub == "list":
             return commands.skills_list(ctx)
+        if sub == "candidates":
+            return commands.skills_candidates(ctx)
+        if sub == "promote":
+            return commands.skills_promote(ctx, args.candidate_id)
         raise CliError(f"неизвестная подкоманда skills {sub!r}", EXIT_USAGE)
 
     if command == "providers":

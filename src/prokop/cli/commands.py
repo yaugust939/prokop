@@ -27,6 +27,14 @@ from prokop.cron.schedule import parse_schedule
 from prokop.cron.store import JobStore
 from prokop.cron.ticker import Ticker, add_job
 from prokop.home import home_dir, profile_name
+from prokop.learning.candidate import (
+    CandidateError,
+    candidates_today,
+    collect_turn_candidate,
+    list_candidates,
+    promote_candidate,
+)
+from prokop.learning.nudge import NudgeHook
 from prokop.logging_setup import get_logger
 from prokop.loop.turn import AgentTurn
 from prokop.mcp.client import McpClient
@@ -236,6 +244,43 @@ def _unbind_skills_root(token: Any) -> None:
         pass
 
 
+def build_learning_hook(config: Config) -> Optional[NudgeHook]:
+    """Хук learning loop из конфигурации; ``None`` — learning выключен."""
+    learning = getattr(config, "learning", None)
+    if learning is None or not learning.enabled:
+        return None
+    return NudgeHook(
+        max_candidates_per_day=learning.max_candidates_per_day,
+        practices_dir=learning.practices_dir,
+    )
+
+
+def collect_learning_candidates(
+    ctx: Context, config: Config, result: Any
+) -> Optional[dict[str, Any]]:
+    """Собрать кандидата в навык по сообщениям завершённого хода.
+
+    Сбор идёт после ``turn.run`` и никогда не отменяет ход: ошибка learning
+    loop — предупреждение в лог. Публикации здесь нет: только файл кандидата.
+    """
+    learning = getattr(config, "learning", None)
+    if learning is None or not learning.enabled:
+        return None
+    messages = getattr(result, "messages", None) or []
+    if not messages:
+        return None
+    try:
+        return collect_turn_candidate(
+            ctx.home,
+            messages,
+            max_per_day=learning.max_candidates_per_day,
+            api_calls=getattr(result, "api_calls", None),
+        )
+    except Exception as exc:  # noqa: BLE001 — learning не отменяет ход
+        log.warning("learning loop: кандидат не собран: %s", exc)
+        return None
+
+
 async def run_turn_once(
     ctx: Context,
     profile: Any,
@@ -312,10 +357,15 @@ async def run_turn_once(
             "cost_per_1k_in": cost_per_1k_in,
             "cost_per_1k_out": cost_per_1k_out,
         }
+        learning_hook = build_learning_hook(config)
+        if learning_hook is not None:
+            turn_kwargs["learning"] = learning_hook
         if budgets is not None:
             turn_kwargs["budgets"] = budgets
         turn = ctx.turn_factory(**turn_kwargs)
-        return await turn.run(prompt)
+        result = await turn.run(prompt)
+        collect_learning_candidates(ctx, config, result)
+        return result
     finally:
         _unbind_skills_root(skills_token)
         close = getattr(transport, "close", None)
@@ -616,6 +666,58 @@ def skills_list(ctx: Context) -> Result:
     else:
         text = "Навыков нет."
     return Result(data={"skills": rows, "count": len(rows)}, text=text)
+
+
+def skills_candidates(ctx: Context) -> Result:
+    """Перечислить кандидатов в навыки (learning loop)."""
+    items = list_candidates(ctx.home)
+    rows = [
+        {
+            "id": item.get("id"),
+            "kind": item.get("kind"),
+            "name": item.get("name"),
+            "status": item.get("status"),
+            "seen_count": item.get("seen_count", 1),
+            "signals": item.get("signals", {}),
+            "created": item.get("created"),
+        }
+        for item in items
+    ]
+    if rows:
+        text = "\n".join(
+            f"{row['id']}  [{row['status']}]  {row['name']}  seen={row['seen_count']}"
+            for row in rows
+        )
+    else:
+        text = "Кандидатов нет."
+    return Result(
+        data={
+            "candidates": rows,
+            "count": len(rows),
+            "candidates_today": candidates_today(ctx.home),
+        },
+        text=text,
+    )
+
+
+def skills_promote(ctx: Context, candidate_id: str) -> Result:
+    """Опубликовать кандидата как навык профиля (единственный путь публикации)."""
+    try:
+        info = promote_candidate(ctx.home, candidate_id)
+    except CandidateError as exc:
+        raise CliError(str(exc), EXIT_USAGE) from exc
+    data = {
+        "candidate_id": info["candidate_id"],
+        "skill": info["name"],
+        "category": info["category"],
+        "path": info["path"],
+        "generation": info["generation"],
+    }
+    text = (
+        f"Навык {info['name']} опубликован: {info['path']} "
+        f"(generation {info['generation']})"
+    )
+    return Result(data=data, text=text)
 
 
 def providers_list(ctx: Context) -> Result:
@@ -1163,6 +1265,9 @@ def turn(
         raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
 
     text = result.final_response or ""
+    config = ctx.config_loader(ctx.home)
+    learning = getattr(config, "learning", None)
+    learning_enabled = bool(learning is not None and learning.enabled)
     data = {
         "response": text,
         "model": model_name,
@@ -1174,6 +1279,13 @@ def turn(
             "tokens_out": getattr(result, "tokens_out", 0),
             "tool_calls": getattr(result, "tool_calls", 0),
             "wall_s": getattr(result, "wall_s", 0.0),
+        },
+        "learning": {
+            "enabled": learning_enabled,
+            "max_candidates_per_day": int(learning.max_candidates_per_day)
+            if learning_enabled
+            else 0,
+            "candidates_today": candidates_today(ctx.home) if learning_enabled else 0,
         },
     }
     return Result(data=data, text=text)
