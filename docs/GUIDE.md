@@ -481,7 +481,7 @@ print(b.run("echo hello && pwd").output)
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 962 теста
+python -m pytest tests -q        # 1047 тестов
 ```
 
 ## 7. Устранение неполадок
