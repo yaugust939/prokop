@@ -316,3 +316,31 @@ exit 0 и «Просрочек: 54» = пересчёт; legal `--write` — exi
   `completion_ids_synthesized: 0` — адаптер `IdRoutingRuntime` больше не работает,
   остаётся страховкой.
 - Полный прогон: **1570 passed, 1 skipped, 0 failed**; `openspec validate --all --strict` — 25 passed.
+
+---
+
+## Правки по G4 (`accept`) — до архива и коммита
+
+- **Purpose спеки `graph`** заполнен по факту (DSL, валидатор, раннер, `wait`/`resume`,
+  CLI `graph` и рои M4) — заглушки `TBD` в `openspec/specs/graph/spec.md` больше нет.
+- **`spawned` в журнале больше ничего не маскирует**: `results.jsonl` пишет фактический
+  `spawned`/`spawned_total` (15 у роя: 13 веток + сведение + отчёт), рядом
+  `branches` (структурный размер роя, 13) и `spawned_branches` (13). `evidence.json`
+  проверяет `spawned_matches_steps` — перепорождение (`spawned_total > steps`) валит
+  `evidence.ok`, а не прячется за `min()`.
+- **Строка журнала объясняет хеш**: добавлены `as_of`, `source_fingerprint`
+  (`probe_sha256` у пробы, `source_fingerprint` у сроков) и `data_sha256` — видно, какой
+  срез данных дал такой `structure_hash`.
+- **Офлайн-тест падает, а не пропускается**: `tests/test_m4_graphs.py` при отсутствии
+  графов/фикстур даёт `fail` с перечнем отсутствующего (плюс отдельный
+  `test_experiment_present`); `pytest.skip` убран.
+- **Комментарий в `DelegationEngine._run_child`** уточнён: id выдаётся в движке
+  (`record.id`) и уходит делегатору, а результат ребёнка возвращается из `_spawn` уже
+  без id — перенос делается в единственном месте, где совпадают запись реестра и
+  результат.
+- **`report.md` в корне — sweep** (последний прогон): 13 строк, «красных 10, P0 8, P1 2»,
+  колонки без `owner`, персональных данных нет (проверено поиском `owner`/`CASE-` — 0).
+- Прогон после правок: exit 0, `steps=15`, `spawned=15`, `peak=3`, `depth=1`,
+  `fingerprint_changed=0`, ≈$0.0045, срез `2026-12-13T19:56:49Z`;
+  `check_report` — OK. Тесты: **1571 passed**, 1 skipped; `openspec validate --all
+  --strict` — 26 passed.

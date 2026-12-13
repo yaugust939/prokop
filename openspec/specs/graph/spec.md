@@ -1,7 +1,16 @@
 # graph Specification
 
 ## Purpose
-TBD - created by archiving change prokop-graph-m3. Update Purpose after archive.
+
+Граф процесса — способ описать работу агента кодом и исполнить её предсказуемо:
+Python-DSL (`step`, `fan_out`, `when`, `wait`, `loop`) с зависимостями `needs`,
+стабильный `structure_hash`, валидатор с 15 кодами и путём узла, раннер с
+топологическим порядком и fail-closed, durable-пауза `wait` поверх гейтов с
+продолжением `resume`, CLI `graph validate|run|resume|show`. Поверх этого DSL
+собраны рои вехи M4: `sweep-domains` (13 хостов реестра доменов) и
+`legal-deadlines` (сроки картотеки `DL`) — read-only прогоны с машинным учётом
+детей, глубины и стоимости, независимой проверкой отчёта и гейтом на запись.
+
 ## Requirements
 ### Requirement: DSL графа
 

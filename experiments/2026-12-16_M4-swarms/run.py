@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import importlib.util
 import io
 import json
@@ -244,6 +245,27 @@ def branch_step_count(graph) -> int:
         if isinstance(op, FanOutOp):
             total += sum(len(branch) for branch in op.branches)
     return total
+
+
+def slice_fingerprint(graph: str, data_path: Path) -> dict[str, str]:
+    """Отпечаток среза данных: дата среза, отпечаток источника и sha256 файла.
+
+    ``structure_hash`` графа зависит от контекста, а контекст несёт досье/дайджест,
+    то есть — от среза данных. Без этих трёх полей строка журнала не объясняет,
+    какой именно срез дал такой хеш.
+    """
+    payload = data_path.read_bytes()
+    data = json.loads(payload.decode("utf-8"))
+    source = ""
+    if graph == "sweep-domains":
+        source = str(data.get("probe_sha256") or "")
+    else:
+        source = str(data.get("source_fingerprint") or "")
+    return {
+        "as_of": str(data.get("as_of") or ""),
+        "source_fingerprint": source,
+        "data_sha256": hashlib.sha256(payload).hexdigest(),
+    }
 
 
 def validate_graph(graph) -> list[str]:
@@ -768,11 +790,14 @@ def main(argv: list[str] | None = None) -> int:
     # 6. артефакты
     snapshot = runtime.snapshot()
     spawned_total = int(snapshot.get("spawned") or 0)
-    # spawned — дети веток (сам рой: 13 хостов); сведение и отчёт тоже шаги-
-    # делегирования, поэтому полный счёт движка больше (spawned_total).
-    # У графа без fan_out «рой» = все шаги, поэтому spawned совпадает с полным счётом.
+    # spawned — фактический счёт порождений движка: если шаг породил двух детей,
+    # это видно, и в строке журнала, и в проверках evidence. Отдельно пишем
+    # структурный размер роя (branches) и сколько порождений пришлось на ветки
+    # (spawned_branches = spawned_total минус порождения не-веточных шагов).
     branches = branch_step_count(graph)
-    spawned = min(branches, spawned_total) if branches else spawned_total
+    nonbranch_steps = max(0, int(result.steps) - branches) if branches else 0
+    spawned_branches = max(0, spawned_total - nonbranch_steps)
+    slice_info = slice_fingerprint(graph_name, next(iter(artifacts.values())))
     row = {
         "graph": graph_name,
         "run_id": result.run_id,
@@ -780,8 +805,10 @@ def main(argv: list[str] | None = None) -> int:
         "exit_code": result.exit_code,
         "write": bool(args.write),
         "steps": result.steps,
-        "spawned": spawned,
+        "spawned": spawned_total,
         "spawned_total": spawned_total,
+        "branches": branches,
+        "spawned_branches": spawned_branches,
         "peak_children": int(peak),
         "max_depth_reached": int(snapshot.get("max_depth_reached") or 0),
         "wall_s": round(wall, 2),
@@ -789,6 +816,9 @@ def main(argv: list[str] | None = None) -> int:
         "tokens_in": int(snapshot.get("tokens_in") or 0),
         "tokens_out": int(snapshot.get("tokens_out") or 0),
         "fingerprint_changed": changed,
+        "as_of": slice_info["as_of"],
+        "source_fingerprint": slice_info["source_fingerprint"],
+        "data_sha256": slice_info["data_sha256"],
         "gate_id": result.gate_id or "",
         "structure_hash": graph.structure_hash(),
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -815,7 +845,8 @@ def main(argv: list[str] | None = None) -> int:
     if graph_name == "sweep-domains":
         checks.update(
             {
-                "spawned_is_13": row["spawned"] == 13,
+                "branches_is_13": row["branches"] == 13,
+                "spawned_matches_steps": row["spawned_total"] == row["steps"],
                 "peak_children_le_3": row["peak_children"] <= 3,
                 "max_depth_is_1": row["max_depth_reached"] == 1,
                 "status_done": row["status"] == "done",
@@ -824,7 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         ok = (
             not issues
             and changed == 0
-            and row["spawned"] == 13
+            and row["branches"] == 13
+            and row["spawned_total"] == row["steps"]
             and row["peak_children"] <= 3
             and row["max_depth_reached"] == 1
             and row["status"] == "done"
@@ -834,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
         checks.update(
             {
                 "status_expected": row["status"] == expected_status,
+                "spawned_le_steps": row["spawned_total"] <= row["steps"],
                 "gate_present": (
                     bool(row["gate_id"]) if args.write and not args.resume else True
                 ),
@@ -844,6 +877,7 @@ def main(argv: list[str] | None = None) -> int:
             and changed == 0
             and row["status"] == expected_status
             and checks["gate_present"]
+            and checks["spawned_le_steps"]
         )
 
     evidence, marker = write_evidence(
@@ -857,9 +891,14 @@ def main(argv: list[str] | None = None) -> int:
             "steps": row["steps"],
             "spawned": row["spawned"],
             "spawned_total": spawned_total,
+            "branches": row["branches"],
+            "spawned_branches": row["spawned_branches"],
             "peak_children": row["peak_children"],
             "max_depth_reached": row["max_depth_reached"],
             "fingerprint_changed": changed,
+            "as_of": row["as_of"],
+            "source_fingerprint": row["source_fingerprint"],
+            "data_sha256": row["data_sha256"],
             "report": str(report_path.relative_to(EXPERIMENT_DIR)),
             "report_issues": issues,
             "checks": checks,
@@ -881,9 +920,11 @@ def main(argv: list[str] | None = None) -> int:
 
     log(
         f"[harness] итог: status={row['status']} exit={result.exit_code} steps={row['steps']} "
-        f"spawned={row['spawned']} (всего детей {spawned_total}) peak={row['peak_children']} "
+        f"spawned={row['spawned_total']} (веток {row['branches']}, "
+        f"детей веток {row['spawned_branches']}) peak={row['peak_children']} "
         f"depth={row['max_depth_reached']} cost=${row['cost']:.4f} "
-        f"tokens={row['tokens_in']}/{row['tokens_out']} wall={row['wall_s']}s"
+        f"tokens={row['tokens_in']}/{row['tokens_out']} wall={row['wall_s']}s "
+        f"срез={row['as_of'] or 'n/a'}"
     )
     for issue in issues:
         log(f"[harness] отчёт: {issue}")

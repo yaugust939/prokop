@@ -34,10 +34,29 @@ FIXTURES = EXPERIMENT / "data" / "fixtures"
 EXPECTED_HOSTS = 13
 COUNTER = itertools.count(1)
 
-pytestmark = pytest.mark.skipif(
-    not (GRAPHS / "sweep-domains.py").is_file(),
-    reason="эксперимент M4 (graphs/) отсутствует в чекауте",
-)
+
+def _require_experiment() -> None:
+    """Эксперимент M4 — часть репозитория: его отсутствие это провал, не пропуск.
+
+    Молчаливый ``skip`` прятал бы поломку (например, переименованный каталог или
+    потерянные графы), поэтому здесь жёсткий ``fail`` с перечнем того, чего нет.
+    """
+    required = [
+        GRAPHS / "sweep-domains.py",
+        GRAPHS / "legal-deadlines.py",
+        GRAPHS / "_common.py",
+        EXPERIMENT / "data" / "domains.yaml",
+        FIXTURES / "probe.json",
+        FIXTURES / "deadlines.json",
+    ]
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        pytest.fail(
+            "эксперимент M4 отсутствует в чекауте: нет "
+            + ", ".join(missing)
+            + " (графы-рои и фикстуры должны лежать в репозитории)",
+            pytrace=False,
+        )
 
 
 def load_graph_module(name: str):
@@ -58,13 +77,16 @@ def load_graph_module(name: str):
 @pytest.fixture()
 def offline(monkeypatch) -> None:
     """Переключить оба графа на синтетические фикстуры (ни одного похода в сеть)."""
-    for path in (FIXTURES / "probe.json", FIXTURES / "deadlines.json"):
-        if not path.is_file():
-            pytest.skip(f"нет фикстуры {path.name}")
+    _require_experiment()
     monkeypatch.setenv("M4_DOMAINS", str(EXPERIMENT / "data" / "domains.yaml"))
     monkeypatch.setenv("M4_PROBE", str(FIXTURES / "probe.json"))
     monkeypatch.setenv("M4_DEADLINES", str(FIXTURES / "deadlines.json"))
     monkeypatch.setenv("M4_WRITE", "0")
+
+
+def test_experiment_present() -> None:
+    """Графы и фикстуры эксперимента лежат в репозитории (иначе — провал, не skip)."""
+    _require_experiment()
 
 
 def branch_nodes(graph) -> list:

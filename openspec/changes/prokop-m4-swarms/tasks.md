@@ -127,4 +127,17 @@
   §4 (этап 7) и §5 (блок «Рои»); `docs/GUIDE.md` — пример `graph run` и ссылка на
   `experiments/2026-12-16_M4-swarms/`; `BACKLOG.md` — W12 «сделано 16.12».
 - [x] 10.4 Change **не архивируется**: архив — после ревью (G4) и интеграции, как у
-  предыдущих вех.
+  предыдущих вех — факт: `openspec/changes/prokop-m4-swarms/` лежит вне `archive/`,
+  `openspec validate --all --strict` его видит (26 passed).
+- [x] 10.5 Purpose базовой спеки `graph` был заглушкой («TBD - created by archiving
+  change prokop-graph-m3») — заполнен по факту после `accept` от G4: DSL, валидатор,
+  раннер, `wait`/`resume`, CLI `graph` и рои M4 (`sweep-domains`, `legal-deadlines`) —
+  факт: `openspec/specs/graph/spec.md` больше не содержит `TBD`,
+  `openspec validate --all --strict` зелёный.
+- [x] 10.6 Правки по G4 до коммита: `run.py` пишет фактический `spawned` (без
+  маскировки `min`), отдельно `branches`/`spawned_branches`, в строку журнала добавлены
+  `as_of`/`source_fingerprint`/`data_sha256` (объясняют зависимость `structure_hash` от
+  среза); проверка `spawned_matches_steps` в `evidence`; офлайн-тест при отсутствии
+  графов **падает**, а не пропускается; уточнён комментарий в
+  `DelegationEngine._run_child`; `report.md` в корне — отчёт `sweep-domains` без
+  персональных данных.
