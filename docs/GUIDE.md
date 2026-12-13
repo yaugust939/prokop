@@ -640,7 +640,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 1570 passed, 1 skipped
+python -m pytest tests -q        # 1571 passed, 1 skipped
 ```
 
 ## 7. Устранение неполадок
