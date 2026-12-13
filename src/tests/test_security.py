@@ -24,7 +24,7 @@ from prokop.security.policy import (
     path_forms,
 )
 from prokop.security.redact import MASK, is_secret_key, mask_payload, mask_text
-from prokop.tools.dispatcher import handle_function_call
+from prokop.tools.dispatcher import handle_function_call, is_preapproved, mark_preapproved
 from prokop.tools.registry import Tool, ToolRegistry
 
 RUN_COMMAND_SCHEMA = {
@@ -272,6 +272,62 @@ def test_dispatcher_blocks_hardline_even_with_allow(policy_env):
     registry = make_registry()
     payload = call_run_command(registry, "rm -rf /")
     assert "запрещена политикой" in payload["error"]
+
+
+# --- предодобрение гейтом (продолжение хода) ------------------------------
+
+
+def make_approval(preapproved: bool = True) -> tuple[Any, list[tuple[str, str]]]:
+    """Колбэк подтверждения с записью вызовов; опционально — с меткой гейта."""
+    calls: list[tuple[str, str]] = []
+
+    async def approve(name: str, command: str) -> bool:
+        calls.append((name, command))
+        return True
+
+    return (mark_preapproved(approve) if preapproved else approve), calls
+
+
+def test_preapproved_ask_does_not_write_second_ask(policy_env):
+    """Пауза уже зафиксирована гейтом: повторного ``ask`` и вопроса нет."""
+    write_config(policy_env / "test", {})
+    registry = make_registry()
+    approval, calls = make_approval()
+
+    payload = call_run_command(registry, "eval echo hi", approval=approval)
+
+    assert payload == {"ok": True}
+    assert calls == [], "предодобренный колбэк не спрашивается повторно"
+    assert AuditLog(policy_env / "test").tail(5) == [], "повторный ask не пишется"
+    assert is_preapproved(approval) is True
+
+
+def test_plain_approval_still_writes_one_ask(policy_env):
+    """Обычный путь не меняется: один ``ask`` и один вопрос человеку."""
+    write_config(policy_env / "test", {})
+    registry = make_registry()
+    approval, calls = make_approval(preapproved=False)
+
+    payload = call_run_command(registry, "eval echo hi", approval=approval)
+
+    assert payload == {"ok": True}
+    assert calls == [("run_command", "eval echo hi")]
+    rows = AuditLog(policy_env / "test").tail(5)
+    assert [row["decision"] for row in rows] == ["ask"]
+
+
+def test_preapproved_does_not_bypass_policy_deny(policy_env):
+    """Метка снимает только вопрос, но не запрет политики."""
+    write_config(policy_env / "test", {"security": {"commands": {"deny": ["curl *"]}}})
+    registry = make_registry()
+    approval, calls = make_approval()
+
+    payload = call_run_command(registry, "curl https://example.com", approval=approval)
+
+    assert "запрещена политикой" in payload["error"]
+    assert calls == []
+    rows = AuditLog(policy_env / "test").tail(5)
+    assert [row["decision"] for row in rows] == ["deny"]
 
 
 # --- снимки и политика путей ---------------------------------------------

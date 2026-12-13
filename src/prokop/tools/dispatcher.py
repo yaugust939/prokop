@@ -34,6 +34,26 @@ _STRUCTURAL_RE = re.compile(
 #: Колбэк подтверждения опасных операций.
 ApprovalCallback = Callable[[str, str], Awaitable[bool]]
 
+#: Атрибут колбэка: подтверждение уже получено гейтом (продолжение хода).
+PREAPPROVED_ATTR = "__prokop_preapproved__"
+
+
+def mark_preapproved(callback: ApprovalCallback) -> ApprovalCallback:
+    """Пометить колбэк как предодобренный гейтом (используется в ``resume``).
+
+    Такой колбэк отвечает «да» без второго вопроса: пауза уже зафиксирована
+    записью гейта, а ответ человека — действием ``gate.approve``. Диспетчер
+    по этой метке не пишет повторное решение политики (иначе на один гейт
+    приходилось бы два ``ask``).
+    """
+    setattr(callback, PREAPPROVED_ATTR, True)
+    return callback
+
+
+def is_preapproved(approval: Optional[Any]) -> bool:
+    """Подтверждение уже дано гейтом (метка на колбэке)?."""
+    return bool(getattr(approval, PREAPPROVED_ATTR, False))
+
 
 class ToolDispatchError(Exception):
     """Ошибка исполнения инструмента."""
@@ -89,14 +109,18 @@ async def handle_function_call(
     command_text = _command_text(args)
     if name == "run_command" and command_text is not None:
         decision = get_policy().check_command(command_text)
-        # В аудит — команда с замаскированными секретами: токены не храним.
-        get_audit().record(
-            replace(decision, subject=mask_text(decision.subject)),
-            source=f"tool:{name}",
-        )
+        # Предодобрение гейтом снимает только сам факт вопроса: запрет
+        # политики по-прежнему пишется и блокирует вызов.
+        already_approved = is_preapproved(approval)
+        if not (already_approved and decision.decision is Decision.ASK):
+            # В аудит — команда с замаскированными секретами: токены не храним.
+            get_audit().record(
+                replace(decision, subject=mask_text(decision.subject)),
+                source=f"tool:{name}",
+            )
         if decision.decision is Decision.DENY:
             return _format_error(f"команда запрещена политикой: {decision.reason}", 2000)
-        if decision.decision is Decision.ASK:
+        if decision.decision is Decision.ASK and not already_approved:
             if approval is None or not await approval(name, command_text):
                 return _format_error("команда не одобрена пользователем", 2000)
 

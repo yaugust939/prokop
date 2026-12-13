@@ -47,7 +47,7 @@ from prokop.loop.system_prompt import SystemPromptState, build_system_prompt, is
 from prokop.logging_setup import get_logger
 from prokop.memory.injection import inject_into_user_message
 from prokop.memory.manager import MemoryManager
-from prokop.tools.dispatcher import handle_function_call
+from prokop.tools.dispatcher import handle_function_call, mark_preapproved
 from prokop.tools.registry import ToolRegistry
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
@@ -86,8 +86,13 @@ def _accepts_messages(hook: Any) -> bool:
     )
 
 
+@mark_preapproved
 async def _allow_all(name: str, command: str) -> bool:
-    """Одобрение для продолжения после паузы: человек уже ответил на гейт."""
+    """Одобрение для продолжения после паузы: человек уже ответил на гейт.
+
+    Метка :func:`prokop.tools.dispatcher.mark_preapproved` говорит диспетчеру,
+    что решение политики уже принято гейтом: второй ``ask`` не пишется.
+    """
     return True
 
 

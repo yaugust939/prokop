@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
+import pytest
+
 from prokop.cli import commands
 from prokop.cli.commands import EXIT_PAUSED, EXIT_USAGE, Context
 from prokop.cli.main import EXIT_OK, main
@@ -453,3 +455,130 @@ def test_paths_used_by_cli_export_are_profile_dirs(tmp_path):
 
     assert (ctx.home / run_export.JOURNAL_DIR / f"{paused['run_id']}.jsonl").exists()
     assert (ctx.home / run_export.HANDOFF_DIR / f"{paused['run_id']}.json").exists()
+
+
+# --- A6: один ask на policy-ASK гейт (пауза + resume) ---------------------
+
+
+def read_audit(path: Path) -> list[dict[str, Any]]:
+    """Записи журнала безопасности (битые строки пропускаются)."""
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            rows.append(data)
+    return rows
+
+
+@pytest.fixture()
+def isolated_profile(home):
+    """Профиль процесса = профиль контекста: гейт и диспетчер пишут в один журнал."""
+    from prokop.security import audit as audit_mod
+    from prokop.security import policy as policy_mod
+
+    policy_mod.reset_policy()
+    audit_mod.reset_audit()
+    yield home
+    policy_mod.reset_policy()
+    audit_mod.reset_audit()
+
+
+def test_policy_ask_recorded_once_across_pause_and_resume(isolated_profile, tmp_path):
+    """policy-ASK: после turn --gate + turns resume ровно один ask и один gate.approve."""
+    queue = [tool_call(DANGEROUS), ModelResponse(content="готово")]
+    ctx = make_ctx(tmp_path, queue)
+    ctx.home = isolated_profile / "test"
+
+    paused = pause_turn(ctx)
+
+    audit_path = ctx.home / "logs" / "security.jsonl"
+    assert [row.get("decision") for row in read_audit(audit_path)] == ["ask"]
+
+    ctx.stdout = io.StringIO()
+    assert (
+        main(["--json", "turns", "resume", paused["turn_id"]], context=ctx)
+        == EXIT_OK
+    )
+    assert out_json(ctx)["status"] == "completed"
+
+    rows = read_audit(audit_path)
+    asks = [row for row in rows if row.get("decision") == "ask"]
+    approvals = [
+        row
+        for row in rows
+        if row.get("kind") == "action" and row.get("action") == "gate.approve"
+    ]
+    assert len(asks) == 1, rows
+    assert len(approvals) == 1, rows
+    assert len(rows) == 2, "лишних решений на один гейт нет"
+
+    store = SessionStore(ctx.home)
+    try:
+        state = turn_state.load(store, paused["turn_id"])
+        assert state.status == "completed"
+        tool_messages = [m for m in state.messages if m.role == "tool"]
+        assert len(tool_messages) == 1, "одобренный вызов исполнен один раз"
+        assert "отклонено" not in (tool_messages[0].content or "")
+    finally:
+        store.close()
+
+    ctx.stderr = io.StringIO()
+    assert main(["turns", "resume", paused["turn_id"]], context=ctx) == EXIT_USAGE
+    assert len(read_audit(audit_path)) == 2, "повторный resume не пишет аудит"
+
+
+def test_config_trigger_resume_writes_no_ask(isolated_profile, tmp_path):
+    """gates.tools (trigger=config): в журнале нет ask, только pause/approve/allow."""
+    config = make_config()
+    config.gates.tools = ["run_command"]
+    queue = [tool_call(["python", "--version"]), ModelResponse(content="готово")]
+    ctx = make_ctx(tmp_path, queue, config=config)
+    ctx.home = isolated_profile / "test"
+
+    paused = pause_turn(ctx)
+    audit_path = ctx.home / "logs" / "security.jsonl"
+    initial = read_audit(audit_path)
+    assert all(row.get("decision") != "ask" for row in initial)
+
+    ctx.stdout = io.StringIO()
+    assert (
+        main(["--json", "turns", "resume", paused["turn_id"]], context=ctx)
+        == EXIT_OK
+    )
+
+    rows = read_audit(audit_path)
+    assert [row for row in rows if row.get("decision") == "ask"] == []
+    actions = [row["action"] for row in rows if row.get("kind") == "action"]
+    assert actions == ["gate.pause", "gate.approve"]
+    assert [row["decision"] for row in rows if "decision" in row] == ["allow"]
+
+
+def test_resume_passes_preapproved_approval_to_dispatcher(monkeypatch, tmp_path):
+    """Продолжение идёт с предодобрением: диспетчер не спрашивает повторно."""
+    import prokop.loop.turn as turn_module
+
+    seen: list[Any] = []
+    real = turn_module.handle_function_call
+
+    async def spy(name, args, *, registry=None, approval=None):
+        seen.append(approval)
+        return await real(name, args, registry=registry, approval=approval)
+
+    monkeypatch.setattr(turn_module, "handle_function_call", spy)
+
+    queue = [tool_call(DANGEROUS), ModelResponse(content="готово")]
+    ctx = make_ctx(tmp_path, queue)
+    paused = pause_turn(ctx)
+    ctx.stdout = io.StringIO()
+    assert main(["turns", "resume", paused["turn_id"]], context=ctx) == EXIT_OK
+
+    assert seen, "инструмент исполнялся"
+    assert all(getattr(item, "__prokop_preapproved__", False) for item in seen)
