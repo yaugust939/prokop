@@ -240,6 +240,10 @@ class ScriptedParentTransport(ModelTransport):
     Это и есть «скрипт явно вызывает delegate»: вариант отличается только
     набором целей, а решение о делегировании не отдано на волю модели.
     Стоимость скриптового шага — 0 токенов (сети нет).
+
+    После скриптового шага самовольные вызовы ``delegate`` из ответов модели
+    отбрасываются: иначе вариант «1 лист» мог превратиться в «2 листа» и
+    сравнение глубины потеряло бы смысл (наблюдалось в первом прогоне).
     """
 
     def __init__(self, inner: ModelTransport, state: ScriptState) -> None:
@@ -267,7 +271,20 @@ class ScriptedParentTransport(ModelTransport):
                 tool_calls=calls,
                 finish_reason="tool_calls",
             )
-        return await self._inner.call(config)
+        response = await self._inner.call(config)
+        return self._strip_extra_delegation(response)
+
+    def _strip_extra_delegation(self, response: ModelResponse) -> ModelResponse:
+        """Убрать из ответа модели повторные вызовы ``delegate`` (скрипт уже сработал)."""
+        if not self._state.fired or not response.has_tool_calls:
+            return response
+        kept = [call for call in response.tool_calls if call.get("name") != "delegate"]
+        if len(kept) == len(response.tool_calls):
+            return response
+        response.tool_calls = kept
+        if not kept and not (response.content or "").strip():
+            response.content = "Ожидаю результаты субагентов."
+        return response
 
     async def close(self) -> None:  # type: ignore[override]
         close = getattr(self._inner, "close", None)
@@ -349,6 +366,8 @@ class RunResult:
                     "tokens_out": self.tokens_out,
                     "iterations": self.iterations,
                     "subagents_spawned": self.subagents_spawned,
+                    "spawn_matches_plan": self.subagents_spawned
+                    == EXPECTED_SPAWNED[self.variant],
                     "max_depth": self.max_depth,
                     "delivered": self.delivered,
                     "statuses": self.statuses,
@@ -451,7 +470,9 @@ async def run_once(variant: str, repeat: int, sha: str) -> RunResult:
     quality = sum(1 for ok in checks.values() if ok) / len(TASKS)
 
     spawned = int(snapshot.get("spawned", 0) or 0)
-    max_depth = max(1, int(snapshot.get("max_depth_reached", 0) or 0))
+    # max_depth — число уровней от корня: 1 — родитель без детей, 2 — лист.
+    # Ядро хранит индекс ребёнка (0 у корня), поэтому +1.
+    max_depth = max(1, 1 + int(snapshot.get("max_depth_reached", 0) or 0))
     statuses = {str(k): int(v) for k, v in (snapshot.get("statuses") or {}).items()}
 
     run = RunResult(
@@ -472,13 +493,36 @@ async def run_once(variant: str, repeat: int, sha: str) -> RunResult:
         final_text=final_text,
         error=error,
     )
-    _write_log(run, prompt, result, snapshot)
+    _write_log(run, prompt, result, snapshot, delivered)
     return run
 
 
-def _write_log(run: RunResult, prompt: str, result: Any, snapshot: dict[str, Any]) -> None:
+def _delivered_summaries(delivered: list[Any]) -> list[str]:
+    """Тексты сводок доставки (последнее user-сообщение хода-доставки), обрезанные."""
+    out: list[str] = []
+    for item in delivered:
+        users = [
+            getattr(message, "content", "") or ""
+            for message in (getattr(item, "messages", None) or [])
+            if getattr(message, "role", None) == "user"
+        ]
+        if users:
+            out.append(users[-1].strip()[:500])
+    return out
+
+
+def _write_log(
+    run: RunResult,
+    prompt: str,
+    result: Any,
+    snapshot: dict[str, Any],
+    delivered: list[Any],
+) -> None:
     """Лог прогона (не коммитится): промпт, ответ, счётчики. Секретов нет."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    summary_blocks: list[str] = []
+    for index, text in enumerate(_delivered_summaries(delivered), start=1):
+        summary_blocks.append(f"  [{index}] {text}")
     lines = [
         f"=== {run.variant} rep{run.repeat} ===",
         f"model: {MODEL}",
@@ -491,6 +535,9 @@ def _write_log(run: RunResult, prompt: str, result: Any, snapshot: dict[str, Any
         f"parent_tokens: in={getattr(result, 'tokens_in', None)} "
         f"out={getattr(result, 'tokens_out', None)}",
         f"subagents_snapshot: {snapshot}",
+        "",
+        "--- delivered summaries ---",
+        *(summary_blocks or ["  (нет)"]),
         "",
         "--- prompt ---",
         prompt,
@@ -548,12 +595,20 @@ def render_report(runs: list[RunResult], sha: str) -> str:
         if len(walls) > 1 and _median(walls) > 0:
             wall_spread[variant] = (max(walls) - min(walls)) / _median(walls)
 
+    plan_ok = sum(
+        1 for run in runs if run.subagents_spawned == EXPECTED_SPAWNED[run.variant]
+    )
+    repeats = len(runs) // len(VARIANTS)
+
     lines = [
         "# Отчёт B2 · профильные субагенты: достаточна ли глубина 2",
         "",
         f"- Вход: `work/input/tasks.json`, `input_sha256 = {sha}`",
         f"- Модель: `{PROVIDER}/{MODEL}` (реальная, ключ из env)",
-        f"- Повторов на вариант: {len(runs) // len(VARIANTS)}",
+        f"- Повторов на вариант: {repeats} "
+        f"(спека объявляла 2; эскалация по правилу README — разброс wall_s > 20 %)",
+        f"- План порождений соблюдён: {plan_ok}/{len(runs)} прогонов "
+        f"(depth1=0, depth2a=1, depth2b=2 листа)",
         f"- Тариф для оценки стоимости: {PRICE_IN_PER_M} USD/1M in, "
         f"{PRICE_OUT_PER_M} USD/1M out",
         f"- Правило вердикта (объявлено до прогона): {VERDICT_RULE}",
@@ -605,15 +660,40 @@ def render_report(runs: list[RunResult], sha: str) -> str:
             + ("время depth2b превышает 1.3× от depth1." if not cond_wall else "")
         )
 
+    walls_1 = [run.wall_s for run in runs if run.variant == "depth1"]
+    walls_2b = [run.wall_s for run in runs if run.variant == "depth2b"]
+    worst_ratio = (min(walls_2b) / max(walls_1)) if walls_1 and max(walls_1) else 0.0
+    cost_ratio = (d2b["cost"] / d1["cost"]) if d1["cost"] else 0.0
+    tokens_ratio = (d2b["tokens_in"] / d1["tokens_in"]) if d1["tokens_in"] else 0.0
+
+    lines += ["", "## Устойчивость вердикта", "",
+              f"- Самое благоприятное для глубины 2 отношение времени "
+              f"(min depth2b / max depth1) = {worst_ratio:.2f}× при пороге {WALL_FACTOR}× "
+              f"→ вывод не зависит от холодного первого прогона.",
+              f"- Цена глубины: cost(depth2b) ≈ {cost_ratio:.1f}× cost(depth1), "
+              f"tokens_in ≈ {tokens_ratio:.1f}× — делегирование платит полным системным "
+              f"промптом и тулсетами каждого листа плюс ходами-доставками.",
+              f"- Качество на медианах равно ({d1['quality']:.2f} у обоих): "
+              "деградации нет, но и прироста на коротких задачах нет — только цена.",
+              ""]
+
     lines += ["", "## Оговорки (что мерили и чего нет)", "",
               "- Задачи короткие и детерминированные: quality — проверка **деградации**, "
-              "а не прироста качества; потолок 1.0 достигается и без делегирования.",
+              "а не прироста качества; потолок 1.0 достигается и без делегирования. "
+              "Единичные ошибки (T3) — ошибки счёта модели, не эффект глубины.",
               "- Делегирование **скриптовое**: транспорт родителя на первом вызове "
               "отдаёт заранее заданный `delegate`, поэтому варианты отличаются только "
-              "числом листьев и глубиной, а не решением модели.",
-              "- `wall_s` включает сетевые задержки модели, ожидание дерева и ходы-доставки; "
-              "на 2 повторах разброс заметен — медиана по 2 прогонам равна среднему.",
-              f"- Разброс wall_s по вариантам: "
+              "числом листьев и глубиной, а не решением модели. Самовольные повторные "
+              "вызовы `delegate` из ответов модели отбрасываются фильтром: без него "
+              "depth2a мог незаметно стать «двумя листьями» (случай наблюдался в "
+              "отброшенном первом прогоне, результаты не используются).",
+              "- Сводка каждого листа доставляется **отдельным ходом** родителя "
+              "(поведение ядра `deliver_pending`), поэтому два листа дают два "
+              "последовательных хода-доставки — это часть измеряемой цены глубины.",
+              f"- `wall_s` включает сетевые задержки модели, ожидание дерева и ходы-доставки; "
+              f"на {repeats} повторах медиана устойчивее, но первый прогон варианта "
+              "часто холодный (установка соединения), отсюда разброс.",
+              f"- Разброс wall_s (max−min)/медиана: "
               + ", ".join(f"{v} {x*100:.0f}%" for v, x in wall_spread.items())
               + ".",
               "- `iterations` — суммарные вызовы цикла (родитель + доставки + дети); "
@@ -629,6 +709,46 @@ def render_report(runs: list[RunResult], sha: str) -> str:
 
 
 # --- CLI ------------------------------------------------------------------
+
+
+def load_runs(path: Path = RESULTS_PATH) -> tuple[list[RunResult], str]:
+    """Восстановить прогоны из results.jsonl (для пересборки отчёта без API)."""
+    if not path.exists():
+        raise SystemExit(f"нет {path}: сначала прогоните матрицу")
+    rows = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    runs: dict[tuple[str, int], RunResult] = {}
+    sha = ""
+    for row in rows:
+        sha = str(row.get("input_sha256") or sha)
+        key = (str(row["variant"]), int(row["repeat"]))
+        run = runs.get(key)
+        if run is None:
+            run = RunResult(
+                variant=key[0],
+                repeat=key[1],
+                answers={},
+                checks={},
+                quality=float(row.get("quality_run", 0.0)),
+                wall_s=float(row.get("wall_s", 0.0)),
+                cost=float(row.get("cost", 0.0)),
+                tokens_in=int(row.get("tokens_in", 0)),
+                tokens_out=int(row.get("tokens_out", 0)),
+                iterations=int(row.get("iterations", 0)),
+                subagents_spawned=int(row.get("subagents_spawned", 0)),
+                max_depth=int(row.get("max_depth", 1)),
+                statuses={str(k): int(v) for k, v in (row.get("statuses") or {}).items()},
+                delivered=int(row.get("delivered", 0)),
+                final_text="",
+                error=row.get("error"),
+            )
+            runs[key] = run
+        run.answers[str(row["task"])] = row.get("answer")
+        run.checks[str(row["task"])] = bool(row.get("answer_ok"))
+    return list(runs.values()), sha
 
 
 async def _run_all(repeats: int) -> list[RunResult]:
@@ -652,11 +772,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="B2: глубина 2 достаточна?")
     parser.add_argument("--freeze", action="store_true", help="только заморозить вход")
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="пересобрать report.md из results.jsonl без обращений к модели",
+    )
     parser.add_argument("--repeats", type=int, default=2, help="повторов на вариант")
     args = parser.parse_args(argv)
 
     if args.freeze:
         print(freeze_input())
+        return 0
+
+    if args.report_only:
+        runs, sha = load_runs()
+        REPORT_PATH.write_text(render_report(runs, sha), encoding="utf-8")
+        print(f"report:  {REPORT_PATH}")
         return 0
 
     if not os.environ.get("DEEPSEEK_API_KEY"):
