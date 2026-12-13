@@ -1,5 +1,7 @@
 # Handoff · M4, волна 1 (0.7.0) · роль кодер
 
+> Волна 2 (`sweep-domains`, `legal-deadlines`) — во второй части файла.
+
 Ветка `feat/m4-swarms` от `main` (`f920fa4`). Коммиты: `ce1ccdb` (T1–T4), `b480407` (DER-даты).
 `main` не тронут, версия не бампалась (0.7.0 — T10).
 
@@ -96,3 +98,84 @@ cd src; python -m pytest tests -q
 mismatch 1, dns 5, 404 2); `deadlines` → `total=148, overdue=54`; `fingerprint` → `changed=0`;
 `pytest` → `1558 passed, 0 failed`. Логи прогона — `experiments\2026-12-16_M4-swarms\logs\`.
 Пуш: `gitverse` и `origin`, ветка `feat/m4-swarms` (`ce1ccdb..b480407`); `main` = `f920fa4`.
+
+---
+
+# Handoff · M4, волна 2 (0.7.0): два графа-роя · роль кодер
+
+Ветка `feat/m4-swarms` поверх `d1839ec`. Задачи T5 (`sweep-domains`) и T6 (`legal-deadlines`).
+`src/prokop/**`, `bench/**`, `SERV_*` — не тронуты; версия не бампалась (0.7.0 — T10).
+
+## 1. Цель и критерий
+
+Два роя собираются из DSL графа, проходят `graph validate` без замечаний, а форма роя
+проверяется машиной: 13 веток/лимит 3/15 шагов/`max_steps=32` у доменов; развилка
+«есть просрочка» и гейт записи только в режиме `M4_WRITE=1` у сроков.
+
+## 2. Что сделано
+
+| Задача | Файл | Что внутри |
+|---|---|---|
+| T5 | `graphs/_common.py` | `slug()` по `^[a-z0-9][a-z0-9_-]{0,63}$`; загрузчики `domains.yaml`/`probe.json`/`deadlines.json` по `M4_DOMAINS`/`M4_PROBE`/`M4_DEADLINES` с дефолтами; шаблоны целей и контекстов; контракт сводки `VERDICT=OK\|WARN\|FAIL;EVIDENCE=…` (`SUMMARY_CONTRACT`, `summary_ok`, `parse_summary`); `sys_path()`; досье хоста и дайджест сроков |
+| T5 | `graphs/sweep-domains.py` | `build() -> Graph`: 13 `step` (role=leaf, `context` — досье из пробы), `fan_out(limit=3)`, `consolidate` (`context_from` 13 id), `report`; `max_steps=32` |
+| T6 | `graphs/legal-deadlines.py` | `build(write=None)`, режим из `M4_WRITE` (0/1): `triage → when(escalate) → report`; при записи — `wait(approve_write)` и `step(write_request)` (только payload, без исполнения) |
+| T5/T6 | `handoff.md` | этот раздел (предыдущий — волна 1, не переписан) |
+
+`build()` доменов — чистая функция: ни `now()`, ни `random`, ни абсолютных путей в `goal`/`context`
+(проверено: ни в одной ветке нет `D:\`/`D:/`); порядок веток = порядок `domains.yaml`.
+
+## 3. Чем проверено
+
+```text
+prokop --json graph validate ...\graphs\sweep-domains.py
+  {"ok": true, "codes": [], "structure_hash": "2e6659cdda21d96895efbc87068e4622a3cfdb42ef429a423c9cc0f82419699b"}
+  веток 13 · limit 3 · step_count 15 · max_steps 32 · hash совпал в двух запусках
+
+prokop --json graph validate ...\graphs\legal-deadlines.py            (read-only)
+  {"ok": true, "codes": [], "structure_hash": "5b569fe4c17be8859c3fed56eaf3c557c69567d8a61c0033e8ed0fa21a17206d"}
+  узлы triage/escalate/report (+escalation_note|routine_note), шагов 4, узла approve_write нет
+
+M4_WRITE=1 prokop --json graph validate ...\graphs\legal-deadlines.py
+  {"ok": true, "codes": [], "structure_hash": "a44e89215cfdc33b39b1058a09ace754cb5bc5cb39053e81d9fdd9576a97af39"}
+  узлы triage/escalate/report/approve_write/write_request, шагов 5, гейт attention="юрист / человек"
+
+стабильность: по два запуска в каждом режиме → хеш одинаков; read-only ≠ write
+pytest: 1558 passed, 1 skipped, 0 failed
+openspec validate --all --strict: 25 passed, 0 failed
+ruff check / ruff format --check: All checks passed / already formatted
+деградация входа: без work/probe.json → ok:true; без work/deadlines.json → ok:true
+```
+
+## 4. Риски и расхождения
+
+- **`sys.path.insert(0, Path(__file__).parent)` в буквальном виде не работает**: в Python 3.13
+  импорт не видит объекты `Path` в `sys.path` (проверено — `ModuleNotFoundError: _common`).
+  В обоих графах стоит `sys.path.insert(0, str(Path(__file__).parent))`.
+- **`title` в дайджесте сроков пуст**: `work/deadlines.json` волны 1 не содержит `title`
+  (T3 сознательно не переносил заголовки — там ФИО), поэтому дайджест идёт по
+  `id/date/days_left/owner/case` и честно пишет, что заголовков нет. Код поддерживает
+  `title` с обрезкой до 120 символов и подставит его, как только поле появится в срезе.
+- **`structure_hash` зависит от данных**: движок включает `context` в хеш, а контекст несёт
+  дайджест/досье. Хеш стабилен при неизменных `probe.json`/`deadlines.json` (это и проверено),
+  но изменится при обновлении среза — это свойство модели графа, а не нестабильность сборки.
+- **`wait` не считается шагом**: в режиме записи шагов 5 (triage, escalation_note, routine_note,
+  report, write_request), верхнеуровневых узлов 5 вместе с гейтом. `step_count()` про гейт не знает.
+- **Запись в `SERV_URIST` графом не выполняется никогда**: `write_request` только формирует
+  payload, гейт `approve_write` ждёт человека; исполнение — отдельный change.
+- **Нет `data/domains.yaml` → граф не собирается**: файл коммитится вместе с графом, поэтому
+  это не деградация, а явная ошибка входа (CLI: «файл графа не загрузился»).
+
+## 5. Для приёмки
+
+```powershell
+cd D:\HARNESS\prokop
+prokop --json graph validate experiments\2026-12-16_M4-swarms\graphs\sweep-domains.py
+prokop --json graph validate experiments\2026-12-16_M4-swarms\graphs\legal-deadlines.py
+$env:M4_WRITE="1"; prokop --json graph validate experiments\2026-12-16_M4-swarms\graphs\legal-deadlines.py
+cd src; python -m pytest tests -q
+cd ..; openspec validate --all --strict
+```
+
+Ожидаемо: `ok:true` и `codes:[]` во всех трёх validate; `5b569fe4…` (read-only) ≠ `a44e8921…` (write);
+`2e6659cd…` у доменов; `pytest` 1558 passed; openspec 25 passed. Логи — `logs\g1..g5*.log`.
+
