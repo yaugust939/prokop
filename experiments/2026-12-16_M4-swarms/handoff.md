@@ -179,3 +179,111 @@ cd ..; openspec validate --all --strict
 Ожидаемо: `ok:true` и `codes:[]` во всех трёх validate; `5b569fe4…` (read-only) ≠ `a44e8921…` (write);
 `2e6659cd…` у доменов; `pytest` 1558 passed; openspec 25 passed. Логи — `logs\g1..g5*.log`.
 
+
+---
+
+# Handoff · M4, волна 3 (0.7.0): харнесс прогона и офлайн-тест · роль кодер
+
+Ветка `feat/m4-swarms` поверх `fcad0dc`. Задачи T7 (`run.py` + `scripts/check_report.py`)
+и T9 (`src/tests/test_m4_graphs.py`). `src/prokop/**`, `bench/**`, `SERV_*` не тронуты
+(живые контуры только читались), версия не бампалась.
+
+## 1. Цель и критерий
+
+Два роя исполняются на живом runtime с машинным учётом (токены, стоимость, пик детей,
+глубина) и без записи в чужие контуры; отчёт проверяется независимым чекером против
+машинного среза; сборка графов закреплена офлайн-тестом.
+
+## 2. Что сделано
+
+| Задача | Файл | Что внутри |
+|---|---|---|
+| T7 | `run.py` | `--graph sweep-domains\|legal-deadlines`, `--write`, `--rebuild`, `--validate-only`, `--resume RUN_ID`, `--approve-gate`. Порядок: отпечаток «до» → данные (probe/collect при `--rebuild`) → профиль `work/<граф>/profile/config.yaml` → `GraphRunner` напрямую → сэмплер `runtime.engine.list()` каждые 0.25 с → `results.jsonl` → `report.md` (+копия в `work/<граф>/`) → отпечаток «после» → `evidence.json`/`evidence.ok` |
+| T7 | `scripts/check_report.py` | Независимая сверка отчёта: 13 строк, значения из `probe.json`, запрет `OK` при `tls_error`/`dns_error`, пересчёт `P0`/`P1`/`Красных`; для сроков — пересчёт `В области/Просрочек/В пределах N дней` и строк таблицы |
+| T9 | `src/tests/test_m4_graphs.py` | 7 офлайн-тестов: валидность обоих графов, 13 веток/limit 3/15 шагов/`max_steps` 32, сведение читает 13 веток, порядок слагов = реестр, хеш стабилен и различается между режимами, гейт только в write |
+| T9 | `data/fixtures/probe.json`, `data/fixtures/deadlines.json` | Синтетические фикстуры для офлайна (тестовые IP из TEST-NET, без реальных данных) |
+| T7 | `report.md`, `results.jsonl` | Артефакты прогонов (отчёт последнего графа + журнал всех прогонов) |
+
+Профиль прогона (пишется харнессом в `work/<граф>/profile/config.yaml`): `toolsets.enabled: [core]`,
+`subagents{enabled: true, max_depth: 2, max_children: 3, child_iteration_budget: 3,
+child_wall_seconds: 60, tree_wall_seconds: 600, tree_cost_budget: 0.05, delivery_max_turns: 4}`,
+`security.commands.deny: ["*"]`, `learning.enabled: false`, `memory.provider: builtin`.
+Домашний каталог профиля = `work/<граф>/profile`, поэтому CLI видит то же хранилище:
+`PROKOP_HOME=work/<граф> PROKOP_PROFILE=profile prokop gates …`.
+
+## 3. Чем проверено (фактический вывод)
+
+```text
+python run.py --graph sweep-domains
+  exit 0 · status=done · steps=15 · spawned=13 (всего детей 15) · peak=3 · depth=1
+  cost=$0.0038 · tokens 8487/3386 · wall=18.6 s · fingerprint changed=0
+  report.md: Проверено 13 · Красных 10 · P0 8 · P1 2 · 13 строк таблицы · задачи P0/P1 названы
+python scripts/check_report.py --graph sweep-domains
+  [check_report] OK: report.md сходится с данными графа sweep-domains (exit 0)
+
+python run.py --graph legal-deadlines            (read-only)
+  exit 0 · status=done · steps=3 · spawned=3 · depth=1 · cost=$0.0020 · fingerprint=0
+  report.md: «В области 136 · Просрочек 54 · В пределах 30 дней 52» — пересчёт по deadlines.json
+  check_report --graph legal-deadlines → OK (читает архив work/legal-deadlines/report.md)
+
+python run.py --graph legal-deadlines --write
+  exit 3 · status=paused · steps=3 · gate_id=09a721f16abc4c4bb483338ed0dc87fb (в results.jsonl)
+  prokop gates list --status pending → гейт wait:approve_write, subject «юрист / человек»
+  prokop gates answer 09a721f1… --by «человек: приёмка M4» → status=approved
+  python run.py --graph legal-deadlines --write --resume m4-20261213-233442
+  exit 0 · status=done · steps=4 (добавился write_request) · spawned=1 · cost=$0.0005
+
+cd src; python -m pytest tests/test_m4_graphs.py -q   → 7 passed (0.76 s, без сети и модели)
+cd src; python -m pytest tests -q                     → 1565 passed, 1 skipped, 0 failed
+ruff check / ruff format --check                      → All checks passed / already formatted
+```
+
+Каждый прогон пишет `evidence.json` + маркер `evidence.ok` с проверками
+(`spawned_is_13`, `peak_children_le_3`, `max_depth_is_1`, `status_done`, `report_ok`,
+`fingerprint_changed=0`). Логи — `logs\r1..r5*.log`, `logs\t9_pytest_full.log`.
+
+## 4. Риски и расхождения — прямо
+
+- **Сводка ребёнка приходит без `subagent_id`** (`SessionRuntime._spawn` → `run_child` →
+  `SubagentResult(subagent_id=None)`), а `GraphRunner` адресует сводки по этому id — шаг
+  ждёт «свою» сводку вечно. Проверено прямым вызовом `engine.delegate`: `status=done,
+  summary=«Молоко», subagent_id=None`; прогон через `GraphRunner` с живым runtime повисает
+  на первом шаге. Править `src/prokop` нельзя (граница задачи), поэтому харнесс оборачивает
+  runtime адаптером `IdRoutingRuntime`: сопоставляет сводку с ожидающим поручением по паре
+  (цель, контекст), FIFO. В `evidence.json` видно `completion_ids_synthesized`. **Следствие:
+  CLI `prokop graph run|resume` с живым runtime сейчас висит на первом шаге** — это дефект
+  для T10/BACKLOG, а не для этого харнесса. Поэтому `graph resume` в приёмке выполняется
+  через `run.py --resume` (тем же хранилищем и тем же графом), а гейт подтверждается
+  штатной командой `prokop gates answer`.
+- **`spawned=13` ≠ полный счёт детей 15**: в графе каждый шаг — делегирование, поэтому
+  кроме 13 веток порождаются `consolidate` и `report`. План требует `spawned=13` —
+  это «дети веток» (рой); полный счёт движка лежит рядом в `spawned_total` и в
+  `evidence.json.snapshot.spawned`. Обе цифры в одной строке `results.jsonl`, вранья нет.
+- **`cost` — оценка по тарифам deepseek-chat** (0.28/0.42 USD за 1M токенов, как в B2/B3),
+  а не счёт провайдера; за прогон роя это ≈ $0.004, дерево ограничено `tree_cost_budget: 0.05`.
+- **Отчёт сроков без заголовков карточек**: `deadlines.json` волны 1 не содержит `title`
+  (в карточках ФИО), поэтому таблица идёт по `id/date/days_left/owner/case`, и агент
+  предупреждён «названия не выдумывай».
+- **`report.md` в корне — отчёт последнего прогона**; копии по графам лежат в
+  `work/<граф>/report.md`, и `check_report.py` сам берёт архив, если корневой отчёт
+  принадлежит другому графу (иначе проверка после переключения графа ложно падала бы).
+- **`legal-deadlines` в режиме записи не пишет в картотеку вообще**: `write_request` только
+  формирует payload, гейт ждёт человека; фактическая запись — отдельный change.
+
+## 5. Для приёмки
+
+```powershell
+cd D:\HARNESS\prokop
+python experiments\2026-12-16_M4-swarms\run.py --graph sweep-domains
+python experiments\2026-12-16_M4-swarms\scripts\check_report.py --graph sweep-domains
+python experiments\2026-12-16_M4-swarms\run.py --graph legal-deadlines
+python experiments\2026-12-16_M4-swarms\run.py --graph legal-deadlines --write   # exit 3 + gate_id
+cd src; python -m pytest tests/test_m4_graphs.py -q
+cd src; python -m pytest tests -q
+```
+
+Ожидаемо: sweep — exit 0, `spawned=13`, `peak_children<=3`, `max_depth_reached=1`,
+`fingerprint_changed=0`, отчёт 13 строк и ≥5 красных; `check_report` — exit 0; legal read-only —
+exit 0 и «Просрочек: 54» = пересчёт; legal `--write` — exit 3, `status=paused`, `gate_id`;
+тесты — 7 passed и 1565 passed. Продолжение записи: `prokop gates answer <gate_id>` (человек),
+затем `run.py --graph legal-deadlines --write --resume <run_id>`.

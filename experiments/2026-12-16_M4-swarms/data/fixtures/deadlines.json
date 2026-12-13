@@ -1,0 +1,60 @@
+{
+  "generated_by": "experiments/2026-12-16_M4-swarms/scripts/collect_deadlines.py",
+  "tool_version": "0.7.0-M4",
+  "mode": "read-only (карточки только читаются)",
+  "as_of": "2026-12-13",
+  "horizon_days": 30,
+  "source": "data/fixtures/dl",
+  "source_files": 5,
+  "source_fingerprint": "836c060c956460edc528a34a869a877ca007ae98052b69f914a911f31f58a371",
+  "total": 5,
+  "open": 2,
+  "missed": 1,
+  "in_scope": 3,
+  "overdue": 2,
+  "due_today": [],
+  "by_status": {
+    "done": 1,
+    "missed": 1,
+    "open": 2,
+    "paused": 1
+  },
+  "by_horizon": {
+    "horizon_days": 30,
+    "count": 1,
+    "ids": [
+      "DL-2099-0002"
+    ]
+  },
+  "skipped": [],
+  "items": [
+    {
+      "id": "DL-2099-0001",
+      "status": "open",
+      "date": "2026-11-01",
+      "days_left": -42,
+      "case": "CASE-2099-9001",
+      "owner": "фикстура",
+      "file": "DL-2099-0001.md"
+    },
+    {
+      "id": "DL-2099-0003",
+      "status": "missed",
+      "date": "2026-12-05",
+      "days_left": -8,
+      "case": "CASE-2099-9003",
+      "owner": "фикстура",
+      "file": "DL-2099-0003.md"
+    },
+    {
+      "id": "DL-2099-0002",
+      "status": "open",
+      "date": "2026-12-18",
+      "days_left": 5,
+      "case": "CASE-2099-9002",
+      "owner": "фикстура",
+      "file": "DL-2099-0002.md"
+    }
+  ],
+  "source_unchanged": true
+}
