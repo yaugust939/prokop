@@ -8,7 +8,9 @@
 подключает read-only обёртку, где запись и ``sync_turn`` — no-op. ``run_child``
 переводит исход хода в статус субагента: провал → ``FAILED``, исчерпанный
 бюджет (ребёнка или дерева) без содержательного ответа → ``TRUNCATED``,
-отмена → ``STOPPED``.
+отмена → ``STOPPED``. В режиме ``verify = "self"`` успешный ребёнок делает
+второй ход с ``SELF_CHECK_PROMPT``: сводка остаётся сводкой первого хода, а
+вердикт только дополняет результат.
 """
 
 from __future__ import annotations
@@ -25,6 +27,14 @@ from prokop.subagents.config import CHILD_MEMORY_INHERIT, SubagentsConfig
 from prokop.subagents.isolation import build_child_system_prompt, filter_child_tools
 from prokop.subagents.model import ChildSpec, SubagentResult, SubagentStatus
 from prokop.subagents.tool import delegation_tool_schema
+from prokop.subagents.verify import (
+    SELF_CHECK_PROMPT,
+    VERIFY_OFF,
+    VERIFY_SELF,
+    deterministic_precheck,
+    normalize_verify_mode,
+    parse_verdict,
+)
 from prokop.tools.registry import ToolRegistry
 from prokop.tools.toolsets import restrict_registry
 from prokop.transport.base import ModelTransport
@@ -305,6 +315,37 @@ def _last_text(result: TurnResult) -> Optional[str]:
     return None
 
 
+def effective_verify_mode(spec: ChildSpec) -> str:
+    """Режим верификации ребёнка: явный в описании, иначе из секции ``subagents``."""
+    raw = spec.verify
+    if raw is None:
+        config = spec.config
+        raw = config.verify if config is not None else VERIFY_OFF
+    return normalize_verify_mode(raw)
+
+
+def _verify_has_room(spec: ChildSpec, budgets: Budgets) -> bool:
+    """Хватает ли бюджета на второй ход самопроверки.
+
+    Исчерпанный бюджет дерева, настенный/стоимостный потолок или выбранный
+    лимит итераций означают пропуск верификации (``verified = None``).
+    """
+    tree = spec.tree
+    if tree is not None and getattr(tree, "exhausted", False):
+        return False
+    if budgets.wall_time_exceeded() or budgets.cost_exceeded():
+        return False
+    limit = getattr(budgets, "iteration_budget", None)
+    if limit is not None:
+        try:
+            ceiling = max(0, int(limit))
+        except (TypeError, ValueError):
+            ceiling = 0
+        if budgets.iterations_used >= ceiling:
+            return False
+    return budgets.can_call_model()
+
+
 async def run_child(
     spec: ChildSpec,
     *,
@@ -367,14 +408,59 @@ async def run_child(
         summary = TRUNCATED_SUMMARY
     error = result.error if status == SubagentStatus.FAILED.value else None
 
+    api_calls = result.api_calls
+    verified: Optional[bool] = None
+    verify_mode = ""
+    verify_issues: list[str] = []
+    verify_correction = ""
+
+    # Самопроверка (``self``): второй ход того же ребёнка. Доставленная сводка
+    # остаётся сводкой первого хода — вердикт лишь дополняет результат.
+    if (
+        effective_verify_mode(spec) == VERIFY_SELF
+        and status == SubagentStatus.DONE.value
+    ):
+        candidate = SubagentResult(goal=spec.goal, status=status, summary=summary)
+        if (
+            deterministic_precheck(candidate) is None
+            and _verify_has_room(spec, turn.budgets)
+        ):
+            try:
+                check = await turn.run(SELF_CHECK_PROMPT)
+            except asyncio.CancelledError:
+                return SubagentResult(
+                    goal=spec.goal,
+                    context=spec.context,
+                    role=spec.role,
+                    status=SubagentStatus.STOPPED.value,
+                    summary=STOPPED_SUMMARY,
+                    api_calls=turn.budgets.iterations_used,
+                    model=turn.model,
+                    subagent_id=subagent_id,
+                )
+            api_calls += check.api_calls
+            answer = None
+            if not check.failed:
+                answer = check.final_response or _last_text(check)
+            verdict = parse_verdict(answer)
+            if verdict is not None:
+                verified = bool(verdict.ok)
+                verify_mode = VERIFY_SELF
+                verify_issues = list(verdict.issues)
+                verify_correction = "" if verdict.ok else (verdict.corrected or "")
+
     return SubagentResult(
         goal=spec.goal,
         context=spec.context,
         role=spec.role,
         status=status,
         summary=summary,
-        api_calls=result.api_calls,
+        api_calls=api_calls,
         model=turn.model,
         error=error,
         subagent_id=subagent_id,
+        verified=verified,
+        verify_mode=verify_mode,
+        verify_issues=verify_issues,
+        verify_correction=verify_correction,
     )
