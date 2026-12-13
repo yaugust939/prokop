@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Optional
+
+from prokop.store import tombstones
 
 #: Максимальная длина запроса.
 MAX_QUERY_LENGTH = 200
 
 #: Размер якорного окна вокруг найденного сообщения.
 ANCHOR_WINDOW = 3
+
+#: Индексы сообщений: обычный токенизатор и триграммы.
+_FTS_TABLES = ("messages_fts", "messages_fts_tri")
 
 _FTS_SETUP = """
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -31,9 +36,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_tri USING fts5(
 _TRIGRAM_SPECIALS = re.compile(r"[*^()\[\]{}:\"\\]")
 
 
+def create_fts_tables(conn: sqlite3.Connection) -> None:
+    """Создать таблицы индексов и надгробий. Только DDL, без сканирования."""
+    conn.executescript(_FTS_SETUP)
+    tombstones.ensure_table(conn)
+
+
 def ensure_fts(conn: sqlite3.Connection) -> None:
     """Создать индексы и перестроить их при отсутствии."""
-    conn.executescript(_FTS_SETUP)
+    create_fts_tables(conn)
     count = conn.execute("SELECT COUNT(*) AS c FROM messages_fts").fetchone()[0]
     total = conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()[0]
     if count == 0 and total > 0:
@@ -41,18 +52,39 @@ def ensure_fts(conn: sqlite3.Connection) -> None:
 
 
 def rebuild_fts(conn: sqlite3.Connection) -> None:
-    """Полная перестройка обоих индексов."""
-    conn.executescript(_FTS_SETUP)
-    conn.execute("DELETE FROM messages_fts")
-    conn.execute("DELETE FROM messages_fts_tri")
-    conn.execute(
-        """INSERT INTO messages_fts (content, session_id, position, role)
-           SELECT COALESCE(content, ''), session_id, position, role FROM messages"""
-    )
-    conn.execute(
-        """INSERT INTO messages_fts_tri (content, session_id, position, role)
-           SELECT COALESCE(content, ''), session_id, position, role FROM messages"""
-    )
+    """Полная перестройка обоих индексов с учётом надгробий.
+
+    Оба индекса пишутся в одной транзакции: ``executescript`` внутри неё не
+    используется (он неявно коммитит и рвёт атомарность). Забытое надгробием в
+    индекс не попадает — перестройка не воскрешает то, что удалил ``forget``.
+    """
+    create_fts_tables(conn)
+    marks = tombstones.load(conn)
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN")
+    try:
+        for table in _FTS_TABLES:
+            conn.execute(f"DELETE FROM {table}")
+        rows = conn.execute(
+            """SELECT id, session_id, position, role, COALESCE(content, '')
+               FROM messages ORDER BY id"""
+        ).fetchall()
+        for message_id, session_id, position, role, content in rows:
+            if tombstones.suppresses(message_id, content, marks):
+                continue
+            for table in _FTS_TABLES:
+                conn.execute(
+                    f"INSERT INTO {table} (content, session_id, position, role) "
+                    "VALUES (?, ?, ?, ?)",
+                    (content, session_id, position, role),
+                )
+        if own_transaction:
+            conn.commit()
+    except Exception:
+        if own_transaction:
+            conn.rollback()
+        raise
 
 
 def index_message(
@@ -61,17 +93,30 @@ def index_message(
     position: int,
     role: str,
     content: str,
+    *,
+    message_id: Optional[int] = None,
 ) -> None:
-    """Добавить одно сообщение в оба индекса."""
-    ensure_fts(conn)
-    conn.execute(
-        "INSERT INTO messages_fts (content, session_id, position, role) VALUES (?, ?, ?, ?)",
-        (content or "", session_id, position, role),
-    )
-    conn.execute(
-        "INSERT INTO messages_fts_tri (content, session_id, position, role) VALUES (?, ?, ?, ?)",
-        (content or "", session_id, position, role),
-    )
+    """Индексировать одно сообщение: заменить запись по адресу, если не подавлено.
+
+    Идемпотентность держится на ``DELETE`` по ``(session_id, position)`` перед
+    вставкой: повторный вызов не растит число строк. Полная починка индекса
+    здесь не вызывается — инкрементальная запись не должна сканировать базу.
+    ``message_id`` нужен, чтобы применить границу надгробия (``message_cutoff``).
+    """
+    create_fts_tables(conn)
+    marks = tombstones.load(conn)
+    for table in _FTS_TABLES:
+        conn.execute(
+            f"DELETE FROM {table} WHERE session_id = ? AND position = ?",
+            (session_id, position),
+        )
+    if tombstones.suppresses(message_id, content, marks):
+        return
+    for table in _FTS_TABLES:
+        conn.execute(
+            f"INSERT INTO {table} (content, session_id, position, role) VALUES (?, ?, ?, ?)",
+            (content or "", session_id, position, role),
+        )
 
 
 def sanitize_query(query: str) -> str:
