@@ -350,6 +350,7 @@ class GraphRunner:
         session_id: str | None = None,
         gate_store: Any | None = None,
         config: Any | None = None,
+        source: str = "",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._runtime_factory = runtime_factory
@@ -359,6 +360,8 @@ class GraphRunner:
         self.session_id = session_id
         self._gate_store = gate_store
         self.config = config
+        #: Откуда граф взят (путь к файлу) — попадает в снимок для ``resume``.
+        self.source = source
         self.clock = clock
         self._graph: Graph | None = None
         self._steps = 0
@@ -393,6 +396,8 @@ class GraphRunner:
         self.run_id = snapshot.run_id or target
         if snapshot.session_id:
             self.session_id = snapshot.session_id
+        if snapshot.source:
+            self.source = snapshot.source
         self._prepare(graph)
         self._restore(snapshot)
         return await self._run_plan(graph)
@@ -508,7 +513,14 @@ class GraphRunner:
 
         self._ctx.results[result.id] = result
         self._saved_results[result.id] = result
-        self._results.append(result)
+        # Повторное исполнение узла (продолжение, итерация цикла) заменяет
+        # прошлую запись, а не добавляет вторую с тем же id.
+        for index, existing in enumerate(self._results):
+            if existing.id == result.id:
+                self._results[index] = result
+                break
+        else:
+            self._results.append(result)
         if mark_done and result.status == DONE:
             self._done.add(result.id)
         return result
@@ -848,6 +860,7 @@ class GraphRunner:
             gate_id=gate_id,
             paused_at=paused_at,
             session_id=self.session_id,
+            source=self.source,
         )
 
     def _persist(

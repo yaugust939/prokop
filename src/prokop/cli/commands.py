@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import sqlite3
@@ -29,6 +30,19 @@ from prokop.cron.store import JobStore
 from prokop.cron.ticker import Ticker, add_job
 from prokop.gates.decide import GateRuntime
 from prokop.gates.store import GateStore
+from prokop.graph.model import Graph
+from prokop.graph.runner import (
+    RUN_DENIED,
+    RUN_FAILED,
+    RUN_PAUSED,
+    GraphResult,
+    GraphRunError,
+    GraphRunner,
+    NodeResult,
+)
+from prokop.graph.state import ResumeRejected
+from prokop.graph.state import load as load_graph_state
+from prokop.graph.validate import format_issue, validate
 from prokop.home import home_dir, profile_name
 from prokop.learning.candidate import (
     CandidateError,
@@ -147,6 +161,9 @@ class Context:
     gate_store_factory: Callable[[SessionStore], GateStore] = GateStore
     #: Фабрика журналов прогонов ``(home, SessionStore)`` (тесты подменяют).
     run_store_factory: Callable[[Path, SessionStore], RunStore] = RunStore
+    #: Фабрика runtime графа ``() -> runtime`` (тесты подменяют); ``None`` —
+    #: собрать по конфигурации делегирования на первом шаге графа.
+    graph_runtime_factory: Optional[Callable[[], Any]] = None
 
 
 def make_context(
@@ -1661,6 +1678,22 @@ async def _turn_async(
 # --- продолжение хода (пауза → ответ на гейт → resume) --------------------
 
 
+def _reject_graph_turn(ctx: Context, turn_id: str) -> None:
+    """Не дать ``turns resume`` продолжить граф: для графа другая команда."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        state = turn_state.load(store, turn_id)
+    finally:
+        store.close()
+    if state is None:
+        return
+    if isinstance(state.state.get("graph"), dict):
+        raise CliError(
+            f"это запись графа, а не хода: продолжение — prokop graph resume {turn_id}",
+            EXIT_USAGE,
+        )
+
+
 def turns_resume(
     ctx: Context,
     turn_id: str,
@@ -1671,6 +1704,7 @@ def turns_resume(
     model: Optional[str] = None,
 ) -> Result:
     """Продолжить ход с паузы (по умолчанию — одобрить ожидающий вызов)."""
+    _reject_graph_turn(ctx, turn_id)
     return asyncio.run(
         run_turn_resume(
             ctx,
@@ -2054,6 +2088,254 @@ def runs_export(ctx: Context, run_id: str, *, to: str = "journal") -> Result:
         store.close()
     data = {"run_id": run_id, "to": to, "paths": paths, "events": len(events)}
     return Result(data=data, text="\n".join(paths))
+
+
+# --- граф шагов (M3): validate / run / resume / show ----------------------
+
+
+def load_graph_file(path: str) -> Graph:
+    """Собрать граф из python-файла: ``build() -> Graph`` или ``graph``/``GRAPH``."""
+    target = Path(path).expanduser()
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    target = target.resolve()
+    if not target.is_file():
+        raise CliError(f"файл графа не найден: {path}", EXIT_USAGE)
+    module_name = f"prokop_graph_{uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(module_name, target)
+    if spec is None or spec.loader is None:
+        raise CliError(f"файл графа не загружается: {path}", EXIT_USAGE)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 — ошибка файла графа видна человеку
+        raise CliError(f"файл графа не загрузился: {path}: {exc}", EXIT_USAGE) from exc
+    builder = getattr(module, "build", None)
+    graph = builder() if callable(builder) else None
+    if graph is None:
+        graph = getattr(module, "graph", None) or getattr(module, "GRAPH", None)
+    if not isinstance(graph, Graph):
+        raise CliError(
+            f"файл графа {path} должен определить build() -> Graph", EXIT_USAGE
+        )
+    return graph
+
+
+def _graph_runtime_factory(ctx: Context, config: Config) -> Callable[[], Any]:
+    """Фабрика runtime графа: шов из контекста или делегирование по конфигу."""
+    if ctx.graph_runtime_factory is not None:
+        return ctx.graph_runtime_factory
+
+    def factory() -> Any:
+        try:
+            profile, api_key, model_name = resolve_credentials(ctx)
+        except CliError as exc:
+            raise GraphRunError(f"runtime недоступен: {exc}") from exc
+        runtime = build_session_runtime(ctx, config, profile, api_key, model_name)
+        if runtime is None:
+            raise GraphRunError(
+                "runtime недоступен: делегирование выключено (subagents.enabled)"
+            )
+        return runtime
+
+    return factory
+
+
+def _graph_payload(result: GraphResult) -> dict[str, Any]:
+    """Итог прогона графа для ``--json``."""
+    return {
+        "status": result.status,
+        "run_id": result.run_id,
+        "graph": result.graph_name,
+        "structure_hash": result.structure_hash,
+        "steps": result.steps,
+        "gate_id": result.gate_id,
+        "paused_at": result.paused_at,
+        "error": result.error,
+        "exit_code": result.exit_code,
+        "nodes": [node.to_dict() for node in result.nodes],
+    }
+
+
+def _graph_text(result: GraphResult) -> str:
+    """Человеческий итог прогона: что вышло и что делать дальше."""
+    lines = [
+        f"граф: {result.graph_name}",
+        f"статус: {result.status}",
+        f"прогон: {result.run_id}",
+        f"шагов: {result.steps}",
+    ]
+    if result.status == RUN_PAUSED:
+        lines.append(f"пауза: узел {result.paused_at or '-'}, гейт {result.gate_id or '-'}")
+        lines.append(f"продолжить: prokop graph resume {result.run_id}")
+    if result.status in (RUN_FAILED, RUN_DENIED) and result.error:
+        lines.append(f"ошибка: {result.error}")
+    for node in result.nodes:
+        lines.append(f"  {node.id:<16} {node.status:<8} {node.error or node.summary}")
+    return "\n".join(lines)
+
+
+def _graph_result(result: GraphResult) -> Result:
+    """Финальный ``Result`` CLI: код возврата по статусу графа."""
+    return Result(data=_graph_payload(result), text=_graph_text(result), code=result.exit_code)
+
+
+def graph_validate(ctx: Context, path: str) -> Result:
+    """Проверить файл графа, не исполняя его."""
+    graph = load_graph_file(path)
+    issues = validate(graph)
+    data = {
+        "ok": not issues,
+        "graph": graph.name,
+        "structure_hash": graph.structure_hash(),
+        "codes": [issue.code for issue in issues],
+        "issues": [
+            {"code": issue.code, "path": list(issue.path), "message": issue.message}
+            for issue in issues
+        ],
+    }
+    if not issues:
+        return Result(data=data, text=f"граф корректен: {graph.name} ({path})")
+    return Result(
+        data=data,
+        text="\n".join(format_issue(issue) for issue in issues),
+        code=EXIT_USAGE,
+    )
+
+
+def graph_run(ctx: Context, path: str, *, run_id: Optional[str] = None) -> Result:
+    """Исполнить граф из файла; пауза — код ``3`` и ``gate_id``."""
+    graph = load_graph_file(path)
+    issues = validate(graph)
+    if issues:
+        data = {
+            "status": "invalid",
+            "graph": graph.name,
+            "codes": [issue.code for issue in issues],
+            "issues": [
+                {"code": issue.code, "path": list(issue.path), "message": issue.message}
+                for issue in issues
+            ],
+        }
+        return Result(
+            data=data,
+            text="\n".join(format_issue(issue) for issue in issues),
+            code=EXIT_USAGE,
+        )
+
+    config = ctx.config_loader(ctx.home)
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        session_id = store.create_session(source="graph")
+        runner = GraphRunner(
+            _graph_runtime_factory(ctx, config),
+            store=store,
+            run_id=run_id or uuid4().hex,
+            session_id=session_id,
+            gate_store=ctx.gate_store_factory(store),
+            config=config,
+            source=str(Path(path).expanduser().resolve()),
+        )
+        result = asyncio.run(runner.run(graph))
+    finally:
+        store.close()
+    return _graph_result(result)
+
+
+def graph_resume(
+    ctx: Context,
+    run_id: str,
+    *,
+    path: Optional[str] = None,
+) -> Result:
+    """Продолжить приостановленный граф; чужой граф отклоняется по ``structure_hash``."""
+    config = ctx.config_loader(ctx.home)
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        snapshot = load_graph_state(store, run_id)
+        if snapshot is None:
+            raise CliError(f"нет состояния графа: {run_id}", EXIT_USAGE)
+        source = path or snapshot.source
+        if not source:
+            raise CliError(
+                f"неизвестен файл графа прогона {run_id}: укажите путь", EXIT_USAGE
+            )
+        graph = load_graph_file(source)
+        runner = GraphRunner(
+            _graph_runtime_factory(ctx, config),
+            store=store,
+            run_id=run_id,
+            session_id=snapshot.session_id,
+            gate_store=ctx.gate_store_factory(store),
+            config=config,
+            source=str(Path(source).expanduser().resolve()),
+        )
+        try:
+            result = asyncio.run(runner.resume(graph, run_id))
+        except ResumeRejected as exc:
+            raise CliError(str(exc), EXIT_USAGE) from exc
+    finally:
+        store.close()
+    return _graph_result(result)
+
+
+def graph_show(ctx: Context, run_id: str) -> Result:
+    """Показать снимок графа: узлы, статусы, паузу и гейт."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        snapshot = load_graph_state(store, run_id)
+    finally:
+        store.close()
+    if snapshot is None:
+        raise CliError(f"нет состояния графа: {run_id}", EXIT_USAGE)
+
+    nodes = [
+        NodeResult.from_dict(data)
+        for data in snapshot.results.values()
+        if isinstance(data, dict)
+    ]
+
+    def node_row(node: NodeResult, depth: int = 0) -> list[dict[str, Any]]:
+        row = {
+            "id": node.id,
+            "kind": node.kind,
+            "status": node.status,
+            "summary": node.summary,
+            "error": node.error,
+            "depth": depth,
+        }
+        rows = [row]
+        for branch in node.branches:
+            rows.extend(node_row(branch, depth + 1))
+        return rows
+
+    rows = [row for node in nodes for row in node_row(node)]
+    data = {
+        "run_id": snapshot.run_id,
+        "graph": snapshot.name,
+        "status": snapshot.status,
+        "steps": snapshot.steps,
+        "paused_at": snapshot.paused_at,
+        "gate_id": snapshot.gate_id,
+        "structure_hash": snapshot.structure_hash,
+        "updated_at": snapshot.updated_at,
+        "source": snapshot.source,
+        "nodes": rows,
+    }
+    lines = [
+        f"граф: {snapshot.name}",
+        f"статус: {snapshot.status}",
+        f"прогон: {snapshot.run_id}",
+        f"шагов: {snapshot.steps}",
+    ]
+    if snapshot.paused_at:
+        lines.append(f"пауза: узел {snapshot.paused_at}, гейт {snapshot.gate_id or '-'}")
+    for row in rows:
+        indent = "  " * (int(row["depth"]) + 1)
+        tail = row["error"] or row["summary"]
+        lines.append(f"{indent}{row['id']:<16} {row['status']:<8} {tail}".rstrip())
+    return Result(data=data, text="\n".join(lines))
+
 
 
 async def _deliver_tree(

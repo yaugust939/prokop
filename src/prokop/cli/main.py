@@ -282,6 +282,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_json_flag(runs_export_p)
 
+    # graph
+    graph_p = sub.add_parser("graph", help="граф шагов: проверка, запуск, продолжение")
+    graph_sub = graph_p.add_subparsers(dest="graph_command", metavar="<подкоманда>")
+    graph_validate_p = graph_sub.add_parser("validate", help="проверить файл графа")
+    graph_validate_p.add_argument("path", help="путь к файлу графа (build() -> Graph)")
+    _add_json_flag(graph_validate_p)
+    graph_run_p = graph_sub.add_parser("run", help="исполнить граф из файла")
+    graph_run_p.add_argument("path", help="путь к файлу графа (build() -> Graph)")
+    graph_run_p.add_argument("--run", dest="run_id", help="идентификатор прогона")
+    _add_json_flag(graph_run_p)
+    graph_resume_p = graph_sub.add_parser("resume", help="продолжить граф с паузы")
+    graph_resume_p.add_argument("run_id", help="идентификатор прогона")
+    graph_resume_p.add_argument(
+        "path", nargs="?", help="путь к файлу графа (по умолчанию из снимка)"
+    )
+    _add_json_flag(graph_resume_p)
+    graph_show_p = graph_sub.add_parser("show", help="показать прогон графа")
+    graph_show_p.add_argument("run_id", help="идентификатор прогона")
+    _add_json_flag(graph_show_p)
+
     # chat
     chat_p = sub.add_parser("chat", help="интерактивный цикл ходов")
     chat_p.add_argument("--model", help="модель (иначе из конфигурации)")
@@ -478,6 +498,22 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "export":
             return commands.runs_export(ctx, args.run_id, to=args.to)
         raise CliError(f"неизвестная подкоманда runs {sub!r}", EXIT_USAGE)
+
+    if command == "graph":
+        sub = _require_subcommand(
+            args.graph_command,
+            "graph",
+            "validate <файл>|run <файл>|resume <прогон>|show <прогон>",
+        )
+        if sub == "validate":
+            return commands.graph_validate(ctx, args.path)
+        if sub == "run":
+            return commands.graph_run(ctx, args.path, run_id=args.run_id)
+        if sub == "resume":
+            return commands.graph_resume(ctx, args.run_id, path=args.path)
+        if sub == "show":
+            return commands.graph_show(ctx, args.run_id)
+        raise CliError(f"неизвестная подкоманда graph {sub!r}", EXIT_USAGE)
 
     if command == "chat":
         return commands.chat(ctx, provider=args.provider, model=args.model)

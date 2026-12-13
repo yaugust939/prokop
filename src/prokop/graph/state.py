@@ -62,6 +62,8 @@ class GraphSnapshot:
     paused_at: str = ""
     session_id: str | None = None
     updated_at: str = ""
+    #: Откуда граф взят (путь к файлу) — чтобы ``resume`` собрал его заново.
+    source: str = ""
 
     @property
     def paused(self) -> bool:
@@ -82,6 +84,7 @@ class GraphSnapshot:
             "paused_at": self.paused_at,
             "session_id": self.session_id,
             "updated_at": self.updated_at,
+            "source": self.source,
         }
 
     @classmethod
@@ -106,6 +109,7 @@ class GraphSnapshot:
             paused_at=str(data.get("paused_at") or ""),
             session_id=data.get("session_id"),
             updated_at=str(data.get("updated_at") or ""),
+            source=str(data.get("source") or ""),
         )
 
 
