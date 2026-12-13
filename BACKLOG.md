@@ -128,6 +128,7 @@ disclosure, компрессия контекста и FTS-индекс **нап
 | W8 | Перенос в **GitVerse** (главный репо), пуш, `openspec validate` в CI, bump `0.1.1` | открыта | **P0** |
 | W9 | **Оркестрация (замещение)**: `spawn`/`collect`/`reporter` → `registry`/`router` → `queue`/`sweeper` | открыта | P1 |
 | W10 | **Субагенты**: роли, глубина, бюджеты, асинхронная сводка + B2/B3 | **сделано 13.12**: 0.4.0 — секция `subagents`, `delegate`+набор, дерево-бюджеты, изолированный дочерний ход, сессионная доставка, `usage.subagents`; 1169 тестов; change `prokop-subagents-w10` открыт (B2/B3 — отдельный шаг) | P1 |
+| W11 | **Гейты и журнал (M2)**: durable-пауза подтверждения в `state.db`, продолжение `turns resume`, `runs` (журнал `log.jsonl`, курсор, экспорт `journal`/`handoff`), схема v2, `security/redact.py`, CLI `gates`/`turns`/`runs`, exit 3 | **сделано 13.12**: 0.5.0 — `gates/`, `runs/`, хуки цикла, предодобрение (один `ask` на гейт), durability через границу процесса; 1356 тестов; change `prokop-gates-runs` открыт (архив — после G4) | P1 |
 
 **Отклонено:** пять типов памяти как отдельные подсистемы + Knowledge Graph; vector search
 в MVP; автопубликация навыков без приёмки; Benchmark Suite 2.0 с нуля (дублирует
