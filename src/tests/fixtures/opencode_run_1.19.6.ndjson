@@ -1,0 +1,10 @@
+﻿{"type":"session.start","timestamp":"2026-12-13T10:00:00.000Z","sessionId":"ses_synthetic_0001","project":"synthetic-proj","agent":"прокопий"}
+[proxy] forwarding request to http://localhost:4096 (noise, not json)
+{"type":"message.updated","timestamp":"2026-12-13T10:00:01.100Z","sessionId":"ses_synthetic_0001","part":{"type":"text","text":"Шаг 1: читаю AGENTS.md и план задач"}}
+{"type":"message.updated","part":{"type":"tool","tool":"bash"
+{"type":"message.updated","timestamp":"2026-12-13T10:00:02.400Z","sessionId":"ses_synthetic_0001","part":{"type":"tool","tool":"bash","state":{"status":"completed"}}}
+{"type":"message.updated","timestamp":"2026-12-13T10:00:03.700Z","sessionId":"ses_synthetic_0001","part":{"type":"text","text":"Шаг 2: правлю collect.py, повтор без сессии не форкаем"}}
+
+{"type":"step.finish","timestamp":"2026-12-13T10:00:04.500Z","sessionId":"ses_synthetic_0001"}
+{"type":"result","timestamp":"2026-12-13T10:00:45.100Z","sessionId":"ses_synthetic_0001","result":{"sessionId":"ses_synthetic_0001","cost":0.0123,"tokens":{"input":1200,"output":340},"durationMs":45123,"result":"Готово: правка внесена, тесты зелёные."}}
+tail noise without newline
