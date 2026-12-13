@@ -3,7 +3,7 @@
 Критерий приёмки — после ``forget`` не остаётся следов ни в одном из трёх
 хранилищ профиля, повторный вызов даёт нули, ``all=True`` очищает всё и
 оставляет ``.bak``. Текст сообщений (``messages.content``) не меняется:
-надгробия — W4.
+забытое уходит из индексов, а надгробие не даёт перестройке вернуть его.
 """
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ import pytest
 
 from prokop.memory.resolver import forget
 from prokop.memory.store import MemoryStore
-from prokop.store.search import ensure_fts
+from prokop.store import tombstones
+from prokop.store.search import ensure_fts, rebuild_fts, search_messages
 from prokop.store.sessions import SessionStore
 
 MEMORY_LINES = [
@@ -483,3 +484,128 @@ def test_forget_uses_given_paths_and_index(home):
     with MemoryStore(index_db) as store:
         assert store.counts()["records"] == 0
 
+
+# --- W4: надгробия забытого ------------------------------------------------
+
+
+def seed_sessions(home: Path, messages: list[tuple[str, str]]) -> str:
+    """Профиль с сообщениями в ``state.db``; возвращает id сессии."""
+    sessions = SessionStore(home)
+    try:
+        sid = sessions.create_session(model="m1")
+        for role, text in messages:
+            sessions.add_message(sid, role, text)
+    finally:
+        sessions.close()
+    return sid
+
+
+def open_state(home: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(home / "state.db"))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def test_forget_stays_forgotten_after_index_repair(home):
+    """Публичный поиск: после ``forget`` и перестройки индекса следов нет."""
+    seed_sessions(
+        home,
+        [
+            ("user", "условия договора на поставку"),
+            ("assistant", "договор подписан"),
+        ],
+    )
+    report = forget(home, "договор")
+    assert report.messages == 2
+
+    conn = open_state(home)
+    try:
+        # Индекс после forget пуст, а сообщения на месте: первый же поиск
+        # перестраивает индекс — надгробие не даёт воскресить забытое.
+        assert search_messages(conn, "договор") == []
+        ensure_fts(conn)
+        assert search_messages(conn, "договор") == []
+        assert conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    assert message_count(home / "state.db") == 2, "текст сообщений не тронут"
+
+
+def test_forget_twice_keeps_single_tombstone(home_with_stores):
+    """Повторное забывание — нули, а надгробие терма одно."""
+    home = home_with_stores
+    forget(home, "договор")
+    again = forget(home, "ДОГОВОР")
+
+    assert (again.jsonl, again.index, again.messages, again.total) == (0, 0, 0, 0)
+
+    conn = open_state(home)
+    try:
+        rows = tombstones.load(conn)
+    finally:
+        conn.close()
+    assert [row.term for row in rows] == ["договор"]
+    assert rows[0].stems, "основы терма сохранены"
+
+
+def test_forget_all_hides_snapshot_but_not_new_messages(home):
+    """``--all``: старт-снимок не находится, сообщение после забывания — находится."""
+    write_memory(home)
+    seed_sessions(home, [("user", "старый договор на поставку")])
+
+    report = forget(home, "", all=True)
+    assert report.messages == 1
+
+    conn = open_state(home)
+    try:
+        assert search_messages(conn, "договор") == []
+        ensure_fts(conn)
+        assert search_messages(conn, "договор") == [], "снимок воскрес после перестройки"
+        assert any(row.is_all for row in tombstones.load(conn))
+    finally:
+        conn.close()
+
+    seed_sessions(home, [("user", "новый договор подписан")])
+
+    conn = open_state(home)
+    try:
+        assert search_messages(conn, "договор"), "новое сообщение обязано находиться"
+    finally:
+        conn.close()
+
+
+def test_forget_term_does_not_suppress_other_words(home):
+    """Надгробие одного терма не глушит другие слова и чужие словоформы."""
+    seed_sessions(
+        home,
+        [
+            ("user", "город Тверь"),
+            ("assistant", "погода на завтра ясная"),
+            ("user", "городская свалка закрыта"),
+        ],
+    )
+    forget(home, "город")
+
+    conn = open_state(home)
+    try:
+        rebuild_fts(conn)  # проверяем именно надгробие, а не удаление строк forget'ом
+        assert search_messages(conn, "Тверь") == [], "сообщение с забытым термом вернулось"
+        assert search_messages(conn, "погода"), "постороннее слово заглушено"
+        # Другая основа («городская») под надгробие «город» не подпадает.
+        assert search_messages(conn, "свалка"), "другая основа заглушена"
+        kept = conn.execute(
+            "SELECT COUNT(*) FROM messages_fts WHERE content LIKE '%городская%'"
+        ).fetchone()[0]
+        assert kept == 1, "сообщение с другой основой не переиндексировано"
+    finally:
+        conn.close()
+
+
+def test_forget_skips_tombstone_without_state_db(home):
+    """Нет ``state.db`` — забывание не создаёт её побочно."""
+    write_memory(home)
+    report = forget(home, "договор")
+
+    assert report.jsonl == 2
+    assert not (home / "state.db").exists(), "forget не должен создавать state.db"

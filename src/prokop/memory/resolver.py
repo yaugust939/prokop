@@ -7,12 +7,13 @@
   (``superseded_by``) отбрасываются, дайджесты схлопываются по тексту и,
   если включён TTL, теряют просроченные. TTL по умолчанию выключен
   (``digest_ttl_days=0``).
-- :func:`forget` — операция над тремя хранилищами профиля: JSONL
-  (``memory/memory.jsonl``), индекс памяти (``memory/memory.db``) и
-  полнотекстовые индексы сообщений (``state.db``). Источником истины для
-  памяти остаётся JSONL: индекс пересобирается из него, поэтому база и оба
-  FTS не расходятся. ``messages.content`` не трогается — надгробия (tombstone)
-  относятся к W4.
+- :func:`forget` — операция над хранилищами профиля: JSONL
+  (``memory/memory.jsonl``), индекс памяти (``memory/memory.db``),
+  полнотекстовые индексы сообщений (``state.db``) и надгробия забытого.
+  Источником истины для памяти остаётся JSONL: индекс пересобирается из
+  него, поэтому база и оба FTS не расходятся. ``messages.content`` не
+  трогается — забытое уходит из индексов, а надгробие (терм, основы и
+  ``message_cutoff``) не даёт перестройке вернуть его обратно.
 
 Модуль не знает о системном промпте и не импортирует ``config``.
 """
@@ -35,6 +36,7 @@ from prokop.memory.provider import normalize_key, one_line
 from prokop.memory.store import DB_FILENAME as INDEX_FILENAME
 from prokop.memory.store import FACT_KIND, MemoryStore, fold, lexeme, tokens_of
 from prokop.paths import MEMORY_DIR, database_path, replace_file
+from prokop.store import tombstones
 from prokop.store.search import sanitize_query
 from prokop.timeutil import utcnow
 
@@ -237,13 +239,16 @@ def forget(
     Удаляются: факты с этим ключом **и** дайджесты, в которых есть то же слово
     (по основе, а не по подстроке: ``город`` не тронет «городская», ``дом`` —
     «домашний»); совпадающие строки ``messages_fts``/``_tri`` в ``state.db``.
-    Вхождения слова в другие факты не трогаются — это уровень «следов» W2.
+    Все вхождения слова в другие факты не трогаются — это уровень «следов» W2.
+    Сверх этого в ``state.db`` пишется надгробие: терм, его основы и граница
+    ``message_cutoff`` (наибольший ``messages.id`` на момент забывания), чтобы
+    перестройка индексов не вернула забытое в поиск.
 
     Перед перезаписью JSONL рядом кладётся одноразовая ``.bak`` (решение D8:
     повторные перезаписи её не затирают) — страховка для ``forget(key)``.
     ``all=True`` — полное стирание: ``.bak`` удаляется, чтобы забытое не
-    оставалось открытым текстом. Текст сообщений (``messages.content``) не
-    меняется: надгробия — W4.
+    оставалось открытым текстом, а надгробие «всё забыто» накрывает сообщения
+    по срезу ``id``. Текст сообщений (``messages.content``) не меняется.
 
     ``jsonl``/``index_db``/``sessions_db`` передаёт вызывающий, знающий
     фактические пути профиля (нестандартное имя файла памяти и т. п.).
@@ -265,6 +270,7 @@ def forget(
     messages_removed = _forget_messages(
         state_db, _messages_query(wanted), everything
     )
+    _remember_forget(state_db, wanted, everything)
 
     report = ForgetReport(
         key=str(key or ""),
@@ -509,6 +515,38 @@ def _forget_messages(db_path: Path, fts_query: str, everything: bool) -> int:
     except sqlite3.Error as exc:
         log.warning("Забывание в сообщениях не удалось: %s", exc)
         return 0
+    finally:
+        conn.close()
+
+
+def _remember_forget(db_path: Path, wanted: str, everything: bool) -> None:
+    """Записать надгробие забытого в существующую ``state.db``.
+
+    Надгробие хранит терм, его основы и ``message_cutoff`` — наибольший
+    ``messages.id`` на момент забывания: перестройка индекса не вернёт
+    забытое, а сообщения, пришедшие позже, останутся искомыми. База не
+    создаётся побочно: забывание не должно рождать ``state.db``.
+    """
+    if not db_path.exists():
+        return
+    if not everything and not wanted:
+        return
+    try:
+        conn = sqlite3.connect(str(db_path))
+    except sqlite3.Error as exc:
+        log.warning("Надгробие не записано, база не открыта: %s", exc)
+        return
+    try:
+        cutoff = int(
+            conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+        )
+        if everything:
+            tombstones.record_all(conn, cutoff)
+        else:
+            tombstones.record_term(conn, wanted, cutoff)
+        conn.commit()
+    except sqlite3.Error as exc:
+        log.warning("Надгробие забытого не записано: %s", exc)
     finally:
         conn.close()
 
