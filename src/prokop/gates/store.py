@@ -147,6 +147,19 @@ class GateStore:
         )
         return [dict(row) for row in rows]
 
+    def find(self, turn_id: str, tool_call_id: str) -> Optional[dict[str, Any]]:
+        """Гейт конкретного вызова хода (для решения на продолжении).
+
+        Ключ ``session|turn|call_id`` уникален, поэтому строка одна; ``ORDER BY``
+        оставлен страховкой от старых данных без ограничения уникальности.
+        """
+        row = self.store.connection().execute(
+            "SELECT * FROM gates WHERE turn_id = ? AND tool_call_id = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (turn_id, tool_call_id),
+        ).fetchone()
+        return dict(row) if row else None
+
     # --- запись ---------------------------------------------------------
 
     def create(

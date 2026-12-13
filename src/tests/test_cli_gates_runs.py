@@ -582,3 +582,162 @@ def test_resume_passes_preapproved_approval_to_dispatcher(monkeypatch, tmp_path)
 
     assert seen, "инструмент исполнялся"
     assert all(getattr(item, "__prokop_preapproved__", False) for item in seen)
+
+
+# --- G4: решение берётся из записи гейта ----------------------------------
+
+
+def run_event_types(ctx: Context, run_id: str) -> list[str]:
+    store = SessionStore(ctx.home)
+    try:
+        events, _ = RunStore(ctx.home, store).read_since(run_id, 0)
+    finally:
+        store.close()
+    return [event["type"] for event in events]
+
+
+def test_resume_after_denied_gate_does_not_execute(isolated_profile, tmp_path):
+    """CRITICAL: gates answer --deny → turns resume не исполняет инструмент."""
+    queue = [tool_call(DANGEROUS), ModelResponse(content="готово без инструмента")]
+    ctx = make_ctx(tmp_path, queue)
+    ctx.home = isolated_profile / "test"
+    paused = pause_turn(ctx)
+
+    ctx.stdout = io.StringIO()
+    assert (
+        main(
+            ["--json", "gates", "answer", paused["gate_id"], "--deny", "--note", "нельзя"],
+            context=ctx,
+        )
+        == EXIT_OK
+    )
+
+    ctx.stdout = io.StringIO()
+    assert (
+        main(["--json", "turns", "resume", paused["turn_id"]], context=ctx)
+        == EXIT_OK
+    )
+    payload = out_json(ctx)
+    assert payload["status"] == "completed"
+
+    store = SessionStore(ctx.home)
+    try:
+        state = turn_state.load(store, paused["turn_id"])
+        assert state.status == "completed"
+        assert state.ended_at, "терминальный статус закрывает ход"
+        assert state.end_reason == "resume"
+        tool_messages = [m for m in state.messages if m.role == "tool"]
+        assert len(tool_messages) == 1
+        assert "отклонено человеком" in (tool_messages[0].content or "")
+        denied_gate = ctx.gate_store_factory(store).get(paused["gate_id"])
+        assert denied_gate["status"] == "denied"
+    finally:
+        store.close()
+
+    types = run_event_types(ctx, paused["run_id"])
+    assert "tool.call" not in types, "отклонённый вызов не исполнялся"
+    assert "gate.pause" in types
+
+
+def test_second_call_gets_its_own_gate_on_resume(isolated_profile, tmp_path):
+    """HIGH: одно одобрение не закрывает все tool_call одного сообщения."""
+    config = make_config()
+    config.gates.tools = ["run_command"]
+    response = ModelResponse(
+        tool_calls=[
+            {
+                "id": "c1",
+                "name": "run_command",
+                "arguments": {"command": ["python", "--version"]},
+            },
+            {
+                "id": "c2",
+                "name": "run_command",
+                "arguments": {"command": ["python", "--version"]},
+            },
+        ]
+    )
+    queue = [response, ModelResponse(content="итог")]
+    ctx = make_ctx(tmp_path, queue, config=config)
+    ctx.home = isolated_profile / "test"
+
+    paused = pause_turn(ctx)
+    ctx.stdout = io.StringIO()
+    assert (
+        main(["--json", "gates", "answer", paused["gate_id"]], context=ctx) == EXIT_OK
+    )
+
+    ctx.stdout = io.StringIO()
+    assert (
+        main(["--json", "turns", "resume", paused["turn_id"]], context=ctx)
+        == EXIT_PAUSED
+    )
+    second = out_json(ctx)
+    assert second["status"] == "paused"
+    assert second["gate_id"] and second["gate_id"] != paused["gate_id"]
+
+    store = SessionStore(ctx.home)
+    try:
+        gates = ctx.gate_store_factory(store).list(limit=10)
+        assert len(gates) == 2, "на каждый вызов свой гейт"
+        statuses = {gate["id"]: gate["status"] for gate in gates}
+        assert statuses[paused["gate_id"]] == "approved"
+        assert statuses[second["gate_id"]] == "pending"
+        state = turn_state.load(store, paused["turn_id"])
+        assert state.status == "paused"
+        executed = [
+            m.tool_call_id for m in state.messages if m.role == "tool"
+        ]
+        assert executed == ["c1"], "исполнен только одобренный вызов"
+    finally:
+        store.close()
+
+    types = run_event_types(ctx, paused["run_id"])
+    assert types.count("tool.call") == 1
+
+    # Отказ на второй гейт завершает ход без второго исполнения.
+    ctx.stdout = io.StringIO()
+    assert (
+        main(
+            ["--json", "gates", "answer", second["gate_id"], "--deny"], context=ctx
+        )
+        == EXIT_OK
+    )
+    ctx.stdout = io.StringIO()
+    assert (
+        main(["--json", "turns", "resume", paused["turn_id"]], context=ctx)
+        == EXIT_OK
+    )
+    assert out_json(ctx)["status"] == "completed"
+
+    store = SessionStore(ctx.home)
+    try:
+        state = turn_state.load(store, paused["turn_id"])
+        results = {m.tool_call_id: m.content for m in state.messages if m.role == "tool"}
+        assert set(results) == {"c1", "c2"}
+        assert "отклонено человеком" in (results["c2"] or "")
+    finally:
+        store.close()
+    assert run_event_types(ctx, paused["run_id"]).count("tool.call") == 1
+
+
+def test_runs_disabled_does_not_create_run(tmp_path):
+    """runs.enabled=false: гейт работает, прогон и журнал не заводятся."""
+    config = make_config()
+    config.runs.enabled = False
+    ctx = make_ctx(
+        tmp_path, [tool_call(), ModelResponse(content="ответ")], config=config
+    )
+
+    paused = pause_turn(ctx)
+    assert paused["run_id"] is None
+
+    store, run_store = open_stores(ctx)
+    try:
+        assert run_store.list() == []
+        state = turn_state.load(store, paused["turn_id"])
+        assert state.run_id is None
+        assert state.status == "paused"
+        assert (ctx.home / "runs").exists() is False
+    finally:
+        store.close()

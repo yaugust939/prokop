@@ -496,3 +496,60 @@ def test_gate_row_shape_matches_schema(gate_store, session_id):
     assert set(gate_store.get(gate_id)) <= columns
     # Значения сериализуемы: гейт уходит в журнал и handoff как JSON.
     json.dumps(gate_store.get(gate_id), ensure_ascii=False)
+
+
+# --- маскировка структуры аргументов (G4) ---------------------------------
+
+
+def test_request_masks_structured_arguments():
+    """Значение api_key/token скрывается целиком, а не только по форме."""
+    req = request(
+        "write_file",
+        {
+            "path": "a.txt",
+            "content": "x",
+            "api_key": "sk-abcdefgh12345",
+            "nested": {"password": "hunter2", "token": "plain-token"},
+        },
+        GatesConfig(enabled=True, tools=["write_file"]),
+        policy=SecurityPolicy.from_config({}),
+    )
+
+    assert req is not None
+    assert "sk-abcdefgh12345" not in req.subject
+    assert "hunter2" not in req.subject
+    assert "plain-token" not in req.subject
+    assert "api_key" in req.subject
+    assert req.subject.count("***") >= 3
+
+
+def test_runtime_gate_subject_has_no_secret_values(gate_store, session_id, tmp_path):
+    """Гейт, созданный рантаймом, и карточка handoff не содержат значения ключа."""
+    from prokop.runs.export import to_handoff
+
+    runtime = GateRuntime(
+        gate_store,
+        runtime_config(tools=["write_file"]),
+        audit=AuditLog(tmp_path / "audit", enabled=True),
+        policy=SecurityPolicy.from_config({}),
+    )
+    gate = runtime(
+        turn_id="turn-1",
+        session_id=session_id,
+        tool_name="write_file",
+        args={"path": "a.txt", "api_key": "sk-abcdefgh12345"},
+        tool_call_id="call-1",
+    )
+    assert gate is not None
+    assert "sk-abcdefgh12345" not in gate["subject"]
+    assert "***" in gate["subject"]
+
+    _, md_path = to_handoff(
+        tmp_path,
+        "run-1",
+        run={"id": "run-1", "status": "paused"},
+        gate=gate,
+        command="prokop turns resume turn-1",
+    )
+    assert "sk-abcdefgh12345" not in md_path.read_text(encoding="utf-8")
+

@@ -383,3 +383,34 @@ def test_handoff_without_gate_and_events(home):
     assert payload["pending_gate"] is None
     assert payload["events"] == []
     assert "Ожиданий нет" in md_path.read_text(encoding="utf-8")
+
+
+# --- терминальный статус хода (G4) ----------------------------------------
+
+
+def test_claim_sets_ended_at_and_save_does_not_wipe_it(session_store):
+    """Финал через claim проставляет ended_at; save не затирает его NULL-ом."""
+    state.save(session_store, TurnState.new("turn-1", session_id="sess-1"))
+
+    assert state.claim(session_store, "turn-1", "running", "completed") is True
+    finished = state.load(session_store, "turn-1")
+    assert finished.status == "completed"
+    assert finished.ended_at, "терминальный статус закрывает ход"
+
+    # Повторное сохранение объекта без ended_at (как после load+save) его не теряет.
+    fresh = TurnState.new("turn-1", session_id="sess-1")
+    fresh.status = "completed"
+    state.save(session_store, fresh)
+    again = state.load(session_store, "turn-1")
+    assert again.ended_at == finished.ended_at
+
+    # Явный ended_at и причина по-прежнему записываются.
+    labelled = TurnState.new("turn-1")
+    labelled.status = "failed"
+    labelled.ended_at = "2026-01-01T00:00:00+00:00"
+    labelled.end_reason = "ошибка модели"
+    state.save(session_store, labelled)
+    final = state.load(session_store, "turn-1")
+    assert final.ended_at == "2026-01-01T00:00:00+00:00"
+    assert final.end_reason == "ошибка модели"
+

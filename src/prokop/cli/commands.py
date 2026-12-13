@@ -61,6 +61,7 @@ from prokop.runs import state as turn_state
 from prokop.runs.store import RunStore
 from prokop.security.audit import DEFAULT_TAIL, AuditLog
 from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
+from prokop.security.redact import mask_text
 from prokop.skills import metrics as skill_metrics
 from prokop.skills.curator import Curator
 from prokop.skills.discovery import SkillStore, discover_skills
@@ -476,6 +477,7 @@ async def run_turn_once(
                 result = await turn.resume(
                     approved=bool(resume.get("approved", True)),
                     note=str(resume.get("note") or ""),
+                    gates=resume.get("gates"),
                 )
             else:
                 result = await turn.run(prompt)
@@ -1539,8 +1541,10 @@ async def _turn_async(
             turn_id = uuid4().hex
             store = ctx.session_store_factory(ctx.home)
             session_id = store.create_session(source="cli", model=model_name)
-            run_store = ctx.run_store_factory(ctx.home, store)
-            run_id = run_store.start(turn_id, session_id)
+            runs_enabled = bool(getattr(getattr(config, "runs", None), "enabled", True))
+            if runs_enabled:
+                run_store = ctx.run_store_factory(ctx.home, store)
+                run_id = run_store.start(turn_id, session_id)
             gate_store = ctx.gate_store_factory(store)
             gate_runtime = _gate_runtime(
                 ctx, config, store, gate_store, _gate_section(config, gate)
@@ -1715,6 +1719,10 @@ async def run_turn_resume(
         for gate in gate_store.pending_for_turn(turn_id):
             gate_runtime.answer(gate["id"], approved, by="cli", note=note)
 
+        def gate_decision(call_id: str) -> Optional[dict[str, Any]]:
+            """Решение по вызову — из записи гейта, а не из флага команды."""
+            return gate_store.find(turn_id, call_id)
+
         if not turn_state.claim(store, turn_id, "paused", "resuming"):
             raise CliError("ход уже продолжается другим процессом", EXIT_USAGE)
 
@@ -1733,7 +1741,7 @@ async def run_turn_resume(
             journal=journal,
             turn_id=turn_id,
             session_id=state.session_id,
-            resume={"approved": approved, "note": note},
+            resume={"approved": approved, "note": note, "gates": gate_decision},
         )
         tree_runtime = getattr(result, "session_runtime", None)
         if tree_runtime is not None:
@@ -1749,6 +1757,20 @@ async def run_turn_resume(
         state.messages = list(getattr(result, "messages", None) or [])
         state.status = final_status
         state.gate_id = getattr(result, "gate_id", None)
+        end_reason: Optional[str] = None
+        if final_status == "completed":
+            end_reason = "resume"
+        elif final_status == "failed":
+            end_reason = mask_text(str(getattr(result, "error", "") or "failed"))[:500]
+        # Финал — условный переход: два процесса не переведут один ход дважды.
+        claimed = turn_state.claim(
+            store, turn_id, "resuming", final_status, end_reason=end_reason
+        )
+        if not claimed:
+            log.warning("Статус хода %s не переведён в %s", turn_id, final_status)
+        # ended_at уже проставлен claim-ом; save не затирает его (COALESCE).
+        state.ended_at = None
+        state.end_reason = state.end_reason or end_reason
         turn_state.save(store, state)
         if run_store is not None and state.run_id:
             run_store.finish(state.run_id, final_status)

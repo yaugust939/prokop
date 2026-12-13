@@ -256,17 +256,29 @@ class AgentTurn:
             platform=self.platform,
         )
 
-    async def resume(self, *, approved: bool, note: str = "") -> TurnResult:
+    async def resume(
+        self,
+        *,
+        approved: bool,
+        note: str = "",
+        gates: Optional[Any] = None,
+    ) -> TurnResult:
         """Продолжить ход с паузы: закрыть незавершённые вызовы и вернуться в цикл.
 
         Контекст памяти и пользовательский ввод не пересобираются: сообщения
         восстанавливаются из истории хода. Системный промпт, наоборот,
         восстанавливается (:meth:`_ensure_system_prompt`): пауза переживает
         перезапуск процесса, и продолжение обязано уйти в модель с тем же
-        промптом, что и обычный ход. По каждому незавершённому ``tool_call``
-        кладётся tool-результат: одобрено — инструмент исполняется с
-        принудительным подтверждением, отклонено — JSON-ошибка «отклонено
-        человеком».
+        промптом, что и обычный ход.
+
+        ``gates`` — резолвер ``call_id → запись гейта``: решение берётся из
+        сохранённого ответа человека, а не из флага. Одобренный гейт —
+        исполнение с предодобрением; `denied`/`cancelled`/`expired` — JSON-ошибка
+        «отклонено человеком» без исполнения; `pending` — повторная пауза на том
+        же гейте. Вызов без записи гейта (например, второй `tool_call` того же
+        assistant-сообщения) проходит через хук гейта заново: нужен гейт —
+        новая пауза, иначе исполнение. Без резолвера (прямой вызов API)
+        действует прежнее правило флага ``approved``.
         """
         result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
@@ -278,13 +290,69 @@ class AgentTurn:
             approved=bool(approved),
         )
 
+        paused_gate: Optional[dict[str, Any]] = None
         for name, args, call_id in self._unfinished_calls():
-            if approved:
-                await self._call_tool(name, args, call_id, approval=_allow_all)
-            else:
-                self._reject_call(name, call_id, note)
+            gate_row: Optional[dict[str, Any]] = None
+            if gates is not None:
+                try:
+                    gate_row = gates(call_id)
+                except Exception as exc:  # noqa: BLE001 — нет записи — спросим хук
+                    log.warning("Запись гейта не прочитана (%s): %s", call_id, exc)
+                    gate_row = None
 
-        await self._loop(result)
+            if gate_row is not None:
+                status = str(gate_row.get("status") or "")
+                if status == "approved":
+                    await self._call_tool(name, args, call_id, approval=_allow_all)
+                elif status == "pending":
+                    # Ответа ещё нет — повторная пауза на том же гейте.
+                    paused_gate = gate_row
+                    break
+                else:
+                    self._reject_call(
+                        name,
+                        call_id,
+                        str(gate_row.get("answer") or note),
+                    )
+                continue
+
+            if gates is None:
+                # Прямой вызов API без резолвера: решение — из флага.
+                if approved:
+                    await self._call_tool(name, args, call_id, approval=_allow_all)
+                else:
+                    self._reject_call(name, call_id, note)
+                continue
+
+            # Записи гейта нет: спросить хук (второй вызов того же сообщения).
+            gate, failed = self._ask_gate(name, args, call_id)
+            if gate is not None:
+                self._journal(
+                    "gate.pause",
+                    gate_id=gate.get("id"),
+                    tool_name=name,
+                    tool_call_id=call_id,
+                )
+                paused_gate = gate
+                break
+            if failed and self._config_gated(name):
+                # Fail-closed: гейт обязателен, но хук сломан — не исполняем.
+                self._reject_call(
+                    name,
+                    call_id,
+                    "гейт недоступен: вызов отклонён",
+                    reason="вызов отклонён: гейт недоступен",
+                )
+                continue
+            await self._call_tool(name, args, call_id)
+
+        if paused_gate is not None:
+            result.paused = True
+            result.gate_id = str(paused_gate.get("id") or "") or None
+            result.completed = False
+            result.final_response = None
+        else:
+            await self._loop(result)
         await self._finalize()
         return self._finish(result, started_at)
 
@@ -395,10 +463,10 @@ class AgentTurn:
 
     def _ask_gate(
         self, name: str, args: Any, call_id: str
-    ) -> Optional[dict[str, Any]]:
-        """Спросить гейт перед вызовом инструмента; ошибка хука — без паузы."""
+    ) -> tuple[Optional[dict[str, Any]], bool]:
+        """Спросить гейт; вернуть ``(запись гейта, сбой_хука)``."""
         if self.gate is None:
-            return None
+            return None, False
         payload: dict[str, Any] = {
             "turn_id": self.turn_id,
             "session_id": self.session_id,
@@ -411,9 +479,19 @@ class AgentTurn:
         try:
             gate = self.gate(**payload)
         except Exception as exc:  # noqa: BLE001 — сбой гейта не роняет ход
-            log.warning("Хук гейта упал (%s); инструмент исполняется: %s", name, exc)
-            return None
-        return gate if isinstance(gate, dict) else None
+            log.warning("Хук гейта упал (%s): %s", name, exc)
+            return None, True
+        return (gate if isinstance(gate, dict) else None), False
+
+    def _config_gated(self, name: str) -> bool:
+        """Инструмент обязан проходить гейт по настройке (``gates.tools``)?"""
+        predicate = getattr(self.gate, "gated", None)
+        if not callable(predicate):
+            return False
+        try:
+            return bool(predicate(name))
+        except Exception:  # noqa: BLE001 — сбой предиката не роняет ход
+            return False
 
     def _unfinished_calls(self) -> list[tuple[str, Any, str]]:
         """Вызовы последнего assistant-сообщения без tool-результата."""
@@ -442,11 +520,18 @@ class AgentTurn:
             )
         return pending
 
-    def _reject_call(self, name: str, call_id: str, note: str) -> None:
-        """Отказ человека: tool-результат с ошибкой вместо исполнения."""
+    def _reject_call(
+        self,
+        name: str,
+        call_id: str,
+        note: str,
+        *,
+        reason: str = "отклонено человеком",
+    ) -> None:
+        """Отказ: tool-результат с ошибкой вместо исполнения."""
         content = json.dumps(
             {
-                "error": "отклонено человеком",
+                "error": reason,
                 "tool_name": name,
                 "tool_call_id": call_id,
                 "note": note,
@@ -562,7 +647,7 @@ class AgentTurn:
             name = call.get("name") or ""
             args = call.get("arguments") or {}
             call_id = call.get("id") or ""
-            gate = self._ask_gate(name, args, call_id)
+            gate, failed = self._ask_gate(name, args, call_id)
             if gate is not None:
                 # Снимок истории уже включает assistant-сообщение с этим
                 # вызовом: после продолжения ход увидит, чего не хватает.
@@ -573,6 +658,16 @@ class AgentTurn:
                     tool_call_id=call_id,
                 )
                 return gate
+            if failed and self._config_gated(name):
+                # Fail-closed: инструмент обязан пройти гейт, а хук сломан —
+                # не исполняем и просим человека повторить попытку.
+                self._reject_call(
+                    name,
+                    call_id,
+                    "гейт недоступен: вызов отклонён",
+                    reason="вызов отклонён: гейт недоступен",
+                )
+                continue
             await self._call_tool(name, args, call_id)
         return None
 

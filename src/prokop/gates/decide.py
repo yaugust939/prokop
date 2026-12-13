@@ -34,7 +34,7 @@ from prokop.security.policy import (
     SecurityPolicy,
     get_policy,
 )
-from prokop.security.redact import mask_text
+from prokop.security.redact import mask_payload, mask_text
 
 log = get_logger("gates.decide")
 
@@ -84,7 +84,10 @@ def _subject(args: Any) -> tuple[str, str, str]:
     """Предмет гейта: ``(сырой, замаскированный, вид)``.
 
     Политика классифицирует сырой текст (маскировка не должна менять решение),
-    а в базу и журнал идёт замаскированный.
+    а в базу и журнал идёт замаскированный. Аргументы инструмента маскируются
+    структурно (:func:`~prokop.security.redact.mask_payload`): значение под
+    ключом ``api_key``/``token`` скрывается целиком, а не только по форме
+    текста.
     """
     command = _command_text(args)
     if command is not None:
@@ -93,7 +96,13 @@ def _subject(args: Any) -> tuple[str, str, str]:
         text = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
     except (TypeError, ValueError):
         text = str(args)
-    return text, mask_text(text)[:MAX_SUBJECT], "tool"
+    try:
+        masked = json.dumps(
+            mask_payload(args), ensure_ascii=False, sort_keys=True, default=str
+        )
+    except (TypeError, ValueError):
+        masked = mask_text(text)
+    return text, masked[:MAX_SUBJECT], "tool"
 
 
 def request(
@@ -182,6 +191,14 @@ class GateRuntime:
     def enabled(self) -> bool:
         """Включены ли гейты (по умолчанию — нет)."""
         return bool(self.config.enabled)
+
+    def gated(self, tool_name: str) -> bool:
+        """Инструмент обязан пройти гейт по настройке (``gates.tools``).
+
+        Нужен ходу для fail-closed: если хук гейта сломался, такой вызов
+        нельзя исполнять «как обычный» — пауза обязательна.
+        """
+        return self.enabled and tool_name in self.config.tools
 
     @property
     def audit(self) -> AuditLog:

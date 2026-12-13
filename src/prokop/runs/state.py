@@ -198,8 +198,8 @@ def _write(store: SessionStore, state: TurnState) -> TurnState:
              messages = excluded.messages,
              state = excluded.state,
              updated_at = excluded.updated_at,
-             ended_at = excluded.ended_at,
-             end_reason = excluded.end_reason""",
+             ended_at = COALESCE(excluded.ended_at, turns.ended_at),
+             end_reason = COALESCE(excluded.end_reason, turns.end_reason)""",
         (
             state.id,
             state.session_id,

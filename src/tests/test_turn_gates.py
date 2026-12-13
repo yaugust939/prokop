@@ -476,3 +476,177 @@ def test_result_defaults_keep_old_behaviour():
     assert result.gate_id is None
     assert result.turn_id is None
     assert result.completed is False
+
+
+# --- решение на продолжении берётся из записи гейта (G4) ------------------
+
+
+def gate_row(status: str, gate_id: str = "gate-1", answer: str = "") -> dict[str, Any]:
+    return {"id": gate_id, "status": status, "answer": answer}
+
+
+def test_resume_uses_gate_record_over_cli_flag_denied():
+    """Флаг approved не перекрывает сохранённый отказ: вызов не исполняется."""
+    calls: list[str] = []
+    turn = make_turn(
+        QueueTransport([tool_call(), ModelResponse(content="после отказа")]),
+        make_registry(calls),
+        gate=FakeGate([{"id": "gate-1"}]),
+    )
+    asyncio.run(turn.run("привет"))
+
+    result = asyncio.run(
+        turn.resume(
+            approved=True,
+            gates=lambda call_id: gate_row("denied", answer="человек запретил"),
+        )
+    )
+
+    assert result.completed is True
+    assert calls == [], "отказ человека не даёт исполнить вызов"
+    tool_messages = [m for m in result.messages if m.role == "tool"]
+    assert len(tool_messages) == 1
+    payload = json.loads(tool_messages[0].content or "{}")
+    assert "отклонено человеком" in payload["error"]
+    assert payload["note"] == "человек запретил"
+
+
+def test_resume_uses_gate_record_over_cli_flag_approved():
+    """Флаг --deny не перекрывает сохранённое одобрение: вызов исполняется."""
+    calls: list[str] = []
+    turn = make_turn(
+        QueueTransport([tool_call(), ModelResponse(content="готово")]),
+        make_registry(calls),
+        gate=FakeGate([{"id": "gate-1"}]),
+    )
+    asyncio.run(turn.run("привет"))
+
+    result = asyncio.run(
+        turn.resume(
+            approved=False,
+            gates=lambda call_id: gate_row("approved"),
+        )
+    )
+
+    assert result.completed is True
+    assert calls == ["a"], "решение берётся из записи гейта"
+
+
+def test_resume_pending_gate_pauses_again_without_execution():
+    calls: list[str] = []
+    turn = make_turn(
+        QueueTransport([tool_call()]),
+        make_registry(calls),
+        gate=FakeGate([{"id": "gate-1"}]),
+    )
+    asyncio.run(turn.run("привет"))
+
+    result = asyncio.run(
+        turn.resume(approved=True, gates=lambda call_id: gate_row("pending", "gate-9"))
+    )
+
+    assert result.paused is True
+    assert result.gate_id == "gate-9"
+    assert calls == []
+
+
+def test_resume_asks_gate_for_call_without_record():
+    """Второй вызов того же сообщения без записи гейта получает свой гейт."""
+    calls: list[str] = []
+    gate = FakeGate([{"id": "gate-1"}, {"id": "gate-2"}])
+    response = ModelResponse(
+        tool_calls=[
+            {"id": "c1", "name": "echo", "arguments": {"text": "первый"}},
+            {"id": "c2", "name": "echo", "arguments": {"text": "второй"}},
+        ]
+    )
+    turn = make_turn(QueueTransport([response]), make_registry(calls), gate=gate)
+    asyncio.run(turn.run("привет"))
+
+    result = asyncio.run(
+        turn.resume(
+            approved=True,
+            gates=lambda call_id: (
+                gate_row("approved", "gate-1") if call_id == "c1" else None
+            ),
+        )
+    )
+
+    assert result.paused is True
+    assert result.gate_id == "gate-2"
+    assert calls == ["первый"], "одобрен только первый вызов"
+    assert len(gate.calls) == 2, "для второго вызова хук спрошен заново"
+
+
+def test_resume_rejects_failed_gate_lookup():
+    """Сбой чтения записи гейта не превращается в исполнение."""
+    calls: list[str] = []
+    turn = make_turn(
+        QueueTransport([tool_call(), ModelResponse(content="без вызова")]),
+        make_registry(calls),
+        gate=FakeGate(),
+    )
+    asyncio.run(turn.run("привет"))
+
+    def broken(call_id: str) -> Any:
+        raise RuntimeError("база недоступна")
+
+    result = asyncio.run(turn.resume(approved=True, gates=broken))
+
+    # Записи нет — хук спрошен; гейт не вернул паузы, вызов исполнен.
+    assert result.completed is True
+    assert calls == ["a"]
+
+
+# --- fail-closed для гейта по настройке ----------------------------------
+
+
+class RaisingGate:
+    """Хук гейта, падающий на любом вызове; знает список tools."""
+
+    def __init__(self, tools: tuple[str, ...] = ("echo",)) -> None:
+        self.tools = tools
+        self.calls = 0
+
+    def gated(self, name: str) -> bool:
+        return name in self.tools
+
+    def __call__(self, **kwargs: Any) -> Any:
+        self.calls += 1
+        raise RuntimeError("гейт недоступен")
+
+
+def test_fail_closed_for_config_gated_tool():
+    """Хук сломался, инструмент обязан проходить гейт — не исполняем."""
+    calls: list[str] = []
+    hook = RaisingGate(("echo",))
+    turn = make_turn(
+        QueueTransport([tool_call(), ModelResponse(content="ответ")]),
+        make_registry(calls),
+        gate=hook,
+    )
+
+    result = asyncio.run(turn.run("привет"))
+
+    assert result.completed is True
+    assert calls == [], "fail-closed: вызов не исполнен"
+    tool_messages = [m for m in result.messages if m.role == "tool"]
+    assert len(tool_messages) == 1
+    assert "гейт недоступен" in (tool_messages[0].content or "")
+
+
+def test_fail_open_for_tool_outside_config_gates():
+    """Не гейтованный по настройке инструмент исполняется как раньше."""
+    calls: list[str] = []
+    hook = RaisingGate((), )
+    turn = make_turn(
+        QueueTransport([tool_call(), ModelResponse(content="ответ")]),
+        make_registry(calls),
+        gate=hook,
+    )
+
+    result = asyncio.run(turn.run("привет"))
+
+    assert result.completed is True
+    assert calls == ["a"], "сбой хука не блокирует обычный инструмент"
+
