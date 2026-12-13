@@ -54,20 +54,32 @@ def plan_compression(
 ) -> CompressionPlan:
     """Определить границы компрессии с защитой головы/хвоста.
 
-    Граница середины выравнивается так, чтобы не разрезать пару
-    «вызов инструмента → результат».
+    Обе границы выравниваются по парам «вызов инструмента → результат»: голова
+    не заканчивается между вызовом и его результатом, середина не начинается
+    посреди пары. Хвост считается от уже выровненной середины, поэтому ни одно
+    сообщение не попадает в результат дважды.
     """
     n = len(messages)
     head = min(head_protected, n)
+    pairs = _tool_call_pairs(messages)
+
+    # Голова: если пара попала на границу — довести до последнего результата.
+    for call_pos, result_pos in pairs:
+        if call_pos < head <= result_pos:
+            head = result_pos + 1
+    head = min(head, n)
+
     tail = min(tail_protected, max(0, n - head))
     middle_end = n - tail
 
-    pairs = _tool_call_pairs(messages)
     for call_pos, result_pos in pairs:
         # Если граница середины разрезает пару — отодвигаем её за результат.
         if call_pos < middle_end <= result_pos:
             middle_end = result_pos + 1
+    middle_end = min(middle_end, n)
 
+    # Хвост — ровно то, что осталось справа от выровненной середины.
+    tail = n - middle_end
     positions = list(range(head, middle_end))
     return CompressionPlan(summary_positions=positions, head_count=head, tail_count=tail)
 

@@ -22,7 +22,7 @@ from prokop.learning.nudge import (
     wrap_nudge,
 )
 from prokop.loop.budgets import Budgets
-from prokop.loop.compressor import compress_context
+from prokop.loop.compressor import Summarizer, compress_context, plan_compression
 from prokop.loop.control import TurnControl
 from prokop.loop.errors import classify_error, retry_transient
 from prokop.loop.messages import Message, clone_messages, sanitize_text, to_api_messages
@@ -37,6 +37,18 @@ from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
 #: Максимум ходов цикла на один вызов (защита от бесконечности).
 DEFAULT_MAX_ITERATIONS = 50
+
+#: Порог сжатия контекста: столько сообщений в истории включает сводку.
+DEFAULT_COMPRESS_AFTER_MESSAGES = 60
+
+#: Сколько первых сообщений защищает сжатие (голова).
+DEFAULT_COMPRESS_HEAD = 2
+
+#: Сколько последних сообщений защищает сжатие (хвост).
+DEFAULT_COMPRESS_TAIL = 8
+
+#: Предел попыток сжатия за ход (против трешинга).
+DEFAULT_COMPRESS_MAX_ATTEMPTS = 3
 
 #: Бюджет хука learning loop в финализации (секунды): медленный хук не тормозит ход.
 LEARNING_HOOK_TIMEOUT = 0.02
@@ -86,6 +98,11 @@ class AgentTurn:
         cost_per_1k_in: float = 0.0,
         cost_per_1k_out: float = 0.0,
         learning: Optional[Any] = None,
+        compress_after_messages: int = DEFAULT_COMPRESS_AFTER_MESSAGES,
+        compress_head: int = DEFAULT_COMPRESS_HEAD,
+        compress_tail: int = DEFAULT_COMPRESS_TAIL,
+        compress_max_attempts: int = DEFAULT_COMPRESS_MAX_ATTEMPTS,
+        summarizer: Optional[Summarizer] = None,
     ) -> None:
         self.transport = transport
         self.tool_registry = tool_registry
@@ -108,6 +125,16 @@ class AgentTurn:
         #: Хук learning loop: `on_turn_end(messages)` в финализации. Результат —
         #: текст nudge; сообщение остаётся в истории, но модели не уходит.
         self.learning = learning
+        #: Сжатие контекста: порог сообщений, защищённые голова/хвост, предел
+        #: попыток и вспомогательная модель сводки (`None` → детерминированный
+        #: фолбэк). Сводка — пользовательское сообщение в истории: системный
+        #: промпт не меняется.
+        self.compress_after_messages = max(0, int(compress_after_messages))
+        self.compress_head = max(0, int(compress_head))
+        self.compress_tail = max(0, int(compress_tail))
+        self.compress_max_attempts = max(0, int(compress_max_attempts))
+        self.summarizer = summarizer
+        self._compression_attempts = 0
         self.messages: list[Message] = list(history or [])
 
     # --- пролог ---------------------------------------------------------
@@ -165,6 +192,8 @@ class AgentTurn:
             self.budgets.consume_iteration()
             result.api_calls += 1
 
+            await self._maybe_compress()
+
             response, error = await self._call_model()
             if error is not None:
                 result.failed = True
@@ -215,6 +244,57 @@ class AgentTurn:
         result.messages = self.messages
         result.wall_s = time.monotonic() - started_at
         return result
+
+    # --- сжатие контекста ---------------------------------------------------
+
+    async def _maybe_compress(self) -> None:
+        """Сжать историю перед вызовом модели, если она переросла порог.
+
+        Срабатывание: сообщений не меньше `compress_after_messages`, попыток
+        меньше `compress_max_attempts`, план сжатия непуст. После сжатия история
+        обязана стать короче, иначе результат отбрасывается. Любое исключение —
+        предупреждение и ход на несжатой истории: сбой сжатия не роняет ход.
+        """
+        if self.compress_after_messages <= 0:
+            return
+        if len(self.messages) < self.compress_after_messages:
+            return
+        if self._compression_attempts >= self.compress_max_attempts:
+            return
+
+        try:
+            plan = plan_compression(
+                self.messages,
+                head_protected=self.compress_head,
+                tail_protected=self.compress_tail,
+            )
+        except Exception as exc:  # noqa: BLE001 — сжатие не блокирует ход
+            self._compression_attempts += 1
+            log.warning("План сжатия контекста не построен; ход на несжатой истории: %s", exc)
+            return
+        if not plan.summary_positions:
+            return
+
+        self._compression_attempts += 1
+        before = len(self.messages)
+        try:
+            compressed = await compress_context(
+                self.messages,
+                self.summarizer,
+                head_protected=self.compress_head,
+                tail_protected=self.compress_tail,
+            )
+        except Exception as exc:  # noqa: BLE001 — сжатие не блокирует ход
+            log.warning("Сжатие контекста не удалось; ход на несжатой истории: %s", exc)
+            return
+        if len(compressed) >= before:
+            log.warning(
+                "Сжатие контекста не уменьшило историю (%s → %s); оставлена исходная",
+                before,
+                len(compressed),
+            )
+            return
+        self.messages = compressed
 
     # --- вызов модели -------------------------------------------------------
 

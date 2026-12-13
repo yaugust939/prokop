@@ -338,3 +338,80 @@ def test_turn_without_learning_has_no_nudge():
     result = asyncio.run(turn.run("сложная работа"))
     assert not any(is_nudge_message(message) for message in result.messages)
     assert [m.role for m in result.messages].count("tool") == 8
+
+
+# --- W4: границы компрессии ------------------------------------------------
+
+
+def test_compression_head_boundary_keeps_tool_pair():
+    """Голова не заканчивается между вызовом и его результатом."""
+    messages = [
+        Message(role="user", content="старт"),
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=[{"id": "c1", "name": "echo", "arguments": {}}],
+        ),
+        Message(role="tool", content="результат", tool_call_id="c1"),
+        Message(role="user", content="три"),
+        Message(role="assistant", content="четыре"),
+        Message(role="user", content="пять"),
+        Message(role="assistant", content="шесть"),
+        Message(role="user", content="семь"),
+    ]
+    plan = plan_compression(messages, head_protected=2, tail_protected=2)
+    # head=2 разрезал бы пару (1, 2) — доводим до 3.
+    assert plan.head_count == 3
+    assert 1 not in plan.summary_positions and 2 not in plan.summary_positions
+
+    compressed = asyncio.run(
+        compress_context(messages, head_protected=2, tail_protected=2)
+    )
+    assert [m.role for m in compressed[:3]] == ["user", "assistant", "tool"]
+    assert is_summary(compressed[3].content)
+    assert compressed[-1].content == "семь"
+
+
+def test_compression_tail_count_recomputed_after_shift():
+    """Хвост считается от выровненной середины: дублей нет."""
+    messages = [
+        Message(role="user", content="ноль"),
+        Message(role="user", content="один"),
+        Message(role="user", content="два"),
+        Message(role="user", content="три"),
+        Message(role="user", content="четыре"),
+        Message(role="user", content="пять"),
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=[{"id": "c1", "name": "echo", "arguments": {}}],
+        ),
+        Message(role="tool", content="результат-пары", tool_call_id="c1"),
+        Message(role="user", content="последнее"),
+    ]
+    plan = plan_compression(messages, head_protected=1, tail_protected=2)
+    # Boundary 7 разрезал пару (6, 7): середина уехала на 8, хвост — один.
+    assert plan.tail_count == 1
+    assert plan.summary_positions[-1] == 7
+
+    compressed = asyncio.run(
+        compress_context(messages, head_protected=1, tail_protected=2)
+    )
+    contents = [m.content for m in compressed]
+    assert contents == ["ноль", compressed[1].content, "последнее"]
+    assert sum(1 for text in contents if text == "последнее") == 1
+    assert "результат-пары" not in contents
+
+
+def test_compression_with_empty_middle_returns_same_history():
+    messages = [
+        Message(role="user", content="а"),
+        Message(role="assistant", content="б"),
+        Message(role="user", content="в"),
+    ]
+    plan = plan_compression(messages, head_protected=2, tail_protected=8)
+    assert plan.summary_positions == []
+    compressed = asyncio.run(
+        compress_context(messages, head_protected=2, tail_protected=8)
+    )
+    assert compressed == messages
