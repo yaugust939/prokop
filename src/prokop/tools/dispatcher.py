@@ -3,6 +3,9 @@
 Маршрутизирует вызовы модели к обработчикам. Ошибки унифицируются в
 формат с маркером, обрезаются по лимиту и очищаются от структурных
 токенов. Ошибки контракта (не-JSON результат) превращаются в ошибки.
+
+Маскировка секретов живёт в :mod:`prokop.security.redact`; ``mask_command``
+оставлен реэкспортом для прежних вызовов.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable, Optional
 
 from prokop.logging_setup import get_logger
+from prokop.security.redact import mask_text
 from prokop.tools.registry import Tool, ToolRegistry, get_registry, validate_result
 
 log = get_logger("tools.dispatcher")
@@ -53,30 +57,9 @@ def _command_text(args: dict[str, Any]) -> Optional[str]:
     return None
 
 
-#: Маскировка секретов в команде перед записью в аудит (не перед запуском).
-_SECRET_REPLACERS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"(?i)(--?[\w-]*(?:token|key|secret|password)[\w-]*(?:\s+|=)\s*)(\S+)"
-        ),
-        r"\1***",
-    ),
-    (
-        re.compile(r"(?i)\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z0-9_]*=)(\S+)"),
-        r"\1***",
-    ),
-    (re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)"), r"\1***"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "sk-***"),
-    (re.compile(r"\bghp_[A-Za-z0-9]{10,}"), "ghp-***"),
-)
-
-
-def mask_command(command: str) -> str:
-    """Скрыть значения секретов в команде (для аудита, не для исполнения)."""
-    masked = command or ""
-    for pattern, replacement in _SECRET_REPLACERS:
-        masked = pattern.sub(replacement, masked)
-    return masked
+#: Маскировка секретов перед записью в аудит (не перед запуском):
+#: реэкспорт :func:`prokop.security.redact.mask_text` — прежняя точка входа.
+mask_command = mask_text
 
 
 async def handle_function_call(
@@ -108,7 +91,7 @@ async def handle_function_call(
         decision = get_policy().check_command(command_text)
         # В аудит — команда с замаскированными секретами: токены не храним.
         get_audit().record(
-            replace(decision, subject=mask_command(decision.subject)),
+            replace(decision, subject=mask_text(decision.subject)),
             source=f"tool:{name}",
         )
         if decision.decision is Decision.DENY:

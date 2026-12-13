@@ -23,6 +23,7 @@ from prokop.security.policy import (
     SecurityPolicy,
     path_forms,
 )
+from prokop.security.redact import MASK, is_secret_key, mask_payload, mask_text
 from prokop.tools.dispatcher import handle_function_call
 from prokop.tools.registry import Tool, ToolRegistry
 
@@ -408,6 +409,97 @@ def test_config_roundtrip_keeps_security_section():
     config = Config.from_dict({"security": {"commands": {"deny": ["x"]}}})
     assert config.security["commands"]["deny"] == ["x"]
     assert Config().security == {}
+
+
+# --- маскировка секретов (security/redact) --------------------------------
+
+
+def test_mask_text_hides_flag_and_env_values():
+    masked = mask_text("curl --token abc123 --api-key=xyz GITHUB_TOKEN=ghp_zzz ls")
+    assert "abc123" not in masked
+    assert "xyz" not in masked
+    assert "ghp_zzz" not in masked
+    assert masked.startswith("curl --token ***")
+    assert "ls" in masked
+
+
+def test_mask_text_hides_bearer_and_prefix_tokens():
+    masked = mask_text("Authorization: Bearer eyJhbGciOi sk-abcdefgh12345 ghp_abcdefghijk")
+    assert "eyJhbGciOi" not in masked
+    assert "sk-abcdefgh12345" not in masked
+    assert "ghp_abcdefghijk" not in masked
+    assert "Bearer ***" in masked
+
+
+def test_mask_text_keeps_plain_text():
+    assert mask_text("ls -la ./src") == "ls -la ./src"
+    assert mask_text("") == ""
+    assert mask_text(None) == ""
+
+
+def test_mask_command_is_reexport_of_mask_text():
+    from prokop.security.redact import mask_text as redact_mask
+    from prokop.tools.dispatcher import mask_command
+
+    assert mask_command is redact_mask
+    assert mask_command("--password p") == "--password ***"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["token", "api_key", "API-KEY", "X-Api-Key", "authorization", "client_secret", "apiKey", "Password"],
+)
+def test_is_secret_key_true(key):
+    assert is_secret_key(key) is True
+
+
+@pytest.mark.parametrize("key", ["command", "monkey", "keyboard", "note", "content-type", None, 42])
+def test_is_secret_key_false(key):
+    assert is_secret_key(key) is False
+
+
+def test_mask_payload_hides_secret_keys_recursively():
+    payload = {
+        "command": "curl --token abc123 https://example.com",
+        "headers": {"authorization": "Bearer xyz", "content-type": "application/json"},
+        "api_key": "sk-1234567890",
+        "nested": [{"password": "p"}, {"note": "TOKEN=abc"}],
+        "count": 3,
+        "flag": True,
+        "empty": None,
+    }
+    masked = mask_payload(payload)
+
+    assert masked["api_key"] == MASK
+    assert masked["headers"]["authorization"] == MASK
+    assert masked["headers"]["content-type"] == "application/json"
+    assert "abc123" not in masked["command"]
+    assert "example.com" in masked["command"]
+    assert masked["nested"][0]["password"] == MASK
+    assert "abc" not in masked["nested"][1]["note"]
+    assert masked["count"] == 3
+    assert masked["flag"] is True
+    assert masked["empty"] is None
+    # Исходная структура не изменяется.
+    assert payload["api_key"] == "sk-1234567890"
+
+
+def test_mask_payload_keeps_container_types():
+    masked = mask_payload(("a", {"token": "t"}, ["secret"]))
+    assert isinstance(masked, tuple)
+    assert isinstance(masked[1], dict)
+    assert masked[1]["token"] == MASK
+    assert mask_payload([{"secret": "s"}]) == [{"secret": MASK}]
+
+
+def test_dispatcher_audit_masks_secret_in_command(policy_env):
+    write_config(policy_env / "test", {})
+    registry = make_registry()
+    call_run_command(registry, "ls --token abc123")
+
+    rows = AuditLog(policy_env / "test").tail(5)
+    assert rows and "abc123" not in rows[0]["subject"]
+    assert "***" in rows[0]["subject"]
 
 
 # --- гигиена --------------------------------------------------------------
