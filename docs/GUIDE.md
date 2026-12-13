@@ -439,7 +439,7 @@ print(b.run("echo hello && pwd").output)
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 775 тестов
+python -m pytest tests -q        # 962 теста
 ```
 
 ## 7. Устранение неполадок
