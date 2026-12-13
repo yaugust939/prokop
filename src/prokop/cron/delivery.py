@@ -3,6 +3,11 @@
 Цель доставки — строка, разбираемая в стратегию. Фаза 1 реализует
 «локально» (файл в каталоге выхода задания); остальные стратегии
 (канал, адрес, веер) — интерфейс с заглушками для последующих фаз.
+
+Цель ``opencode…`` (``opencode``, ``opencode:kladez``) — это постановка
+задачи оркестратору: headless-сессию исполняет воркер оркестратора, поэтому
+доставка здесь локальная — квитанция тика и итог прогона лежат в
+``<home>/cron/outputs/<job.id>/<stamp>.txt``.
 """
 
 from __future__ import annotations
@@ -13,6 +18,9 @@ from pathlib import Path
 from typing import Optional
 
 from prokop.cron.model import Job
+
+#: Префикс цели доставки «поставить задачу оркестратору».
+OPENCODE_TARGET_PREFIX = "opencode"
 
 
 class DeliveryError(Exception):
@@ -69,10 +77,13 @@ _STRATEGIES: dict[str, DeliveryStrategy] = {
 def resolve_delivery(target: str) -> DeliveryStrategy:
     """Разобрать цель доставки в стратегию.
 
-    Неизвестная цель трактуется как адрес «платформа:чат» — заглушка до
-    появления платформ.
+    ``opencode…`` — задача уходит в оркестратор, а результат кладётся локально
+    (файл выхода задания). Неизвестная цель трактуется как адрес
+    «платформа:чат» — заглушка до появления платформ.
     """
     target = (target or "").strip().lower()
+    if target.startswith(OPENCODE_TARGET_PREFIX):
+        return LocalDelivery()
     strategy = _STRATEGIES.get(target)
     if strategy is not None:
         return strategy
