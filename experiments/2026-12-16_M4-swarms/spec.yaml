@@ -1,0 +1,93 @@
+# M4, волна 1 (0.7.0): источники для свормов — вход, проба, сроки, отпечаток
+id: M4-W1
+title: "Волна 1 M4: 13 хостов → машинная проба; юр-сроки → машинный срок; отпечаток источников"
+status: running            # planned | running | done | decided
+owner: кодер (SERV_DEV)
+version_target: 0.7.0      # бамп версии — T10, здесь не трогаем
+
+# Один вопрос, проверяемый машинно
+question: "Три внешних источника (домены SERV_WEB, сроки SERV_URIST, файлы-реестры) снимаются машинно и воспроизводимо, без записи в чужие данные, и красное видно сразу?"
+
+# Замороженный вход
+input:
+  domains: data/domains.yaml          # 13 хостов = 11 строк реестра + n8n + www
+  domains_registry: "D:\\YandexDisk\\SERV_WEB\\00_Реестры\\Домены.md"
+  deadlines_live: "D:\\YandexDisk\\SERV_URIST\\01_Картотека\\DL\\*.md"
+  deadlines_fixture: data/fixtures/dl  # 5 синтетических карточек для CI/офлайна
+  fingerprint_roots:
+    - "D:\\YandexDisk\\SERV_URIST\\01_Картотека\\DL\\*.md"
+    - "D:\\YandexDisk\\SERV_WEB\\00_Реестры\\*.md"
+  # sha256 канонического JSON входа: записи в фиксированном порядке, только поля
+  # slug/host/registry_row/note, json.dumps(sort_keys=True, separators=(',',':'), ensure_ascii=False), UTF-8
+  sha256: "961f9a0ec5ca8b1672b08eed892b4f5b60c751582bdbf2eda280ef24ceeb8ff9"
+
+# Варианты
+variants:
+  - name: baseline           # как есть: порядок входов — домены, сроки, отпечаток
+    order: [probe_domains, collect_deadlines, fingerprint]
+    repeats: 2
+  - name: swap               # своп: тот же набор входов в обратном порядке — выход не должен зависеть от порядка
+    order: [fingerprint, collect_deadlines, probe_domains]
+    repeats: 2
+    expect_same: [probe_sha256, deadlines.source_fingerprint, fingerprint.digest]
+  - name: offline-fixture    # без сети: deadlines на data/fixtures/dl — контракт отчёта тот же
+    order: [collect_deadlines]
+    source: data/fixtures/dl
+    as_of: "2026-12-13"
+
+# Что измеряем (числа, не мнения)
+metrics:
+  - name: hosts_checked            # сколько хостов реально опрошено
+    expect: 13
+  - name: red_hosts                # красные хосты (dns/tls/http) — это цель пробы
+    expect: ">= 5"
+  - name: red_kinds                # какие именно породы красного найдены
+    expect: "tls_expired >= 2, tls_mismatch >= 1, dns >= 4, http_404 >= 1"
+  - name: probe_wall_seconds       # сеть не должна вешать прогон
+    expect: "<= 60"
+  - name: deadlines_total          # живые карточки в области видимости (open+missed)
+    expect: ">= 130"
+  - name: deadlines_sorted         # просрочка первой, дальше ближайшие
+    expect: "true"
+  - name: deadline_scope_ok        # в items только status in (open, missed)
+    expect: "true"
+  - name: fingerprint_changed      # ни один чужой файл не тронут
+    expect: 0
+  - name: tests_passed
+    expect: ">= 1558, failed = 0"
+
+# Машинные проверки (запускаются как есть, см. brief.md)
+checks:
+  - run: "python experiments/2026-12-16_M4-swarms/scripts/probe_domains.py --check --data experiments/2026-12-16_M4-swarms/data/domains.yaml"
+    assert: "13 хостов, строки реестра 11/11, sha256 входа == spec.input.sha256, exit 0, сеть не используется"
+  - run: "python experiments/2026-12-16_M4-swarms/scripts/probe_domains.py --data experiments/2026-12-16_M4-swarms/data/domains.yaml --out experiments/2026-12-16_M4-swarms/work/probe.json"
+    assert: "exit 0, 13 записей, red >= 5, wall <= 60 c, есть probe_sha256 и as_of"
+  - run: "python experiments/2026-12-16_M4-swarms/scripts/collect_deadlines.py --source D:\\YandexDisk\\SERV_URIST\\01_Картотека\\DL --as-of 2026-12-13 --out experiments/2026-12-16_M4-swarms/work/deadlines.json"
+    assert: "exit 0, items отсортированы по days_left, total/open/overdue/by_horizon на месте, хеши источников до/после совпадают"
+  - run: "python experiments/2026-12-16_M4-swarms/scripts/fingerprint.py --snapshot experiments/2026-12-16_M4-swarms/work/fp_before.json"
+  - run: "python experiments/2026-12-16_M4-swarms/scripts/fingerprint.py --snapshot experiments/2026-12-16_M4-swarms/work/fp_after.json --compare experiments/2026-12-16_M4-swarms/work/fp_before.json"
+    assert: "changed=0"
+  - run: "cd src; python -m pytest tests -q"
+    assert: ">= 1558 passed, failed = 0"
+
+budget: { usd: 0, minutes: 15 }        # сеть read-only, LLM не тратится
+
+# Правило вердикта — объявлено ДО прогона (менять после прогона нельзя)
+verdict:
+  by: человек (G5), вход — этот spec и handoff кодера
+  rule: >-
+    Волна 1 принимается, если все checks вернули exit 0 и метрики в допуске:
+    hosts_checked = 13; red_hosts >= 5 с составом tls_expired >= 2 (kgorn.ru, www.aiartel.ru),
+    tls_mismatch >= 1 (n8n.aiartel.ru), dns >= 4, http_404 >= 1; probe_wall <= 60 c;
+    deadlines_sorted и deadline_scope_ok = true; fingerprint_changed = 0; pytest >= 1558, failed = 0.
+    Вариант swap даёт те же probe_sha256 / source_fingerprint / digest, что baseline.
+    Красный хост — это данные для вебмастера, а не провал волны: провал только если
+    проба молча скрывает красное (нет tls_error/dns_error) или пишет в чужие данные.
+
+# Куда идёт вывод
+outputs:
+  probe: work/probe.json
+  deadlines: work/deadlines.json
+  fingerprint: work/fp_before.json, work/fp_after.json
+  report: handoff.md (волна 1) → report.md (после всех волн)
+  backlog: BACKLOG.md (находки по хостам и срокам — вебмастеру/юристу, отдельной задачей)
