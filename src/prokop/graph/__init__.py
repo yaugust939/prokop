@@ -7,10 +7,15 @@
 - :mod:`prokop.graph.dsl` — конструкторы узлов (``step``, ``fan_out``, ``when``,
   ``wait``, ``loop``), без побочных эффектов;
 - :mod:`prokop.graph.validate` — статическая проверка до запуска: коды ошибок,
-  путь узла, для цикла — путь цикла.
+  путь узла, для цикла — путь цикла;
+- :mod:`prokop.graph.runner` — исполнение: порядок узлов, шаг, ветки, условие,
+  цикл и пауза на гейте;
+- :mod:`prokop.graph.state` — снимок прогона в ``turns.state['graph']`` и
+  правила резюме (``structure_hash`` защищает от чужого графа).
 
-Сборка и проверка не трогают окружение; исполнение — отдельный слой, который
-получает уже проверенный :class:`Graph`.
+Сборка, проверка и исполнение не трогают окружение за спиной: граф собирается
+чистыми конструкторами, проверяется валидатором и только потом исполняется
+раннером, который получает уже проверенный :class:`Graph`.
 """
 
 from __future__ import annotations
@@ -52,6 +57,15 @@ from prokop.graph.runner import (
     compile_predicate,
     plan,
 )
+from prokop.graph.state import (
+    GRAPH_KEY,
+    GraphSnapshot,
+    ResumeRejected,
+    load as load_snapshot,
+    require_match,
+    require_resumable,
+    save as save_snapshot,
+)
 from prokop.graph.validate import (
     CODES,
     Issue,
@@ -70,6 +84,7 @@ __all__ = [
     "EXIT_FAILED",
     "EXIT_PAUSED",
     "FAILED",
+    "GRAPH_KEY",
     "PAUSED",
     "RUN_DENIED",
     "RUN_DONE",
@@ -84,10 +99,12 @@ __all__ = [
     "GraphResult",
     "GraphRunError",
     "GraphRunner",
+    "GraphSnapshot",
     "Issue",
     "LoopOp",
     "NodeOp",
     "NodeResult",
+    "ResumeRejected",
     "StepOp",
     "Unit",
     "ValidationError",
@@ -98,8 +115,12 @@ __all__ = [
     "fan_out",
     "format_issue",
     "iter_steps",
+    "load_snapshot",
     "loop",
     "plan",
+    "require_match",
+    "require_resumable",
+    "save_snapshot",
     "step",
     "validate",
     "validate_codes",

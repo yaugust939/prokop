@@ -31,11 +31,11 @@ import asyncio
 import heapq
 import time
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional
+from typing import Any
 
 from prokop.graph.model import (
-    CONTAINER_TYPES,
     FanOutOp,
     Graph,
     LoopOp,
@@ -45,9 +45,24 @@ from prokop.graph.model import (
     WhenOp,
     children_of,
 )
+from prokop.graph.state import (
+    GraphSnapshot,
+    ResumeRejected,
+    require_match,
+    require_resumable,
+)
+from prokop.graph.state import (
+    load as load_snapshot,
+)
+from prokop.graph.state import (
+    save as save_snapshot,
+)
 from prokop.graph.validate import validate_or_raise
+from prokop.logging_setup import get_logger
 from prokop.subagents.config import SubagentsConfig
 from prokop.subagents.tree import TREE_EXHAUSTED_MESSAGE
+
+log = get_logger("graph.runner")
 
 #: Статусы узла.
 DONE = "done"
@@ -103,7 +118,7 @@ class _Completions:
         self._clock = clock
         self._items: dict[str, list[Any]] = {}
         self._event = asyncio.Event()
-        self._task: Optional[asyncio.Task] = None
+        self._task: asyncio.Task | None = None
         self._closed = False
 
     def start(self) -> None:
@@ -120,7 +135,7 @@ class _Completions:
             self._items.setdefault(key, []).append(completion)
             self._event.set()
 
-    async def get(self, subagent_id: str, deadline: Optional[float]) -> Any:
+    async def get(self, subagent_id: str, deadline: float | None) -> Any:
         """Дождаться сводки ребёнка; ``None`` — истёк срок или прогон закрыт."""
         while True:
             bucket = self._items.get(subagent_id)
@@ -134,7 +149,7 @@ class _Completions:
             self._event.clear()
             try:
                 await asyncio.wait_for(self._event.wait(), timeout)
-            except (asyncio.TimeoutError, TimeoutError):
+            except TimeoutError:
                 return None
 
     async def close(self) -> None:
@@ -146,8 +161,10 @@ class _Completions:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — закрытие
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:  # noqa: BLE001 — закрытие не должно ронять прогон
+                log.debug("насос сводок завершился с ошибкой: %s", exc)
 
 
 @dataclass
@@ -162,7 +179,7 @@ class NodeResult:
     subagent_id: str = ""
     elapsed: float = 0.0
     iterations: int = 0
-    branches: tuple["NodeResult", ...] = ()
+    branches: tuple[NodeResult, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Плоский снимок для ``turns.state`` (ветки — рекурсивно)."""
@@ -178,7 +195,7 @@ class NodeResult:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "NodeResult":
+    def from_dict(cls, data: dict[str, Any]) -> NodeResult:
         return cls(
             id=str(data.get("id", "")),
             kind=str(data.get("kind", "")),
@@ -204,7 +221,7 @@ class GraphContext:
     results: dict[str, NodeResult] = field(default_factory=dict)
     vars: dict[str, Any] = field(default_factory=dict)
 
-    def result(self, node_id: str) -> Optional[NodeResult]:
+    def result(self, node_id: str) -> NodeResult | None:
         """Результат узла (``None`` — узел ещё не исполнялся)."""
         return self.results.get(node_id)
 
@@ -233,7 +250,7 @@ class GraphResult:
     structure_hash: str
     steps: int = 0
     nodes: tuple[NodeResult, ...] = ()
-    gate_id: Optional[str] = None
+    gate_id: str | None = None
     paused_at: str = ""
     error: str = ""
 
@@ -326,32 +343,32 @@ class GraphRunner:
 
     def __init__(
         self,
-        runtime_factory: Optional[Callable[[], Any]] = None,
+        runtime_factory: Callable[[], Any] | None = None,
         *,
-        store: Optional[Any] = None,
-        run_id: Optional[str] = None,
-        session_id: Optional[str] = None,
-        gate_store: Optional[Any] = None,
-        config: Optional[Any] = None,
+        store: Any | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
+        gate_store: Any | None = None,
+        config: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._runtime_factory = runtime_factory
-        self._runtime: Optional[Any] = None
+        self._runtime: Any | None = None
         self.store = store
         self.run_id = run_id or uuid.uuid4().hex
         self.session_id = session_id
         self._gate_store = gate_store
         self.config = config
         self.clock = clock
-        self._graph: Optional[Graph] = None
+        self._graph: Graph | None = None
         self._steps = 0
         self._done: set[str] = set()
         self._saved_results: dict[str, NodeResult] = {}
         self._results: list[NodeResult] = []
         self._ctx = GraphContext(run_id=self.run_id)
-        self._completions: Optional[_Completions] = None
-        self._completions_runtime: Optional[Any] = None
-        self._paused_gate: Optional[str] = None
+        self._completions: _Completions | None = None
+        self._completions_runtime: Any | None = None
+        self._paused_gate: str | None = None
         self._pause_node = ""
 
     # --- публичное API -------------------------------------------------------
@@ -360,6 +377,24 @@ class GraphRunner:
         """Исполнить граф с начала; вернуть итог прогона."""
         validate_or_raise(graph)
         self._prepare(graph)
+        return await self._run_plan(graph)
+
+    async def resume(self, graph: Graph, run_id: str | None = None) -> GraphResult:
+        """Продолжить паузу: снимок, сверка ``structure_hash``, доигрывание плана."""
+        validate_or_raise(graph)
+        target = run_id or self.run_id
+        if self.store is None:
+            raise ResumeRejected("нет хранилища состояния: продолжение невозможно")
+        snapshot = load_snapshot(self.store, target)
+        if snapshot is None:
+            raise ResumeRejected(f"нет состояния графа: {target}")
+        require_match(snapshot, graph)
+        require_resumable(snapshot)
+        self.run_id = snapshot.run_id or target
+        if snapshot.session_id:
+            self.session_id = snapshot.session_id
+        self._prepare(graph)
+        self._restore(snapshot)
         return await self._run_plan(graph)
 
     # --- подготовка ----------------------------------------------------------
@@ -447,7 +482,7 @@ class GraphRunner:
         self,
         op: NodeOp,
         *,
-        semaphore: Optional[asyncio.Semaphore] = None,
+        semaphore: asyncio.Semaphore | None = None,
         mark_done: bool = True,
     ) -> NodeResult:
         """Исполнить один узел и запомнить результат в контексте."""
@@ -492,7 +527,7 @@ class GraphRunner:
         return "\n\n".join(parts)
 
     async def _run_step(
-        self, node: StepOp, *, semaphore: Optional[asyncio.Semaphore] = None
+        self, node: StepOp, *, semaphore: asyncio.Semaphore | None = None
     ) -> NodeResult:
         """Шаг: один ``delegate`` и ожидание именно его ``subagent_id``."""
         graph = self._graph
@@ -745,60 +780,101 @@ class GraphRunner:
     # --- пауза ---------------------------------------------------------------
 
     async def _run_wait(self, node: WaitOp) -> NodeResult:
-        """Пауза до ответа человека: гейт, снимок и продолжение — слой состояния.
-
-        В этой задаче (T3) раннер исполняет шаг, ветки, условие и цикл; пауза
-        со состоянием и ``resume`` добавляются отдельно (T4), поэтому узел
-        ``wait`` здесь честно падает, а не висит.
-        """
+        """Пауза до ответа человека (гейт ``wait:<id>``, продолжение — ``resume``)."""
+        gate_store = self._gate_store_for_wait()
+        if gate_store is None:
+            return NodeResult(
+                node.id,
+                "wait",
+                FAILED,
+                error="пауза недоступна: не задано хранилище гейтов",
+            )
+        gate_id = gate_store.create(
+            turn_id=self.run_id,
+            session_id=self.session_id,
+            tool_name="wait",
+            tool_call_id=f"wait:{node.id}",
+            subject=node.attention,
+            reason=node.reason,
+            trigger="attention",
+        )
+        gate = gate_store.get(gate_id) or {}
+        status = str(gate.get("status") or "")
+        if status == "approved":
+            return NodeResult(node.id, "wait", DONE, summary=f"одобрено: {gate_id}")
+        if status == "denied":
+            return NodeResult(node.id, "wait", DENIED, error=f"пауза отклонена: {gate_id}")
+        if status in ("cancelled", "expired"):
+            return NodeResult(node.id, "wait", FAILED, error=f"гейт {status}: {gate_id}")
+        self._paused_gate = gate_id
+        self._pause_node = node.id
         return NodeResult(
             node.id,
             "wait",
-            FAILED,
-            error="пауза не поддержана: нет слоя состояния графа",
+            PAUSED,
+            summary=f"ожидает ответа: {node.attention or 'человек'}",
+            error="",
+            subagent_id=gate_id,
         )
+
+    def _gate_store_for_wait(self) -> Any | None:
+        """Хранилище гейтов: явное или поверх того же ``state.db``."""
+        if self._gate_store is not None:
+            return self._gate_store
+        if self.store is None:
+            return None
+        from prokop.gates.store import GateStore
+
+        self._gate_store = GateStore(self.store)
+        return self._gate_store
 
     # --- состояние -----------------------------------------------------------
 
-    def _snapshot(self, graph: Graph, status: str, *, gate_id: str = "", paused_at: str = "") -> dict[str, Any]:
-        """Снимок прогона для ``turns.state["graph"]``."""
-        return {
-            "name": graph.name,
-            "structure_hash": graph.structure_hash(),
-            "status": status,
-            "steps": self._steps,
-            "done": sorted(self._done),
-            "results": {
+    def _snapshot(
+        self, graph: Graph, status: str, *, gate_id: str = "", paused_at: str = ""
+    ) -> GraphSnapshot:
+        """Снимок прогона под запись в ``turns.state['graph']``."""
+        return GraphSnapshot(
+            run_id=self.run_id,
+            name=graph.name,
+            structure_hash=graph.structure_hash(),
+            status=status,
+            steps=self._steps,
+            done=tuple(sorted(self._done)),
+            results={
                 node_id: result.to_dict()
                 for node_id, result in self._saved_results.items()
             },
-            "gate_id": gate_id,
-            "paused_at": paused_at,
-            "session_id": self.session_id,
-            "run_id": self.run_id,
-        }
+            gate_id=gate_id,
+            paused_at=paused_at,
+            session_id=self.session_id,
+        )
 
-    def _persist(self, graph: Optional[Graph], status: str, *, gate_id: str = "", paused_at: str = "") -> None:
+    def _persist(
+        self, graph: Graph | None, status: str, *, gate_id: str = "", paused_at: str = ""
+    ) -> None:
         """Записать снимок графа в ``turns.state`` (если задан ``store``)."""
         if self.store is None or graph is None:
             return
-        from prokop.runs.state import TurnState, load, save
+        save_snapshot(
+            self.store, self._snapshot(graph, status, gate_id=gate_id, paused_at=paused_at)
+        )
 
-        turn = load(self.store, self.run_id) or TurnState.new(
-            self.run_id, session_id=self.session_id, run_id=self.run_id
-        )
-        turn.state["graph"] = self._snapshot(
-            graph, status, gate_id=gate_id, paused_at=paused_at
-        )
-        turn.status = {
-            RUN_PAUSED: "paused",
-            RUN_DONE: "completed",
-            RUN_FAILED: "failed",
-            RUN_DENIED: "failed",
-        }.get(status, "running")
-        if gate_id:
-            turn.gate_id = gate_id
-        save(self.store, turn)
+    def _restore(self, snapshot: GraphSnapshot) -> None:
+        """Поднять счётчики и результаты узлов из снимка (продолжение)."""
+        self._steps = int(snapshot.steps)
+        self._done = set(snapshot.done)
+        self._saved_results = {
+            node_id: NodeResult.from_dict(data)
+            for node_id, data in snapshot.results.items()
+            if isinstance(data, dict)
+        }
+        self._results = list(self._saved_results.values())
+        self._ctx = GraphContext(graph_name=self._graph.name if self._graph else "",
+                                 run_id=self.run_id)
+        self._ctx.results.update(self._saved_results)
+        self._paused_gate = None
+        self._pause_node = ""
 
     def _finish(
         self,
@@ -806,7 +882,7 @@ class GraphRunner:
         status: str,
         *,
         error: str = "",
-        gate_id: Optional[str] = None,
+        gate_id: str | None = None,
         paused_at: str = "",
     ) -> GraphResult:
         """Собрать итог прогона и записать финальный снимок."""
