@@ -229,3 +229,80 @@ def test_resolve_delivery_future_strategies_stub():
     strategy = resolve_delivery("источник")
     with pytest.raises(DeliveryError):
         strategy.deliver(Job(id="x", name="y"), "payload", home=None)
+
+
+# --- файловая блокировка (регресс G4: потеря записей) ----------------------
+
+
+def test_file_lock_excludes_and_releases(tmp_path):
+    from prokop.cron.store import _FileLock
+
+    path = tmp_path / "x.lock"
+    first = _FileLock(path, timeout=1.0)
+    second = _FileLock(path, timeout=0.2)
+
+    assert first.acquire() is True
+    assert second.acquire() is False  # занято
+
+    first.release()
+    assert second.acquire() is True
+    second.release()
+
+
+def test_file_lock_retries_when_marker_vanishes(tmp_path, monkeypatch):
+    """Пропавший маркер — повод повторить, а не «сдаться без блокировки»."""
+    import os as os_module
+
+    from prokop.cron import store as store_module
+    from prokop.cron.store import _FileLock
+
+    if os_module.name != "nt":
+        pytest.skip("ветка маркера проверяется на Windows")
+
+    path = tmp_path / "x.lock"
+    real_open = os_module.open
+    state = {"failed": False}
+
+    def flaky_open(target, flags, *args, **kwargs):
+        if not state["failed"] and str(target) == str(path) and flags & os_module.O_EXCL:
+            state["failed"] = True
+            # Маркер «был» и исчез: stat() ниже упадёт FileNotFoundError.
+            raise FileExistsError(17, "маркер есть")
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.os, "open", flaky_open)
+
+    lock = _FileLock(path, timeout=2.0)
+    assert lock.acquire() is True
+    assert state["failed"] is True
+    lock.release()
+
+
+def test_file_lock_keeps_marker_on_posix(tmp_path):
+    """На POSIX lock-файл не удаляем: иначе flock на удалённом inode."""
+    import os as os_module
+
+    from prokop.cron.store import _FileLock
+
+    if os_module.name == "nt":
+        pytest.skip("на Windows маркер обязан исчезать")
+
+    path = tmp_path / "x.lock"
+    lock = _FileLock(path, timeout=1.0)
+    assert lock.acquire() is True
+    lock.release()
+    assert path.exists()
+
+
+def test_job_store_lock_refuses_body(tmp_path, monkeypatch):
+    from prokop.cron.store import LockError
+
+    monkeypatch.setattr("prokop.cron.store._FileLock.acquire", lambda self: False)
+    store = JobStore(tmp_path)
+    executed = []
+    with pytest.raises(LockError) as excinfo:
+        with store.locked():
+            executed.append(1)
+
+    assert "ACQUIRE_FAILED" in str(excinfo.value)
+    assert executed == []
