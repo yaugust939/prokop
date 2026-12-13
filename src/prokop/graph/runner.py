@@ -61,6 +61,7 @@ from prokop.graph.validate import validate_or_raise
 from prokop.logging_setup import get_logger
 from prokop.subagents.config import SubagentsConfig
 from prokop.subagents.tree import TREE_EXHAUSTED_MESSAGE
+from prokop.subagents.verify import VerifyVerdict, format_verify_block
 
 log = get_logger("graph.runner")
 
@@ -230,10 +231,18 @@ class NodeResult:
     elapsed: float = 0.0
     iterations: int = 0
     branches: tuple[NodeResult, ...] = ()
+    #: Вердикт проверки сводки; ``None`` — проверки не было (режим ``off``).
+    verified: bool | None = None
+    #: Режим вердикта (``self``/``reviewer``); пусто — проверки не было.
+    verify_mode: str = ""
+    #: Замечания проверяющего.
+    verify_issues: tuple[str, ...] = ()
+    #: Предложенная проверяющим правка.
+    verify_correction: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Плоский снимок для ``turns.state`` (ветки — рекурсивно)."""
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "kind": self.kind,
             "status": self.status,
@@ -243,9 +252,16 @@ class NodeResult:
             "iterations": self.iterations,
             "branches": [branch.to_dict() for branch in self.branches],
         }
+        if self.verified is not None:
+            data["verified"] = self.verified
+            data["verify_mode"] = self.verify_mode
+            data["verify_issues"] = list(self.verify_issues)
+            data["verify_correction"] = self.verify_correction
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NodeResult:
+        raw_verified = data.get("verified")
         return cls(
             id=str(data.get("id", "")),
             kind=str(data.get("kind", "")),
@@ -259,6 +275,12 @@ class NodeResult:
                 for item in data.get("branches") or []
                 if isinstance(item, dict)
             ),
+            verified=None if raw_verified is None else bool(raw_verified),
+            verify_mode=str(data.get("verify_mode") or ""),
+            verify_issues=tuple(
+                str(issue) for issue in data.get("verify_issues") or []
+            ),
+            verify_correction=str(data.get("verify_correction") or ""),
         )
 
 
@@ -581,14 +603,32 @@ class GraphRunner:
     # --- шаг -----------------------------------------------------------------
 
     def _step_context(self, node: StepOp) -> str:
-        """Контекст шага: собственный текст плюс сводки ``context_from``."""
+        """Контекст шага: собственный текст плюс сводки ``context_from``.
+
+        К сводке зависимого шага добавляется блок проверки, если у него есть
+        вердикт: отказ виден следующему шагу, но сам шаг не падает и его статус
+        остаётся ``done``.
+        """
         parts: list[str] = []
         if node.context:
             parts.append(node.context)
         for source in node.context_from:
-            summary = self._ctx.summary(source)
-            if summary:
-                parts.append(f"[{source}] {summary}")
+            source_result = self._ctx.result(source)
+            if source_result is None:
+                continue
+            if source_result.summary:
+                parts.append(f"[{source}] {source_result.summary}")
+            if source_result.verified is not None:
+                verdict = VerifyVerdict(
+                    ok=bool(source_result.verified),
+                    issues=tuple(source_result.verify_issues),
+                    corrected=(source_result.verify_correction or None),
+                )
+                block = format_verify_block(
+                    source_result.verify_mode or "reviewer", verdict
+                )
+                if block:
+                    parts.append(f"[{source}] {block}")
         return "\n\n".join(parts)
 
     async def _run_step(
@@ -647,7 +687,21 @@ class GraphRunner:
         summary = str(getattr(completion, "summary", "") or "")
         error = str(getattr(completion, "error", "") or "")
         if status == DONE:
-            return NodeResult(node.id, "step", DONE, summary=summary, subagent_id=subagent_id)
+            return NodeResult(
+                node.id,
+                "step",
+                DONE,
+                summary=summary,
+                subagent_id=subagent_id,
+                verified=getattr(completion, "verified", None),
+                verify_mode=str(getattr(completion, "verify_mode", "") or ""),
+                verify_issues=tuple(
+                    getattr(completion, "verify_issues", ()) or ()
+                ),
+                verify_correction=str(
+                    getattr(completion, "verify_correction", "") or ""
+                ),
+            )
         if status == "truncated":
             return self._failed(node, TREE_EXHAUSTED_MESSAGE, subagent_id=subagent_id)
         return self._failed(
