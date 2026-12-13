@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import sqlite3
 
 import pytest
 
@@ -19,6 +20,7 @@ from prokop.store.search import (
     sanitize_query,
 )
 from prokop.store.portability import export_sessions, import_sessions
+from prokop.timeutil import utcnow
 
 
 @pytest.fixture()
@@ -143,16 +145,16 @@ def test_legacy_sessions_db_migrated_once(home, caplog):
 
 
 def test_state_db_schema_version(home):
-    """Схема помечена версией 1; уже большая версия не понижается."""
+    """Схема помечена версией 2; уже большая версия не понижается."""
     first = SessionStore(home)
     version = first._conn.execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION == 1
-    first._conn.execute("PRAGMA user_version = 2")
+    assert version == SCHEMA_VERSION == 2
+    first._conn.execute("PRAGMA user_version = 3")
     first.close()
 
     second = SessionStore(home)
     try:
-        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 3
     finally:
         second.close()
 
@@ -280,3 +282,164 @@ def test_reopened_store_repairs_empty_index(home):
         assert fts_count(reopened, "messages_fts") == 1
     finally:
         reopened.close()
+
+
+# --- M2: устойчивые таблицы ходов, гейтов и прогонов ----------------------
+
+
+def columns(store: SessionStore, table: str) -> dict[str, str]:
+    """Колонки таблицы: имя → объявленный тип."""
+    rows = store._conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {row[1]: row[2] for row in rows}
+
+
+def table_names(store: SessionStore) -> set[str]:
+    rows = store._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    return {row[0] for row in rows}
+
+
+def index_names(store: SessionStore) -> set[str]:
+    rows = store._conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    return {row[0] for row in rows}
+
+
+def test_schema_v2_has_turns_gates_runs(store):
+    """Схема v2: три таблицы M2 с объявленными колонками."""
+    assert SCHEMA_VERSION == 2
+    assert {"turns", "gates", "runs"} <= table_names(store)
+
+    assert columns(store, "turns") == {
+        "id": "TEXT",
+        "session_id": "TEXT",
+        "run_id": "TEXT",
+        "status": "TEXT",
+        "gate_id": "TEXT",
+        "messages": "TEXT",
+        "state": "TEXT",
+        "created_at": "TEXT",
+        "updated_at": "TEXT",
+        "ended_at": "TEXT",
+        "end_reason": "TEXT",
+    }
+    assert columns(store, "gates") == {
+        "id": "TEXT",
+        "turn_id": "TEXT",
+        "session_id": "TEXT",
+        "tool_name": "TEXT",
+        "tool_call_id": "TEXT",
+        "subject": "TEXT",
+        "reason": "TEXT",
+        "label": "TEXT",
+        "trigger": "TEXT",
+        "dedupe_key": "TEXT",
+        "status": "TEXT",
+        "answer": "TEXT",
+        "answered_by": "TEXT",
+        "answered_at": "TEXT",
+        "created_at": "TEXT",
+        "updated_at": "TEXT",
+    }
+    assert columns(store, "runs") == {
+        "id": "TEXT",
+        "turn_id": "TEXT",
+        "session_id": "TEXT",
+        "log_path": "TEXT",
+        "cursor": "INTEGER",
+        "events": "INTEGER",
+        "status": "TEXT",
+        "created_at": "TEXT",
+        "updated_at": "TEXT",
+    }
+
+
+def test_schema_v2_indexes_and_status_checks(store):
+    """Индексы по статусам есть; статусы ограничены перечнем."""
+    assert {"idx_turns_status", "idx_gates_status"} <= index_names(store)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute("INSERT INTO turns (id, status) VALUES ('t-bad', 'queued')")
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute(
+            "INSERT INTO gates (id, status) VALUES ('g-bad', 'maybe')"
+        )
+    store._conn.execute("INSERT INTO turns (id, status) VALUES ('t-ok', 'paused')")
+    store._conn.execute("INSERT INTO gates (id, status) VALUES ('g-ok', 'pending')")
+
+
+def test_gates_dedupe_key_is_unique_but_nullable(store):
+    """``dedupe_key`` уникален; два гейта без ключа дедупликации не конфликтуют."""
+    now = utcnow().isoformat()
+    sql = (
+        "INSERT INTO gates (id, tool_name, dedupe_key, status, created_at, updated_at) "
+        "VALUES (?, 'run_command', ?, 'pending', ?, ?)"
+    )
+    store._conn.execute(sql, ("g1", "k1", now, now))
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute(sql, ("g2", "k1", now, now))
+    store._conn.execute(sql, ("g3", None, now, now))
+    store._conn.execute(sql, ("g4", None, now, now))
+    assert store._conn.execute('SELECT COUNT(*) FROM gates WHERE "trigger" IS NULL').fetchone()[0] == 3
+
+
+def test_runs_cursor_and_events_default_to_zero(store):
+    store._conn.execute("INSERT INTO runs (id, status) VALUES ('r1', 'running')")
+    row = store._conn.execute("SELECT cursor, events FROM runs WHERE id = 'r1'").fetchone()
+    assert (row["cursor"], row["events"]) == (0, 0)
+
+
+def test_v1_database_upgrades_to_v2_keeping_data(home):
+    """Файл схемы v1 открывается: таблицы M2 создаются, данные целы, версия 2."""
+    store = SessionStore(home)
+    sid = store.create_session(model="legacy-model")
+    store.add_message(sid, "user", "старое сообщение")
+    for table in ("turns", "gates", "runs"):
+        store._conn.execute(f"DROP TABLE {table}")
+    store._conn.execute("DROP INDEX IF EXISTS idx_turns_status")
+    store._conn.execute("DROP INDEX IF EXISTS idx_gates_status")
+    store._conn.execute("PRAGMA user_version = 1")
+    store.close()
+
+    upgraded = SessionStore(home)
+    try:
+        assert upgraded._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert upgraded.get_session(sid)["model"] == "legacy-model"
+        assert upgraded.get_messages(sid)[0]["content"] == "старое сообщение"
+        assert {"turns", "gates", "runs"} <= table_names(upgraded)
+        assert {"idx_turns_status", "idx_gates_status"} <= index_names(upgraded)
+    finally:
+        upgraded.close()
+
+
+def test_connection_returns_store_handle(store):
+    assert store.connection() is store._conn
+    assert store.connection().execute("SELECT 1").fetchone()[0] == 1
+
+
+def test_transaction_commits(store):
+    with store.transaction() as conn:
+        conn.execute("INSERT INTO state_meta (key, value) VALUES ('k', 'v')")
+    assert store.get_meta("k") == "v"
+    assert store._conn.in_transaction is False
+
+
+def test_transaction_rolls_back_and_reraises(store):
+    with pytest.raises(RuntimeError, match="сбой"):
+        with store.transaction() as conn:
+            conn.execute("INSERT INTO state_meta (key, value) VALUES ('k', 'v')")
+            raise RuntimeError("сбой")
+    assert store.get_meta("k") is None
+    assert store._conn.in_transaction is False
+
+
+def test_transaction_holds_write_lock(store, home):
+    """``BEGIN IMMEDIATE`` берёт блокировку записи: второе соединение ждёт."""
+    other = sqlite3.connect(str(home / "state.db"), isolation_level=None, timeout=0.1)
+    try:
+        with store.transaction() as conn:
+            conn.execute("INSERT INTO state_meta (key, value) VALUES ('k', 'v')")
+            with pytest.raises(sqlite3.OperationalError):
+                other.execute("BEGIN IMMEDIATE")
+    finally:
+        other.close()
+    assert store.get_meta("k") == "v"
+

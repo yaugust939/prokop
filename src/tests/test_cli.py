@@ -294,7 +294,7 @@ def test_doctor_reports_state_db(tmp_path):
     assert main(["doctor"], context=ctx) == EXIT_OK
     text = out(ctx)
     assert "state.db" in text
-    assert "user_version=1" in text
+    assert "user_version=2" in text
 
 
 def test_doctor_warns_about_legacy_sessions_db(tmp_path):

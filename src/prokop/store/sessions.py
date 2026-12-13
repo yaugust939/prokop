@@ -2,12 +2,18 @@
 
 Единая база ``state.db`` в домашнем каталоге профиля: таблицы сессий,
 сообщений, снапшотов системных промптов (по хэшу), учёта использования
-модели и мета-ключей. Запись — в транзакции (атомарна на уровне БД);
-аренда хода не даёт двум процессам писать в один разговор одновременно.
+модели и мета-ключей. Схема v2 добавляет устойчивые таблицы M2:
+``turns`` (ходы с паузой), ``gates`` (подтверждения) и ``runs`` (прогоны).
+Запись — в транзакции (атомарна на уровне БД); аренда хода не даёт двум
+процессам писать в один разговор одновременно.
 
 Прежняя база профиля называлась ``sessions.db``. При первом открытии
 ``state.db`` отсутствующий файл копируется из неё (:func:`migrate_legacy_db`);
 источник не удаляется, повторный вызов ничего не делает.
+
+Файл схемы v1 открывается как есть: недостающие таблицы создаются
+``CREATE TABLE IF NOT EXISTS``, версия поднимается до :data:`SCHEMA_VERSION`,
+данные не переписываются.
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from prokop import paths
 from prokop.logging_setup import get_logger
@@ -35,7 +41,7 @@ DB_FILENAME = paths.DATABASE_NAME
 LEGACY_DB_FILENAME = "sessions.db"
 
 #: Версия схемы ``state.db`` (хранится в ``PRAGMA user_version``).
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -105,6 +111,57 @@ CREATE TABLE IF NOT EXISTS leases (
     owner TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS turns (
+    id TEXT PRIMARY KEY,
+    session_id TEXT,
+    run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'running'
+        CHECK (status IN ('running', 'paused', 'resuming', 'completed', 'failed', 'cancelled')),
+    gate_id TEXT,
+    messages TEXT,
+    state TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    ended_at TEXT,
+    end_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS gates (
+    id TEXT PRIMARY KEY,
+    turn_id TEXT,
+    session_id TEXT,
+    tool_name TEXT,
+    tool_call_id TEXT,
+    subject TEXT,
+    reason TEXT,
+    label TEXT,
+    "trigger" TEXT,
+    dedupe_key TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled')),
+    answer TEXT,
+    answered_by TEXT,
+    answered_at TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    turn_id TEXT,
+    session_id TEXT,
+    log_path TEXT,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    events INTEGER NOT NULL DEFAULT 0,
+    status TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_status ON turns(status);
+
+CREATE INDEX IF NOT EXISTS idx_gates_status ON gates(status);
 """
 
 
@@ -184,6 +241,30 @@ class SessionStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    # --- соединение и транзакции ---------------------------------------
+
+    def connection(self) -> sqlite3.Connection:
+        """Публичный дескриптор соединения (для модулей гейтов и прогонов)."""
+        return self._conn
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Транзакция записи: ``BEGIN IMMEDIATE`` / ``COMMIT`` / ``ROLLBACK``.
+
+        ``BEGIN IMMEDIATE`` сразу берёт блокировку записи: второй процесс,
+        начавший транзакцию, ждёт, а не падает на ``COMMIT``. Исключение
+        внутри блока откатывает всё и пробрасывается наружу; откат не
+        подменяет исходную ошибку.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+            self._conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.execute("ROLLBACK")
+            raise
 
     # --- схема ---------------------------------------------------------
 

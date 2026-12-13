@@ -129,7 +129,7 @@ def test_tombstones_table_shape(store):
         "created_at": "TEXT",
         "updated_at": "TEXT",
     }
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_record_term_normalizes_and_keeps_single_row(store):
