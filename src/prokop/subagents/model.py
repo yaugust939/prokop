@@ -52,6 +52,14 @@ class SubagentResult:
     model: str = ""
     error: Optional[str] = None
     subagent_id: Optional[str] = None
+    #: Итог верификации сводки; ``None`` — проверка не выполнялась (``off``).
+    verified: Optional[bool] = None
+    #: Режим, которым получен вердикт (``self``/``reviewer``); пусто — не было.
+    verify_mode: str = ""
+    #: Замечания проверяющего (пустой список — замечаний нет).
+    verify_issues: list[str] = field(default_factory=list)
+    #: Исправленная сводка от проверяющего (пусто — не предлагалась).
+    verify_correction: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -65,6 +73,13 @@ class SubagentResult:
             "error": self.error,
             "subagent_id": self.subagent_id,
         }
+        # Поля верификации появляются только когда проверка была: при ``off``
+        # словарь остаётся прежним (поведение 0.7.0 не меняется).
+        if self.verified is not None:
+            data["verified"] = self.verified
+            data["verify_mode"] = self.verify_mode
+            data["verify_issues"] = list(self.verify_issues)
+            data["verify_correction"] = self.verify_correction
         return data
 
     @classmethod
@@ -242,6 +257,12 @@ class ChildSpec:
     #: Зарезервированный движком бюджет итераций (``TreeBoundBudget``): ход
     #: ребёнка тратит его и общий счётчик дерева, а не новый счётчик.
     iteration_budget: Optional[Any] = None
+    #: Режим верификации этого ребёнка; ``None`` — наследовать из секции.
+    verify: Optional[str] = None
+    #: Назначение ребёнка: ``work`` (обычная работа) или ``verify`` (проверка).
+    purpose: str = "work"
+    #: Разрешены ли ребёнку инструменты (проверяющий работает без них).
+    allow_tools: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "depth", clamp_max_depth(self.depth))
@@ -249,6 +270,19 @@ class ChildSpec:
             object.__setattr__(self, "config", SubagentsConfig())
         if not isinstance(self.context, str):
             object.__setattr__(self, "context", str(self.context))
+        if self.verify is not None:
+            # Локальный импорт: verify зависит от model, а model — от config.
+            from prokop.subagents.verify import normalize_verify_mode
+
+            object.__setattr__(self, "verify", normalize_verify_mode(self.verify))
+        purpose = str(self.purpose or "work").strip().lower()
+        object.__setattr__(self, "purpose", purpose or "work")
+        allow = self.allow_tools
+        if isinstance(allow, str):
+            allow = allow.strip().lower() not in {"", "0", "false", "no", "off"}
+        else:
+            allow = bool(allow)
+        object.__setattr__(self, "allow_tools", allow)
 
     @property
     def profile(self) -> RoleProfile:
