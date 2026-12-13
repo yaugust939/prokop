@@ -125,6 +125,39 @@ def test_retry_config_keeps_declared_session() -> None:
     assert retried.session_id == "ses_declared"
 
 
+def test_continue_with_session_and_fork_command_layout() -> None:
+    """``--continue`` + ``--session`` + ``--fork``: что именно уходит в CLI."""
+    cfg = _cfg(session_id="ses_declared", continue_session=True)
+    cmd = build_command(retry_config(cfg, "ses_declared"), "opencode")
+
+    assert cmd[:3] == ["opencode", "run", "синтетика"]
+    assert "--session" in cmd and cmd[cmd.index("--session") + 1] == "ses_declared"
+    assert "--continue" in cmd
+    assert "--fork" in cmd
+    # Порядок как в build_command: --session, затем --continue, затем --fork.
+    assert cmd.index("--session") < cmd.index("--continue") < cmd.index("--fork")
+
+
+def test_run_with_retry_keeps_continue_and_adds_fork(monkeypatch) -> None:
+    seen: list[SpawnConfig] = []
+
+    def fake(cfg: SpawnConfig) -> SessionResult:
+        seen.append(cfg)
+        if len(seen) == 1:
+            return SessionResult(timed_out=True)  # сессии сервер не вернул
+        return SessionResult(result="готово", session_id="ses_1")
+
+    monkeypatch.setattr(collect_mod, "collect_once", fake)
+    result = run_with_retry(_cfg(continue_session=True))
+
+    assert result.result == "готово"
+    assert seen[0].continue_session is True and seen[0].fork is False
+    # --continue даёт право на --fork даже когда session_id не пришёл.
+    assert seen[1].continue_session is True and seen[1].fork is True
+    cmd = build_command(seen[1], "opencode")
+    assert "--continue" in cmd and "--fork" in cmd
+
+
 def test_run_with_retry_forks_with_session_from_first_attempt(monkeypatch) -> None:
     seen: list[SpawnConfig] = []
 

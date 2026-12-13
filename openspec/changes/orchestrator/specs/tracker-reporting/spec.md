@@ -27,3 +27,69 @@
 
 - **WHEN** headless-сессия завершилась с ошибкой или по таймауту
 - **THEN** строка задачи в трекере обновляется на `[!]` с указанием причины
+
+### Requirement: Режим отчётности выбирается окружением
+
+Оркестратор SHALL выбирать способ записи статуса переменной `PROKOP_TRACKER_MODE`: `off` — трекер не трогается (результат `skipped`), `file` — строка в `tasks.md` (режим по умолчанию), `mcp` — MCP-трекер по `PROKOP_TRACKER_URL` (по умолчанию `http://127.0.0.1:8771/s/fin-memory`, таймаут `PROKOP_TRACKER_TIMEOUT`). При `PROKOP_TRACKER_READONLY=1` запись SHALL быть отменена в любом режиме с результатом `blocked`, а файл и трекер — остаться без изменений.
+
+#### Scenario: Режим off ничего не пишет
+
+- **WHEN** `PROKOP_TRACKER_MODE=off` и задача завершилась
+- **THEN** `tasks.md` не создаётся и не меняется, результат отчётности — `skipped`
+
+#### Scenario: Read-only зеркало не портится
+
+- **WHEN** `PROKOP_TRACKER_READONLY=1` и режим `file`
+- **THEN** запись отменяется с результатом `blocked`, содержимое `tasks.md` остаётся прежним
+
+### Requirement: Id задачи выдаёт трекер, а не локальный счётчик
+
+В режиме `mcp` оркестратор SHALL NOT придумывать `#id`: номер берётся из ответа трекера (текст `OK: #<id> …`). Локальный `#id = max+1` MAY использоваться только при явном `allow_local_ids=True`; без флага новая строка не пишется и результат — `blocked`. Обмен с MCP-трекером SHALL идти по MCP поверх HTTP: `Accept: application/json, text/event-stream`, `initialize` с получением `Mcp-Session-Id`, вызовы `tools/call` инструментов `task_add`/`task_update`, разбор ответа как SSE-потока (`data: {json}`) и обычного JSON.
+
+#### Scenario: Номер приходит из ответа трекера
+
+- **WHEN** режим `mcp` и трекер ответил `OK: #1733 добавлена …`
+- **THEN** задача получает `#1733`, локальный `max+1` по файлу не вычисляется
+
+#### Scenario: Без флага локальные id запрещены
+
+- **WHEN** режим `file`, `allow_local_ids` не задан и `#id` неизвестен
+- **THEN** строка не пишется, результат — `blocked` с причиной
+
+#### Scenario: Трекер требует оба типа Accept
+
+- **WHEN** клиент отправил запрос с `Accept: application/json` без `text/event-stream`
+- **THEN** сервер отвечает 406, а клиент считает это ошибкой трекера и возвращает `blocked`
+
+### Requirement: Статусы задачи переводятся в термины трекера
+
+Оркестратор SHALL передавать статус в терминах MCP-трекера: `[~]`→`active`, `[x]`→`done`, `[!]`→`blocked`, `[ ]`→`waiting`, а при чтении ответа трекера SHALL выполнять обратный перевод. `priority` SHALL передаваться целым числом 0..2. Сетевая ошибка, таймаут или JSON-RPC-ошибка SHALL возвращать результат `blocked` без исключения наружу.
+
+#### Scenario: Статус уходит в терминах трекера
+
+- **WHEN** локальная задача закрывается статусом `[x]`
+- **THEN** в `task_update` уходит `status: "done"` и целочисленный `priority`
+
+#### Scenario: Трекер недоступен
+
+- **WHEN** MCP-трекер не отвечает или отвечает ошибкой
+- **THEN** отчётность возвращает `blocked`, результат headless-сессии не теряется
+
+### Requirement: Реестр задач и воркер
+
+Состояние задач SHALL храниться в `orchestrator/tasks.json` с полями `task_id, project, agent, prompt_hash, status, pid, session_id, cost, tokens_input, tokens_output, started_at, finished_at, log_path`; запись SHALL быть атомарной (`tmp`+`os.replace`) под файловой блокировкой. Воркер SHALL запускаться как `python -m prokop.orchestrator.worker --task <id>`, брать задачу только из статуса `queued` (атомарный переход `queued→running`), писать NDJSON-лог `orchestrator/logs/<task_id>.ndjson` и ставить `done` или `blocked`. Повторный запуск задачи в статусе `running`/`done`/`blocked` SHALL быть отклонён. Повреждённый `tasks.json` SHALL уводиться в карантин `tasks.json.broken-<ts>`, а запись — отклоняться, а не затирать файл пустым.
+
+#### Scenario: Задача не выполняется дважды
+
+- **WHEN** воркер повторно запущен по задаче в статусе `running`, `done` или `blocked`
+- **THEN** второй прогон не начинается, возвращается код `blocked`
+
+#### Scenario: Битый реестр не затирается
+
+- **WHEN** `tasks.json` содержит невалидный JSON
+- **THEN** файл переносится в `tasks.json.broken-<ts>`, запись отклоняется, данные не теряются
+
+#### Scenario: Блокировка не взята за таймаут
+
+- **WHEN** файловую блокировку не удалось взять за отведённое время
+- **THEN** тело операции не выполняется, возвращается ошибка `ACQUIRE_FAILED` (запись не теряется молча)
