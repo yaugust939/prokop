@@ -203,8 +203,14 @@ class GateRuntime:
         tool_name: str,
         args: Any,
         tool_call_id: Optional[str] = None,
+        messages: Optional[list[Any]] = None,
     ) -> Optional[dict[str, Any]]:
-        """Создать гейт, если он нужен; вернуть запись гейта или ``None``."""
+        """Создать гейт, если он нужен; вернуть запись гейта или ``None``.
+
+        ``messages`` — снимок истории хода на момент вызова (хук хода передаёт
+        его перед исполнением инструмента); в записи гейта хранится только
+        счётчик, содержимое истории живёт в ``turns``.
+        """
         if not self.enabled:
             return None
         req = self.request(tool_name, args)
@@ -238,6 +244,7 @@ class GateRuntime:
                 "tool_name": tool_name,
                 "trigger": req.trigger,
                 "label": req.label,
+                "messages": len(messages) if messages is not None else None,
             },
         )
         return self.store.get(gate_id)

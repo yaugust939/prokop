@@ -5,13 +5,24 @@
 или построение системного промпта, префлайт, предзагрузка памяти), цикл
 итеративно вызывает модель и исполняет инструменты, финализация сбрасывает
 счётчики, пишет транскрипт и запускает фоновые пост-обработчики.
+
+Два хука встроены в цикл и не меняют его порядок:
+
+- ``gate`` — спрашивается **до** исполнения инструмента и получает снимок
+  истории; вернул запись гейта — ход встаёт на паузу, инструмент не
+  исполняется, ``TurnResult.paused``/``gate_id`` сообщают причину;
+- ``journal`` — событие журнала прогона (``type`` + поля), best-effort.
+
+Исключение любого хука не роняет ход: пауза — это данные, а не сбой.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -62,6 +73,24 @@ LEARNING_HOOK_TIMEOUT = 0.02
 log = get_logger("loop.turn")
 
 
+def _accepts_messages(hook: Any) -> bool:
+    """Принимает ли хук гейта снимок истории (иначе зовём без него)."""
+    try:
+        params = inspect.signature(hook).parameters
+    except (TypeError, ValueError):
+        return False
+    if "messages" in params:
+        return True
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+async def _allow_all(name: str, command: str) -> bool:
+    """Одобрение для продолжения после паузы: человек уже ответил на гейт."""
+    return True
+
+
 @dataclass
 class TurnResult:
     """Результат одного хода."""
@@ -78,6 +107,12 @@ class TurnResult:
     tokens_out: int = 0
     tool_calls: int = 0
     wall_s: float = 0.0
+    #: Ход встал на гейт: инструмент не исполнен, продолжение — ``resume``.
+    paused: bool = False
+    #: Идентификатор ожидающего гейта (если пауза).
+    gate_id: Optional[str] = None
+    #: Идентификатор хода (для паузы/продолжения и записи состояния).
+    turn_id: Optional[str] = None
 
 
 class AgentTurn:
@@ -109,6 +144,10 @@ class AgentTurn:
         compress_tail: int = DEFAULT_COMPRESS_TAIL,
         compress_max_attempts: int = DEFAULT_COMPRESS_MAX_ATTEMPTS,
         summarizer: Optional[Summarizer] = None,
+        turn_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        gate: Optional[Any] = None,
+        journal: Optional[Any] = None,
     ) -> None:
         self.transport = transport
         self.tool_registry = tool_registry
@@ -142,6 +181,17 @@ class AgentTurn:
         self.summarizer = summarizer
         self._compression_attempts = 0
         self.messages: list[Message] = list(history or [])
+        #: Идентификаторы хода и сессии: пауза и продолжение адресуют запись
+        #: состояния по ним, а гейт дедуплицируется ключом с этими частями.
+        self.turn_id = str(turn_id) if turn_id else uuid.uuid4().hex
+        self.session_id = session_id
+        #: Хук гейта: спросить перед исполнением инструмента. Возвращает запись
+        #: гейта (словарь с ``id``) — ход встаёт на паузу.
+        self.gate = gate
+        self._gate_wants_messages = _accepts_messages(gate) if gate is not None else False
+        #: Хук журнала прогона: ``callable(type, **fields)`` или объект с
+        #: ``append(type, **fields)``. Сбой журнала не роняет ход.
+        self.journal = journal
 
     # --- пролог ---------------------------------------------------------
 
@@ -175,13 +225,48 @@ class AgentTurn:
 
     async def run(self, user_input: str) -> TurnResult:
         """Выполнить ход до финального ответа или остановки."""
-        result = TurnResult()
+        result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
         self.budgets.start()
+        self._journal("turn.start", turn_id=self.turn_id, session_id=self.session_id)
 
         final_input = await self._prologue(user_input)
         self.messages.append(Message(role="user", content=final_input))
 
+        await self._loop(result)
+        await self._finalize()
+        return self._finish(result, started_at)
+
+    async def resume(self, *, approved: bool, note: str = "") -> TurnResult:
+        """Продолжить ход с паузы: закрыть незавершённые вызовы и вернуться в цикл.
+
+        Пролог не повторяется (системный промпт и контекст памяти уже не
+        меняются): сообщения восстанавливаются из истории хода. По каждому
+        незавершённому ``tool_call`` кладётся tool-результат: одобрено —
+        инструмент исполняется с принудительным подтверждением, отклонено —
+        JSON-ошибка «отклонено человеком».
+        """
+        result = TurnResult(turn_id=self.turn_id)
+        started_at = time.monotonic()
+        self.budgets.start()
+        self._journal(
+            "turn.resume",
+            turn_id=self.turn_id,
+            approved=bool(approved),
+        )
+
+        for name, args, call_id in self._unfinished_calls():
+            if approved:
+                await self._call_tool(name, args, call_id, approval=_allow_all)
+            else:
+                self._reject_call(name, call_id, note)
+
+        await self._loop(result)
+        await self._finalize()
+        return self._finish(result, started_at)
+
+    async def _loop(self, result: TurnResult) -> None:
+        """Основной цикл: вызов модели → redirect → инструменты → ответ."""
         iterations = 0
         while True:
             if self.control.stop_requested:
@@ -232,7 +317,15 @@ class AgentTurn:
                         reasoning=response.reasoning,
                     )
                 )
-                await self._execute_tools(response.tool_calls)
+                paused_gate = await self._execute_tools(response.tool_calls)
+                if paused_gate is not None:
+                    # Пауза: инструмент не исполнен, ход закрывается штатно,
+                    # продолжение — отдельным вызовом ``resume``.
+                    result.paused = True
+                    result.gate_id = str(paused_gate.get("id") or "") or None
+                    result.completed = False
+                    result.final_response = None
+                    return
                 note = self.budgets.wind_down_note()
                 if note:
                     self.messages.append(Message(role="tool", content=note, tool_call_id="budget-note"))
@@ -246,10 +339,107 @@ class AgentTurn:
             result.completed = True
             break
 
-        await self._finalize()
+    def _finish(self, result: TurnResult, started_at: float) -> TurnResult:
+        """Заполнить общие поля результата и записать событие журнала."""
         result.messages = self.messages
         result.wall_s = time.monotonic() - started_at
+        result.turn_id = self.turn_id
+        self._journal(
+            "turn.end",
+            turn_id=self.turn_id,
+            completed=result.completed,
+            paused=result.paused,
+            failed=result.failed,
+            api_calls=result.api_calls,
+            tool_calls=result.tool_calls,
+        )
         return result
+
+    # --- гейты и журнал -----------------------------------------------------
+
+    def _journal(self, type: str, **fields: Any) -> None:
+        """Событие журнала прогона; сбой хука не роняет ход."""
+        if self.journal is None:
+            return
+        try:
+            target = self.journal
+            if callable(target):
+                target(type, **fields)
+            else:
+                target.append(type, **fields)
+        except Exception as exc:  # noqa: BLE001 — журнал не отменяет ход
+            log.warning("Журнал хода недоступен (%s): %s", type, exc)
+
+    def _ask_gate(
+        self, name: str, args: Any, call_id: str
+    ) -> Optional[dict[str, Any]]:
+        """Спросить гейт перед вызовом инструмента; ошибка хука — без паузы."""
+        if self.gate is None:
+            return None
+        payload: dict[str, Any] = {
+            "turn_id": self.turn_id,
+            "session_id": self.session_id,
+            "tool_name": name,
+            "args": args,
+            "tool_call_id": call_id,
+        }
+        if self._gate_wants_messages:
+            payload["messages"] = list(self.messages)
+        try:
+            gate = self.gate(**payload)
+        except Exception as exc:  # noqa: BLE001 — сбой гейта не роняет ход
+            log.warning("Хук гейта упал (%s); инструмент исполняется: %s", name, exc)
+            return None
+        return gate if isinstance(gate, dict) else None
+
+    def _unfinished_calls(self) -> list[tuple[str, Any, str]]:
+        """Вызовы последнего assistant-сообщения без tool-результата."""
+        assistant = next(
+            (
+                message
+                for message in reversed(self.messages)
+                if message.role == "assistant" and message.tool_calls
+            ),
+            None,
+        )
+        if assistant is None:
+            return []
+        answered = {
+            message.tool_call_id
+            for message in self.messages
+            if message.role == "tool" and message.tool_call_id
+        }
+        pending: list[tuple[str, Any, str]] = []
+        for call in assistant.tool_calls:
+            call_id = str(call.get("id") or "")
+            if call_id and call_id in answered:
+                continue
+            pending.append(
+                (str(call.get("name") or ""), call.get("arguments") or {}, call_id)
+            )
+        return pending
+
+    def _reject_call(self, name: str, call_id: str, note: str) -> None:
+        """Отказ человека: tool-результат с ошибкой вместо исполнения."""
+        content = json.dumps(
+            {
+                "error": "отклонено человеком",
+                "tool_name": name,
+                "tool_call_id": call_id,
+                "note": note,
+            },
+            ensure_ascii=False,
+        )
+        self.messages.append(
+            Message(role="tool", content=content, tool_call_id=call_id, tool_name=name)
+        )
+        self._journal(
+            "tool.result",
+            tool_name=name,
+            tool_call_id=call_id,
+            rejected=True,
+            chars=len(content),
+        )
 
     # --- сжатие контекста ---------------------------------------------------
 
@@ -341,38 +531,83 @@ class AgentTurn:
 
     # --- исполнение инструментов ---------------------------------------------
 
-    async def _execute_tools(self, tool_calls: list[dict[str, Any]]) -> None:
-        """Исполнить вызовы и добавить результаты как tool-сообщения."""
+    async def _execute_tools(
+        self, tool_calls: list[dict[str, Any]]
+    ) -> Optional[dict[str, Any]]:
+        """Исполнить вызовы; вернуть гейт, на котором ход встал на паузу."""
         for call in tool_calls:
             name = call.get("name") or ""
             args = call.get("arguments") or {}
             call_id = call.get("id") or ""
-            self.callbacks.emit_tool_event("start", {"name": name})
+            gate = self._ask_gate(name, args, call_id)
+            if gate is not None:
+                # Снимок истории уже включает assistant-сообщение с этим
+                # вызовом: после продолжения ход увидит, чего не хватает.
+                self._journal(
+                    "gate.pause",
+                    gate_id=gate.get("id"),
+                    tool_name=name,
+                    tool_call_id=call_id,
+                )
+                return gate
+            await self._call_tool(name, args, call_id)
+        return None
 
-            if self.memory is not None:
-                memory_result = await self.memory.handle_tool_call(name, args)
-                if memory_result is not None:
-                    self.messages.append(
-                        Message(role="tool", content=memory_result, tool_call_id=call_id, tool_name=name)
-                    )
-                    self.callbacks.emit_tool_event("finish", {"name": name})
-                    continue
+    async def _call_tool(
+        self,
+        name: str,
+        args: Any,
+        call_id: str,
+        *,
+        approval: Optional[Any] = None,
+    ) -> str:
+        """Вызвать один инструмент и положить результат в историю.
 
-            if self.tool_registry is not None:
-                output = await handle_function_call(name, args, registry=self.tool_registry)
-            else:
-                import json as _json
+        ``approval`` передаётся диспетчеру: при продолжении после паузы
+        человек уже ответил на гейт, и второй раз спрашивать нельзя.
+        """
+        self._journal("tool.call", tool_name=name, tool_call_id=call_id)
+        self.callbacks.emit_tool_event("start", {"name": name})
 
-                output = _json.dumps({"error": "реестр инструментов не подключён"}, ensure_ascii=False)
+        if self.memory is not None:
+            memory_result = await self.memory.handle_tool_call(name, args)
+            if memory_result is not None:
+                self.messages.append(
+                    Message(role="tool", content=memory_result, tool_call_id=call_id, tool_name=name)
+                )
+                self.callbacks.emit_tool_event("finish", {"name": name})
+                self._journal(
+                    "tool.result",
+                    tool_name=name,
+                    tool_call_id=call_id,
+                    chars=len(memory_result or ""),
+                )
+                return memory_result
 
-            steer = self.control.take_steer()
-            if steer:
-                output = f"{output}\n\n{steer}"
-
-            self.messages.append(
-                Message(role="tool", content=output, tool_call_id=call_id, tool_name=name)
+        if self.tool_registry is not None:
+            output = await handle_function_call(
+                name, args, registry=self.tool_registry, approval=approval
             )
-            self.callbacks.emit_tool_event("finish", {"name": name})
+        else:
+            output = json.dumps(
+                {"error": "реестр инструментов не подключён"}, ensure_ascii=False
+            )
+
+        steer = self.control.take_steer()
+        if steer:
+            output = f"{output}\n\n{steer}"
+
+        self.messages.append(
+            Message(role="tool", content=output, tool_call_id=call_id, tool_name=name)
+        )
+        self.callbacks.emit_tool_event("finish", {"name": name})
+        self._journal(
+            "tool.result",
+            tool_name=name,
+            tool_call_id=call_id,
+            chars=len(output or ""),
+        )
+        return output
 
     # --- финализация -----------------------------------------------------------
 
