@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from prokop.subagents.model import SubagentResult
 from prokop.subagents.runtime import SessionRuntime
+from prokop.subagents.verify import VerifyVerdict, format_verify_block
 
 #: Колбэк хода доставки: (текст сводки, история) -> результат хода.
 RunTurn = Callable[[str, list[Any]], Awaitable[Any]]
@@ -34,6 +35,17 @@ def format_completion(result: SubagentResult) -> str:
     summary = (result.summary or "").strip()
     if summary:
         parts.append(summary)
+    # Блок проверки — только при вердикте: при ``off`` текст байт-в-байт как в
+    # 0.7.0. Отказ не блокирует доставку и не меняет статус субагента.
+    if result.verified is not None:
+        verdict = VerifyVerdict(
+            ok=bool(result.verified),
+            issues=tuple(result.verify_issues or ()),
+            corrected=(result.verify_correction or None),
+        )
+        block = format_verify_block(result.verify_mode, verdict)
+        if block:
+            parts.append(block)
     error = (result.error or "").strip()
     if error:
         parts.append(f"Ошибка: {error}")

@@ -19,11 +19,21 @@ from typing import Any, Callable, Optional
 
 from prokop.config import Config
 from prokop.providers.profile import ProviderProfile
-from prokop.subagents.child import build_child_transport, run_child
+from prokop.subagents.child import (
+    build_child_transport,
+    effective_verify_mode,
+    run_child,
+)
 from prokop.subagents.engine import DelegationEngine
 from prokop.subagents.model import ChildSpec, SubagentResult, SubagentStatus
 from prokop.subagents.tool import bind_engine, reset_engine
 from prokop.subagents.tree import DelegationTree
+from prokop.subagents.verify import (
+    VERIFY_OFF,
+    VERIFY_PURPOSE,
+    VERIFY_SELF,
+    normalize_verify_mode,
+)
 from prokop.tools.registry import ToolRegistry
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
@@ -113,6 +123,14 @@ class SessionRuntime:
         self._statuses: dict[str, int] = {}
         self._delivered = 0
         self._lost = 0
+        #: Отдельный учёт верификаторов: они не входят в ``spawned``/``statuses``.
+        self._verify_spawned = 0
+        self._verify_api_calls = 0
+        self._verify_tokens_in = 0
+        self._verify_tokens_out = 0
+        self._verify_cost = 0.0
+        self._verify_ok = 0
+        self._verify_rejected = 0
 
     # --- окружение хода -------------------------------------------------------
 
@@ -212,6 +230,11 @@ class SessionRuntime:
         wall_s: float,
     ) -> None:
         """Учесть завершённого ребёнка в счётчиках сессии и бюджете дерева."""
+        if getattr(spec, "purpose", "work") == VERIFY_PURPOSE:
+            # Проверяющий — отдельная статья расхода: в ``spawned``/``statuses``
+            # он не попадает и глубину дерева не поднимает.
+            self._record_verify(spec, result, transport)
+            return
         self._spawned += 1
         api_calls = max(0, int(getattr(result, "api_calls", 0) or 0))
         self._api_calls += api_calls
@@ -230,16 +253,44 @@ class SessionRuntime:
         self.tree.charge(cost)
         if getattr(spec, "iteration_budget", None) is None:
             self.tree.consume(iterations=api_calls)
+        # Самопроверка тратит бюджет уже после того, как результат ребёнка
+        # сложился: исчерпание дерева из-за неё не превращает успешного
+        # ребёнка в ``truncated``.
+        self_check = effective_verify_mode(spec) == VERIFY_SELF
         if (
-            self.tree.exhausted
+            not self_check
+            and self.tree.exhausted
             and result.status == SubagentStatus.DONE.value
         ):
-            # Ребёнок исчерпал общий бюджет дерева: его результат усечён, а
-            # следующее порождение будет отклонено деревом.
             result.status = SubagentStatus.TRUNCATED.value
         status = str(getattr(result, "status", "") or "")
         if status:
             self._statuses[status] = self._statuses.get(status, 0) + 1
+        if result.verified is True:
+            self._verify_ok += 1
+        elif result.verified is False:
+            self._verify_rejected += 1
+
+    def _record_verify(
+        self,
+        spec: ChildSpec,
+        result: SubagentResult,
+        transport: CountingTransport,
+    ) -> None:
+        """Учесть проверяющего отдельно от рабочих детей (без ``statuses``)."""
+        self._verify_spawned += 1
+        api_calls = max(0, int(getattr(result, "api_calls", 0) or 0))
+        self._verify_api_calls += api_calls
+        self._verify_tokens_in += transport.tokens_in
+        self._verify_tokens_out += transport.tokens_out
+        cost = (
+            transport.tokens_in * self.cost_per_1k_in / 1000.0
+            + transport.tokens_out * self.cost_per_1k_out / 1000.0
+        )
+        self._verify_cost += cost
+        self.tree.charge(cost)
+        if getattr(spec, "iteration_budget", None) is None:
+            self.tree.consume(iterations=api_calls)
 
     # --- очередь завершений ----------------------------------------------------
 
@@ -295,8 +346,13 @@ class SessionRuntime:
     # --- отчёт и завершение ----------------------------------------------------
 
     def snapshot(self) -> dict[str, Any]:
-        """Снимок ``usage.subagents`` для ``Result.data`` и логов."""
-        return {
+        """Снимок ``usage.subagents`` для ``Result.data`` и логов.
+
+        При включённой верификации добавляется ключ ``verify`` с отдельным
+        расходом проверяющих; при ``off`` словарь — ровно ``USAGE_KEYS``
+        (поведение 0.7.0).
+        """
+        data: dict[str, Any] = {
             "spawned": self._spawned,
             "api_calls": self._api_calls,
             "tokens_in": self._tokens_in,
@@ -308,6 +364,23 @@ class SessionRuntime:
             "delivered": self._delivered,
             "lost": self._lost,
         }
+        mode = normalize_verify_mode(
+            getattr(self.config.subagents, "verify", VERIFY_OFF)
+        )
+        if mode != VERIFY_OFF:
+            stats = self.engine.verify_stats()
+            data["verify"] = {
+                "mode": mode,
+                "spawned": self._verify_spawned,
+                "api_calls": self._verify_api_calls,
+                "tokens_in": self._verify_tokens_in,
+                "tokens_out": self._verify_tokens_out,
+                "cost": self._verify_cost,
+                "ok": int(stats.get("ok", 0)) + self._verify_ok,
+                "rejected": int(stats.get("rejected", 0)) + self._verify_rejected,
+                "skipped": int(stats.get("skipped", 0)),
+            }
+        return data
 
     async def aclose(self) -> None:
         """Отменить живых детей и дождаться завершения (без орфанов)."""

@@ -235,14 +235,14 @@ def test_block_off_changes_nothing():
 def test_block_without_verdict_is_non_blocking():
     block = format_verify_block(VERIFY_REVIEWER, None)
     assert "без изменений" in block
-    assert VERIFY_REVIEWER in block
+    assert "вердикт не получен" in block
 
 
 def test_block_accept_has_no_issue_section():
     block = format_verify_block(VERIFY_REVIEWER, VerifyVerdict(ok=True))
-    assert "принято" in block
-    assert "Замечания" not in block
-    assert "Исправленная" not in block
+    assert block == "Проверка: пройдена"
+    assert "не пройдена" not in block
+    assert "Предлагаемая" not in block
 
 
 def test_block_reject_lists_issues_and_correction():
@@ -250,16 +250,16 @@ def test_block_reject_lists_issues_and_correction():
         ok=False, issues=("потерян пункт", "неверная цифра"), corrected="исправлено"
     )
     block = format_verify_block(VERIFY_REVIEWER, verdict)
-    assert "отказ" in block
+    assert block.startswith("Проверка: не пройдена (2 замечания)")
     assert "- потерян пункт" in block
     assert "- неверная цифра" in block
-    assert "Исправленная сводка:\nисправлено" in block
+    assert "Предлагаемая правка: исправлено" in block
 
 
 def test_block_reject_without_correction_has_no_correction_section():
     block = format_verify_block(VERIFY_SELF, VerifyVerdict(ok=False, issues=("x",)))
-    assert VERIFY_SELF in block
-    assert "Исправленная" not in block
+    assert block.startswith("Проверка: не пройдена (1 замечание)")
+    assert "Предлагаемая" not in block
 
 
 # --- 5. детерминированная предпроверка --------------------------------------

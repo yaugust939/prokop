@@ -269,31 +269,38 @@ def build_reviewer_spec(
     )
 
 
+def _issues_count_word(count: int) -> str:
+    """Склонение слова «замечание» для счётчика в блоке проверки."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "замечание"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return "замечания"
+    return "замечаний"
+
+
 def format_verify_block(
     mode: Any, verdict: Optional[VerifyVerdict] = None
 ) -> str:
-    """Блок верификации для текста доставки (один для насоса и графа).
+    """Блок проверки для текста доставки (один для насоса и графа).
 
-    Режим ``off`` не добавляет ничего. Отсутствие вердикта печатается как
-    «доставлено без изменений» — отказ и пропуск проверки не блокируют сводку.
+    Режим ``off`` не добавляет ничего. Отказ печатает строку
+    «Проверка: не пройдена (N замечаний)», пункты замечаний и предлагаемую
+    правку; принятый вердикт — «Проверка: пройдена». Отсутствие вердикта
+    печатается как «доставлено без изменений» — пропуск проверки не блокирует
+    сводку.
     """
     normalized = normalize_verify_mode(mode)
     if normalized == VERIFY_OFF:
         return ""
     if verdict is None:
-        return (
-            f"[Верификация: {normalized}] вердикт не получен — "
-            "сводка доставлена без изменений"
-        )
-    parts = [
-        f"[Верификация: {normalized}] " + ("принято" if verdict.ok else "отказ")
-    ]
-    if verdict.issues:
-        parts.append("Замечания:")
-        parts.extend(f"- {issue}" for issue in verdict.issues)
-    if not verdict.ok and verdict.corrected:
-        parts.append("Исправленная сводка:")
-        parts.append(verdict.corrected)
+        return "Проверка: вердикт не получен — сводка доставлена без изменений"
+    if verdict.ok:
+        return "Проверка: пройдена"
+    count = len(verdict.issues)
+    parts = [f"Проверка: не пройдена ({count} {_issues_count_word(count)})"]
+    parts.extend(f"- {issue}" for issue in verdict.issues)
+    if verdict.corrected:
+        parts.append(f"Предлагаемая правка: {verdict.corrected}")
     return "\n".join(parts)
 
 

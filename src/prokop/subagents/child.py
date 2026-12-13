@@ -30,6 +30,7 @@ from prokop.subagents.tool import delegation_tool_schema
 from prokop.subagents.verify import (
     SELF_CHECK_PROMPT,
     VERIFY_OFF,
+    VERIFY_PURPOSE,
     VERIFY_SELF,
     deterministic_precheck,
     normalize_verify_mode,
@@ -227,15 +228,19 @@ def build_child_turn(
     system_prompt = SystemPromptState(content=prompt, tail_hash=prompt_hash(tail))
 
     memory = build_child_memory(spec, parent_memory)
-    schemas = filter_child_tools(
-        list(parent_tools),
-        role=spec.role,
-        orchestration_enabled=config.orchestration_enabled,
-        delegation_tool=delegation_tool_schema(),
-    )
-    if memory is not None:
-        schemas = [*schemas, *memory.tool_schemas()]
-    schemas = _visible_schemas(schemas, tool_registry, memory)
+    # Проверяющему инструменты не выдаются вовсе: ни схем, ни реестра, ни
+    # инструментов памяти. Обычный ребёнок собирает набор как раньше.
+    schemas: list[dict[str, Any]] = []
+    if getattr(spec, "allow_tools", True):
+        schemas = filter_child_tools(
+            list(parent_tools),
+            role=spec.role,
+            orchestration_enabled=config.orchestration_enabled,
+            delegation_tool=delegation_tool_schema(),
+        )
+        if memory is not None:
+            schemas = [*schemas, *memory.tool_schemas()]
+        schemas = _visible_schemas(schemas, tool_registry, memory)
     registry: Optional[ToolRegistry] = None
     if tool_registry is not None:
         registry = restrict_registry(tool_registry, schemas)
@@ -258,6 +263,9 @@ def build_child_turn(
             cost_budget=config.child_cost_budget,
         )
         max_iterations = config.child_iteration_budget or DEFAULT_MAX_ITERATIONS
+    # Проверяющий выносит вердикт одним вызовом модели.
+    if getattr(spec, "purpose", "work") == VERIFY_PURPOSE:
+        max_iterations = 1
     child_transport = transport or build_child_transport(profile, api_key=api_key)
 
     return AgentTurn(
