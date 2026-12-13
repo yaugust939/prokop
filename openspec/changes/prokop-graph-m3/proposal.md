@@ -21,18 +21,20 @@ M3 добавляет граф шагов: декларативный Python-DSL
   until_bash, max_iterations)`; зависимости `needs` (по умолчанию — от
   предыдущего объявленного узла); узлы — `dataclass(frozen=True)`; структурный
   хеш `Graph.structure_hash()` = sha256 канонического JSON без таймстампов.
-- **Валидатор** (`prokop/graph/validate.py`): 14 кодов ошибок
+- **Валидатор** (`prokop/graph/validate.py`): 15 кодов ошибок
   (`dup_id`, `bad_id`, `unknown_need`, `self_need`, `cycle`, `unreachable`,
   `orphan_context_from`, `fan_out_limit`, `fan_out_empty_branch`,
   `loop_needs_condition`, `loop_bounds`, `nested_loop`, `wait_in_fan_out`,
-  `max_steps_too_small`), путь узла и путь цикла; проверка до запуска.
+  `wait_in_loop`, `max_steps_too_small`), путь узла и путь цикла; проверка до
+  запуска.
 - **Раннер** (`prokop/graph/runner.py`): порядок Кана с тай-брейком по индексу,
   последовательное исполнение, fail-closed (первый `failed` останавливает),
   `max_steps` по фактическим шагам, ленивый `runtime_factory`,
   `step` через `delegate` + ожидание конкретного `subagent_id`, `fan_out` под
-  `Semaphore(min(limit, subagents.max_children))` с сохранением порядка веток,
-  `when` с предикатом над `GraphContext`, `loop` с `until`/`until_bash` и
-  `loop.exhausted`, `tree.exhausted` → узел `failed`.
+  общим на прогон `Semaphore(min(limit, subagents.max_children))` с сохранением
+  порядка веток, `when` с предикатом над `GraphContext`, `loop` с
+  `until`/`until_bash` и `loop.exhausted`, `tree.exhausted` → узел `failed`;
+  `until_bash` проходит политику и аудит, как `run_command`.
 - **Пауза и резюме** (`prokop/graph/state.py`): узел `wait` создаёт гейт
   `wait:<id>` (`trigger="attention"`), процесс выходит с кодом `3`; снимок
   прогона — в `turns.state["graph"]` через `runs.state.save/load`
@@ -86,6 +88,10 @@ capability `graph`.
 - Не вводим цикл в цикле: вложенный `loop` запрещён валидатором (`nested_loop`).
 - Не разрешаем `wait` внутри ветки: `wait_in_fan_out` — ошибка, иначе пауза
   ветки блокирует весь `fan_out` без внятного владельца.
+- Не разрешаем `wait` в теле цикла: `wait_in_loop` — ошибка. Тело цикла не
+  помечается завершённым (итерации повторяются), поэтому резюме внутри `loop`
+  исполнило бы шаги заново и могло исчерпать `max_steps`; пауза ставится между
+  шагами графа, а цикл при необходимости дробится на явные шаги.
 - Не строим UI/визуализатор графа: `graph show` печатает узлы и статусы.
 - Не переносим графы в YAML/JSON: DSL — это Python, проверяемый тем же
   `pytest`, что и код.

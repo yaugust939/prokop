@@ -563,21 +563,28 @@ prokop graph resume <run_id>          # продолжить: завершённ
   предикатом над `ctx` (`ctx.status("plan") == "done"`), `wait(attention,
   reason)`, `loop(body, until|until_bash, max_iterations)`.
   `needs=None` — после предыдущего узла, `needs=()` — независимый корень.
-- Валидатор возвращает **14 кодов** (`dup_id`, `bad_id`, `unknown_need`,
+- Валидатор возвращает **15 кодов** (`dup_id`, `bad_id`, `unknown_need`,
   `self_need`, `cycle`, `unreachable`, `orphan_context_from`,
   `fan_out_limit`, `fan_out_empty_branch`, `loop_needs_condition`,
-  `loop_bounds`, `nested_loop`, `wait_in_fan_out`, `max_steps_too_small`) и
+  `loop_bounds`, `nested_loop`, `wait_in_fan_out`, `wait_in_loop`,
+  `max_steps_too_small`) и
   путь узла; некорректный граф не тратит ни одного делегирования.
 - Исполнение: топологический порядок (Кан, тай-брейк по объявлению),
-  fail-closed — первый `failed` останавливает граф; `max_steps` считается по
-  фактическим шагам (итерации цикла тратят лимит); исчерпание бюджета дерева
-  даёт `failed` «бюджет дерева исчерпан».
+  fail-closed — первый `failed` останавливает граф; семафор один на прогон,
+  поэтому вложенный `fan_out` не поднимает пик выше
+  `min(limit, subagents.max_children)`; `max_steps` считается по фактическим
+  шагам (итерации цикла тратят лимит); исчерпание бюджета дерева даёт `failed`
+  «бюджет дерева исчерпан».
 - Пауза `wait` создаёт гейт `wait:<id>` и возвращает код **3**; повторный вход
   второй гейт не создаёт. Снимок прогона лежит в `turns.state["graph"]`,
   продолжение сверяет `structure_hash`: изменённый граф отклоняется.
-- Ограничения 0.6.0: `wait` в ветке `fan_out` и вложенные циклы запрещены;
-  пауза внутри `loop` на резюме перезапускает цикл; `until_bash` — одна
-  команда без оболочки (`&&` и пайпы не поддерживаются).
+- `until_bash` проходит политику и журнал безопасности как `run_command`:
+  `DENY` — узел `failed` (команда не исполняется), `ASK` — ошибка условия
+  («требует подтверждения»).
+- Ограничения 0.6.0: `wait` в ветке `fan_out` и в теле `loop` запрещён
+  валидатором (`wait_in_fan_out`, `wait_in_loop`), вложенные циклы —
+  `nested_loop`; `until_bash` — одна команда без оболочки (`&&` и пайпы не
+  поддерживаются).
 
 ## 5. Примеры
 
@@ -613,7 +620,7 @@ print(b.run("echo hello && pwd").output)
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 1547 тестов
+python -m pytest tests -q        # 1558 passed, 1 skipped
 ```
 
 ## 7. Устранение неполадок

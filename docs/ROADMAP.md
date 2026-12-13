@@ -15,7 +15,7 @@
 | **M0. Проект как проект** | рабочая копия в `PRO_PROKOPII_AGENT`, паспорт, ветки, CI, `pip install -e src`, 537 тестов зелёные | этот репозиторий, `ПРОЕКТ.md` | сделано 22.11 |
 | **M1. Слоты и изоляция** | `slots/` (capacity: `opencode:3`, `browser:1`, `provider:4`, FIFO, holders) + `isolation/` (`copy` / `worktree` / `container`, env слота) | `v0.2.0` | 3,5 дня |
 | **M2. Гейты и журнал** | `gates/` (durable-пауза в `state.db`, продолжение после ответа/рестарта) + `runs/` (`log.jsonl` с курсором, выгрузка в `journal` и `handoff`) | `v0.5.0` | сделано 13.12 |
-| **M3. Граф процесса** | Python-DSL: `step`, `fan_out(branches, limit)`, `when(pred)`, `wait(attention)`, `loop(until_bash)` + валидатор (14 кодов), раннер (порядок, fail-closed, лимиты), пауза/резюме по `structure_hash`, CLI `graph` | `v0.6.0` | сделано 13.12 |
+| **M3. Граф процесса** | Python-DSL: `step`, `fan_out(branches, limit)`, `when(pred)`, `wait(attention)`, `loop(until_bash)` + валидатор (15 кодов), раннер (порядок, fail-closed, общий семафор, лимиты), пауза/резюме по `structure_hash`, CLI `graph` | `v0.6.0` | сделано 13.12 |
 | **M4. Два роя на рабочих данных** | `sweep-domains` (13 доменов) и `legal-deadlines` (сроки) на реальных контурах | `v0.7.0` | 2 дня |
 
 > **Примечание (2026-12-13):** фактическая нумерация: `v0.3.0` — **W9 MVP оркестрации**
@@ -35,13 +35,13 @@
 >
 > **Примечание (2026-12-13, релиз 0.6.0):** веха **M3 «Граф процесса»
 > закрыта** в `v0.6.0` — пакет `graph` (DSL `step`/`fan_out`/`when`/`wait`/
-> `loop`, `needs`, `structure_hash`), валидатор с 14 кодами и путём узла,
+> `loop`, `needs`, `structure_hash`), валидатор с 15 кодами и путём узла,
 > раннер (порядок Кана, fail-closed, `max_steps` по фактическим шагам,
-> `fan_out` под `min(limit, subagents.max_children)`), durable-пауза `wait`
-> поверх `gates` (код возврата `3`) и продолжение `graph resume` по
-> `structure_hash` через снимок в `turns.state`, CLI `graph
-> validate|run|resume|show`. Следующая веха — **M4 «Два роя на рабочих
-> данных»**, `v0.7.0`.
+> `fan_out` под общим семафором `min(limit, subagents.max_children)`),
+> durable-пауза `wait` поверх `gates` (код возврата `3`) и продолжение
+> `graph resume` по `structure_hash` через снимок в `turns.state`, CLI `graph
+> validate|run|resume|show`; `until_bash` проходит политику и аудит.
+> Следующая веха — **M4 «Два роя на рабочих данных»**, `v0.7.0`.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

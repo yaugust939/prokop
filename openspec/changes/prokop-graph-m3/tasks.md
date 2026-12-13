@@ -17,10 +17,10 @@
 
 ## 2. Валидатор (T2)
 
-- [x] 2.1 `prokop/graph/validate.py`: 14 кодов, `Issue(code, path, message)`,
+- [x] 2.1 `prokop/graph/validate.py`: 15 кодов, `Issue(code, path, message)`,
       `validate`/`validate_codes`/`validate_or_raise`, `ValidationError`
 - [x] 2.2 `cycle` с путём цикла, `unreachable` по зависимостям от первого узла
-- [x] 2.3 `tests/test_graph_validate.py`: 66 тестов, по одному на код
+- [x] 2.3 `tests/test_graph_validate.py`: 68 тестов, по одному на код
 
 ## 3. Раннер (T3)
 
@@ -34,8 +34,8 @@
 - [x] 3.5 `loop` → тело цепочкой, `until`/`until_bash`, `loop.exhausted`
 - [x] 3.6 `tree.exhausted` → узел `failed` с сообщением бюджета
 - [x] 3.7 Ленивый `runtime_factory`; граф без шагов работает без модели
-- [x] 3.8 `tests/test_graph_runner.py`: 31 тест (порядок, пик, ветки,
-      `until_bash`, `max_iterations`, лимиты, персистенция)
+- [x] 3.8 `tests/test_graph_runner.py`: 37 тестов (порядок, пик, ветки,
+      `until_bash` и политика, `max_iterations`, лимиты, персистенция)
 
 ## 4. Пауза и резюме (T4)
 
@@ -56,7 +56,7 @@
 - [x] 5.3 `prokop graph resume <run_id> [файл]` → продолжение, отказ по `structure_hash`
 - [x] 5.4 `prokop graph show <run_id>` → узлы и статусы из `turns.state`
 - [x] 5.5 `turns resume` на граф-записи → внятная ошибка с подсказкой
-- [x] 5.6 `tests/test_cli_graph.py`: 20 тестов
+- [x] 5.6 `tests/test_cli_graph.py`: 21 тест
 
 ## 6. Релиз 0.6.0 (T6)
 
@@ -66,3 +66,26 @@
 - [x] 6.4 Документы: `PRODUCT_SPEC` (версия, цифра тестов), `ROADMAP` (M3 = 0.6.0,
       M4 → 0.7.0), `EVOLUTION` (§4), `GUIDE` (DSL + CLI), `README`/`FAQ`/`PARITY`
 - [ ] 6.5 Архив change — после приёмки G4 и мержа (интегратор)
+
+## 7. Фикс по вердикту G4
+
+- [x] 7.1 **Пауза в теле цикла.** Новый код `wait_in_loop`: `wait` внутри
+      `loop` не проходит валидацию (резюме повторило бы шаги и могло исчерпать
+      `max_steps`); спека обновлена честно, добавлен тест
+- [x] 7.2 **`until_bash` и политика.** Команда условия проходит
+      `get_policy().check_command` и `get_audit().record` (как
+      `tools/dispatcher.py`): `DENY`/`ASK` не исполняются, решение в аудите;
+      тест: запрещённая команда не создаёт файл и попадает в журнал
+- [x] 7.3 **Вложенный `fan_out`.** Один семафор прогона
+      (`min(limit, max_children)`) + нарезка веток на партии по `limit`:
+      вложенный `fan_out` не поднимает пик; тест: пик ≤ 2 при `max_children=2`
+- [x] 7.4 **`structure_hash`.** В отпечаток функции добавлены `co_names`,
+      константы кодируются структурно (без `repr`/адресов); тест
+      кросс-процессный: одинаковый граф — одинаковый хеш, `check_a`/`check_b` —
+      разный
+- [x] 7.5 **Сбой сборки `until_bash`.** `parse_argv`/`resolve_cwd` и ошибка
+      бэкенда → узел `failed` с внятной причиной, а не `loop.exhausted`
+- [x] 7.6 **Повторы узлов в выводе.** `graph run`/`graph show` печатают
+      вложенные узлы один раз (внутри ветки), плоский дубль убран
+- [x] 7.7 **Цифра тестов в документах** — факт: `1558 passed`, 1 skipped,
+      собрано 1559
