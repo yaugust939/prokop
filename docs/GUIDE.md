@@ -101,6 +101,8 @@ subagents:
 | `tree_cost_budget` | `null` | стоимость всего дерева |
 | `tree_max_children` | `null` | потолок порождений дерева |
 | `delivery_max_turns` | `3` | ходов-доставок сводки за проход |
+| `verify` | `"off"` | режим проверки сводки: `off`, `self` или `reviewer` |
+| `verify_model` | `null` | модель проверяющего; `null` — модель ребёнка/родителя |
 
 Что происходит при включении: `delegate` появляется в схемах последним; ребёнок
 исполняется изолированным ходом (своя история, транспорт и системный промпт,
@@ -109,6 +111,28 @@ subagents:
 отдельным ходом как user-сообщение, в `--json` — блок `usage.subagents` (включая
 `delivered`/`lost`). При `enabled: false` набор `subagents` выключен даже при
 явном `toolsets.enabled`.
+
+### Верификация сводки
+
+`subagents.verify` включает проверку результата ребёнка. По умолчанию `off` —
+поведение не меняется. `self` — второй ход того же ребёнка (`SELF_CHECK_PROMPT`):
+сводка остаётся от первого хода, `api_calls` суммируются. `reviewer` — отдельный
+`leaf`-ребёнок без инструментов (`max_iterations=1`, глубина как у проверяемого):
+получает ЗАДАЧУ, МАТЕРИАЛ и СВОДКУ и возвращает JSON `{"ok", "issues",
+"corrected"}`. Рекурсии нет, проверка идёт в границах бюджета дерева.
+
+Отказ не блокирует доставку и не меняет `status`: к сводке добавляется блок
+«Проверка: не пройдена (N замечаний)» с пунктами и «Предлагаемая правка: …»; в
+графе тот же блок попадает в контекст зависимого шага. В `--json` при
+включённой проверке появляется `usage.subagents.verify` (`mode`, `spawned`,
+`api_calls`, `tokens_*`, `cost`, `ok`, `rejected`, `skipped`).
+
+```yaml
+subagents:
+  enabled: true
+  verify: reviewer          # off | self | reviewer
+  verify_model: deepseek/deepseek-chat   # null — модель ребёнка/родителя
+```
 
 ## 4. Использование
 
@@ -640,7 +664,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 1571 passed, 1 skipped
+python -m pytest tests -q        # 1712 passed, 1 skipped
 ```
 
 ## 7. Устранение неполадок
