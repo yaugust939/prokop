@@ -264,6 +264,125 @@ def _cert_facts(cert: dict) -> dict:
     }
 
 
+# --- DER: срок действия сертификата, который не прошёл проверку -------------------
+# ``getpeercert()`` отдаёт разобранный сертификат только при проверке; для просроченного
+# или чужого сертификата остаётся ``binary_form``, поэтому дату достаём из DER сами
+# (три уровня ASN.1, без внешних библиотек).
+
+
+def _der_next(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    """Один TLV: (tag, value, следующий offset)."""
+    tag = data[offset]
+    length = data[offset + 1]
+    offset += 2
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(data[offset : offset + count], "big")
+        offset += count
+    return tag, data[offset : offset + length], offset + length
+
+
+def _der_time(tag: int, value: bytes) -> dt.datetime | None:
+    """UTCTime (0x17) / GeneralizedTime (0x18) → aware datetime (UTC)."""
+    text = value.decode("ascii").rstrip("Z")
+    try:
+        if tag == 0x17:  # YYMMDDHHMMSSZ
+            year = int(text[0:2])
+            year += 2000 if year < 50 else 1900
+            rest = text[2:]
+        elif tag == 0x18:  # YYYYMMDDHHMMSSZ
+            year = int(text[0:4])
+            rest = text[4:]
+        else:
+            return None
+        month, day, hour, minute, second = (
+            int(rest[i : i + 2]) for i in range(0, 10, 2)
+        )
+        return dt.datetime(year, month, day, hour, minute, second, tzinfo=dt.UTC)
+    except (IndexError, ValueError):
+        return None
+
+
+def _der_tbs_children(der: bytes) -> list[tuple[int, bytes]]:
+    """Дети tbsCertificate в порядке следования."""
+    tag, certificate, _ = _der_next(der, 0)
+    if tag != 0x30:
+        return []
+    tag, tbs, _ = _der_next(certificate, 0)
+    if tag != 0x30:
+        return []
+    children: list[tuple[int, bytes]] = []
+    offset = 0
+    while offset < len(tbs):
+        child_tag, child, offset = _der_next(tbs, offset)
+        children.append((child_tag, child))
+    return children
+
+
+def _der_not_after(children: list[tuple[int, bytes]]) -> dt.datetime | None:
+    """Validity — первый SEQUENCE, внутри которого две даты; берём вторую (notAfter)."""
+    for child_tag, child in children:
+        if child_tag != 0x30:
+            continue
+        inner_tag, _inner, _ = _der_next(child, 0)
+        if inner_tag not in (0x17, 0x18):
+            continue
+        _tag1, _value1, offset = _der_next(child, 0)
+        tag2, value2, _ = _der_next(child, offset)
+        return _der_time(tag2, value2)
+    return None
+
+
+def _der_subject_cn(children: list[tuple[int, bytes]]) -> str | None:
+    """CN из subject (OID 2.5.4.3). Subject — первый SEQUENCE после Validity."""
+    after_validity = False
+    for child_tag, child in children:
+        if child_tag != 0x30:
+            continue
+        inner_tag, _inner, _ = _der_next(child, 0)
+        if not after_validity:
+            after_validity = inner_tag in (0x17, 0x18)  # встретили Validity
+            continue
+        if inner_tag != 0x31:  # subject начинается с SET (RDN)
+            continue
+        offset = 0
+        while offset < len(child):
+            set_tag, set_value, offset = _der_next(child, offset)
+            if set_tag != 0x31:
+                continue
+            inner_offset = 0
+            while inner_offset < len(set_value):
+                seq_tag, seq_value, inner_offset = _der_next(set_value, inner_offset)
+                if seq_tag != 0x30:
+                    continue
+                oid_tag, oid, value_offset = _der_next(seq_value, 0)
+                if oid_tag == 0x06 and oid == b"\x55\x04\x03":  # 2.5.4.3 commonName
+                    value_tag, value, _ = _der_next(seq_value, value_offset)
+                    return _der_string(value_tag, value)
+        return None
+    return None
+
+
+def _der_string(tag: int, value: bytes) -> str | None:
+    if tag == 0x1E:  # BMPString
+        return value.decode("utf-16-be", "replace")
+    if tag in (0x0C, 0x13, 0x14, 0x16):  # UTF8 / Printable / T61 / IA5
+        return value.decode("utf-8", "replace")
+    return None
+
+
+def der_cert_info(der: bytes) -> dict:
+    """notAfter и CN субъекта из DER: Certificate → tbsCertificate → validity/subject."""
+    try:
+        children = _der_tbs_children(der)
+        return {
+            "not_after": _der_not_after(children),
+            "subject_cn": _der_subject_cn(children),
+        }
+    except (IndexError, ValueError):
+        return {"not_after": None, "subject_cn": None}
+
+
 def _connect(host: str, port: int, timeout: float) -> socket.socket:
     """TCP-соединение с предпочтением IPv4.
 
@@ -286,6 +405,20 @@ def _connect(host: str, port: int, timeout: float) -> socket.socket:
     raise last_error or OSError(f"нет адресов для {host}")
 
 
+def _der_cert_facts(tls: ssl.SSLSocket) -> dict:
+    """Факты по недоверенному сертификату: дата и CN субъекта из DER, издатель недоступен."""
+    info = der_cert_info(tls.getpeercert(binary_form=True) or b"")
+    not_after = info["not_after"]
+    return {
+        "not_after": not_after.strftime("%Y-%m-%dT%H:%M:%SZ") if not_after else None,
+        "days_left": (not_after - dt.datetime.now(dt.UTC)).days if not_after else None,
+        "issuer": None,
+        "issuer_org": None,
+        "subject_cn": info["subject_cn"],
+        "sans": [],
+    }
+
+
 def _handshake(host: str, timeout: float, verify: bool) -> dict:
     if verify:
         ctx = ssl.create_default_context()
@@ -299,7 +432,9 @@ def _handshake(host: str, timeout: float, verify: bool) -> dict:
     raw.settimeout(half)
     try:
         with ctx.wrap_socket(raw, server_hostname=host) as tls:
-            return _cert_facts(tls.getpeercert() or {})
+            if verify:
+                return _cert_facts(tls.getpeercert() or {})
+            return _der_cert_facts(tls)
     finally:
         try:
             raw.close()
@@ -320,6 +455,7 @@ def probe_tls(host: str, timeout: float, deadline: float | None = None) -> dict:
         "tls_error": None,
         "tls_error_detail": None,
         "tls_verified": False,
+        "cert_source": None,
         "not_after": None,
         "days_left": None,
         "issuer": None,
@@ -331,6 +467,7 @@ def probe_tls(host: str, timeout: float, deadline: float | None = None) -> dict:
         result.update(facts)
         result["tls_ok"] = True
         result["tls_verified"] = True
+        result["cert_source"] = "verified"
         return result
     except ssl.SSLCertVerificationError as exc:
         result["tls_error"] = _classify_tls_error(exc)
@@ -339,13 +476,14 @@ def probe_tls(host: str, timeout: float, deadline: float | None = None) -> dict:
         result["tls_error"] = _classify_tls_error(exc)
         result["tls_error_detail"] = f"{type(exc).__name__}: {exc}"
 
-    # Диагностика без доверия: цель — дата истечения и издатель для отчёта.
+    # Диагностика без доверия: цель — дата истечения для отчёта (DER), издатель недоступен.
     # Для сетевых сбоев (таймаут/нет соединения) повтор бессмысленен — только сожжёт бюджет.
     if result["tls_error"] in ("timeout", "connect_error"):
         return result
     try:
         facts = _handshake(host, _remaining(deadline, timeout), verify=False)
         result.update(facts)
+        result["cert_source"] = "der-unverified" if facts.get("not_after") else None
     except (ssl.SSLError, OSError) as exc:
         result.setdefault("tls_error_detail", f"{type(exc).__name__}: {exc}")
     return result
@@ -400,6 +538,7 @@ def probe_host(record: dict, timeout: float) -> dict:
                 "tls_error": None,
                 "tls_error_detail": "пропущено: нет DNS",
                 "tls_verified": False,
+                "cert_source": None,
                 "not_after": None,
                 "days_left": None,
                 "issuer": None,
