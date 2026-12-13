@@ -24,6 +24,7 @@ from typing import Any, Iterable, Optional
 
 from prokop import paths
 from prokop.logging_setup import get_logger
+from prokop.store.search import ensure_fts, index_message
 from prokop.timeutil import utcnow
 
 log = get_logger("store.sessions")
@@ -176,11 +177,22 @@ class SessionStore:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self._ensure_schema_version()
+        # Индексы сообщений готовятся один раз: `ensure_fts` считает COUNT(*)
+        # по обоим индексам и не должен вызываться на каждое сообщение.
+        self._fts_ready = False
+        self._ensure_index_ready()
 
     def close(self) -> None:
         self._conn.close()
 
     # --- схема ---------------------------------------------------------
+
+    def _ensure_index_ready(self) -> None:
+        """Создать/починить FTS-индексы один раз на открытие хранилища."""
+        if self._fts_ready:
+            return
+        ensure_fts(self._conn)
+        self._fts_ready = True
 
     def _ensure_schema_version(self) -> None:
         """Проставить ``user_version``; уже большая версия не понижается."""
@@ -262,40 +274,64 @@ class SessionStore:
         """Добавить сообщение; возвращает его позицию.
 
         Рассуждения сохраняются отдельно и не попадают в ``content``.
+        Сообщение, его запись в обоих FTS-индексах и счётчики сессии — одна
+        транзакция ``BEGIN IMMEDIATE``: поиск не увидит строку, которой нет в
+        таблице, и наоборот. ``executescript`` внутри транзакции не вызывается
+        (он неявно коммитит её) — DDL индексов идёт отдельными операторами.
         """
-        row = self._conn.execute(
-            "SELECT COALESCE(MAX(position), -1) AS p FROM messages WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        position = int(row["p"]) + 1
-        cur = self._conn.execute(
-            """INSERT INTO messages
-               (session_id, position, role, content, tool_calls, tool_name, tool_call_id,
-                reasoning, finish_reason, token_count, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
+        self._ensure_index_ready()
+        position = 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(position), -1) AS p FROM messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            position = int(row["p"]) + 1
+            cur = self._conn.execute(
+                """INSERT INTO messages
+                   (session_id, position, role, content, tool_calls, tool_name, tool_call_id,
+                    reasoning, finish_reason, token_count, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    position,
+                    role,
+                    content,
+                    json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None,
+                    tool_name,
+                    tool_call_id,
+                    reasoning,
+                    finish_reason,
+                    token_count,
+                    utcnow().isoformat(),
+                ),
+            )
+            index_message(
+                self._conn,
                 session_id,
                 position,
                 role,
-                content,
-                json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None,
-                tool_name,
-                tool_call_id,
-                reasoning,
-                finish_reason,
-                token_count,
-                utcnow().isoformat(),
-            ),
-        )
-        self._conn.execute(
-            "UPDATE sessions SET message_count = message_count + 1, last_activity = ? WHERE id = ?",
-            (utcnow().isoformat(), session_id),
-        )
-        if role == "assistant" and tool_calls:
-            self._conn.execute(
-                "UPDATE sessions SET tool_call_count = tool_call_count + ? WHERE id = ?",
-                (len(tool_calls), session_id),
+                content or "",
+                message_id=int(cur.lastrowid),
             )
+            self._conn.execute(
+                "UPDATE sessions SET message_count = message_count + 1, last_activity = ? "
+                "WHERE id = ?",
+                (utcnow().isoformat(), session_id),
+            )
+            if role == "assistant" and tool_calls:
+                self._conn.execute(
+                    "UPDATE sessions SET tool_call_count = tool_call_count + ? WHERE id = ?",
+                    (len(tool_calls), session_id),
+                )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            # Ошибка могла уже откатить транзакцию неявно — свой откат не должен
+            # подменять исходное исключение.
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.execute("ROLLBACK")
+            raise
         return position
 
     def get_messages(self, session_id: str, active_only: bool = True) -> list[dict[str, Any]]:

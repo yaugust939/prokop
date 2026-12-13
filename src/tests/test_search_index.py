@@ -53,7 +53,6 @@ def _seed(store: SessionStore, *texts: str) -> str:
 
 def test_create_fts_tables_is_pure_ddl(store):
     conn = store._conn
-    _seed(store, "сообщение")
     create_fts_tables(conn)
 
     tables = {
@@ -172,11 +171,14 @@ def test_rebuild_does_not_resurrect_forgotten_term(store):
     assert content == "условия договора согласованы"
 
 
-def test_ensure_fts_path_does_not_resurrect(store):
-    """Починка пустого индекса (путь `search_messages`) тоже уважает надгробия."""
+def test_empty_index_repair_does_not_resurrect(store):
+    """Починка пустого индекса (путь `search_messages`) уважает надгробия."""
     _seed(store, "условия договора согласованы")
     conn = store._conn
     tombstones.record_term(conn, "договор", _max_message_id(conn))
+    # Так выглядит индекс после `forget`: строки удалены, сообщения остались.
+    for table in ("messages_fts", "messages_fts_tri"):
+        conn.execute(f"DELETE FROM {table}")
 
     assert search_messages(conn, "договор") == []
     assert _count(conn, "messages_fts") == 0
@@ -186,12 +188,13 @@ def test_message_after_cutoff_is_indexed(store):
     session_id = _seed(store, "условия договора согласованы")
     conn = store._conn
     tombstones.record_term(conn, "договор", _max_message_id(conn))
+    # Индекс после `forget`: строки старого сообщения вычищены.
+    for table in ("messages_fts", "messages_fts_tri"):
+        conn.execute(f"DELETE FROM {table}")
 
     store.add_message(session_id, "user", "новый договор подписан")
-    new_id = _message_id(conn, session_id, 1)
-    index_message(conn, session_id, 1, "user", "новый договор подписан", message_id=new_id)
 
-    assert _count(conn, "messages_fts") == 1
+    assert _count(conn, "messages_fts") == 1, "новое сообщение индексируется сразу"
     rebuild_fts(conn)
     hits = search_messages(conn, "подписан")
     assert hits and hits[0]["position"] == 1

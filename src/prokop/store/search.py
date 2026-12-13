@@ -23,22 +23,25 @@ ANCHOR_WINDOW = 3
 #: Индексы сообщений: обычный токенизатор и триграммы.
 _FTS_TABLES = ("messages_fts", "messages_fts_tri")
 
-_FTS_SETUP = """
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    content, session_id UNINDEXED, position UNINDEXED, role UNINDEXED
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_tri USING fts5(
-    content, session_id UNINDEXED, position UNINDEXED, role UNINDEXED,
-    tokenize='trigram'
-);
-"""
+#: DDL индексов по одному оператору: ``executescript`` неявно коммитит
+#: текущую транзакцию, а создание таблиц вызывается и из ``add_message``.
+_FTS_STATEMENTS = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content, session_id UNINDEXED, position UNINDEXED, role UNINDEXED
+    )""",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_tri USING fts5(
+        content, session_id UNINDEXED, position UNINDEXED, role UNINDEXED,
+        tokenize='trigram'
+    )""",
+)
 
 _TRIGRAM_SPECIALS = re.compile(r"[*^()\[\]{}:\"\\]")
 
 
 def create_fts_tables(conn: sqlite3.Connection) -> None:
     """Создать таблицы индексов и надгробий. Только DDL, без сканирования."""
-    conn.executescript(_FTS_SETUP)
+    for statement in _FTS_STATEMENTS:
+        conn.execute(statement)
     tombstones.ensure_table(conn)
 
 

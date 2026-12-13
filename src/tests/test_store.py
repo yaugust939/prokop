@@ -200,3 +200,83 @@ def test_migration_replaces_empty_or_broken_state_db(home):
         store.close()
     assert list(home.glob("*.tmp")) == []
 
+
+# --- W4: add_message индексирует сразу ------------------------------------
+
+
+def fts_count(store: SessionStore, table: str) -> int:
+    return int(store._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def test_add_message_indexes_immediately(store):
+    """Сообщение находится поиском сразу после записи, без перестройки."""
+    sid = store.create_session()
+    store.add_message(sid, "user", "альфа")
+
+    hits = search_messages(store._conn, "альфа")
+    assert len(hits) == 1
+    assert hits[0]["session_id"] == sid
+    assert hits[0]["position"] == 0
+
+
+def test_second_message_is_searchable_without_rebuild(store, monkeypatch):
+    """Инкрементальная запись: вторая строка индексируется без `ensure_fts`."""
+    sid = store.create_session()
+    store.add_message(sid, "user", "альфа")
+
+    calls: list[str] = []
+
+    def spy(conn):
+        calls.append("ensure_fts")
+
+    monkeypatch.setattr("prokop.store.sessions.ensure_fts", spy)
+    store.add_message(sid, "assistant", "бета")
+
+    assert calls == [], "ensure_fts не должен вызываться на каждое сообщение"
+    assert len(search_messages(store._conn, "альфа")) == 1
+    assert len(search_messages(store._conn, "бета")) == 1
+
+
+def test_each_message_indexed_once_in_both_tables(store):
+    sid = store.create_session()
+    store.add_message(sid, "user", "альфа")
+    store.add_message(sid, "assistant", "бета")
+
+    assert fts_count(store, "messages_fts") == 2
+    assert fts_count(store, "messages_fts_tri") == 2
+
+
+def test_add_message_rolls_back_when_indexing_fails(store, monkeypatch):
+    """Сбой индексации откатывает и строку, и счётчики сессии."""
+    sid = store.create_session()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("индекс недоступен")
+
+    monkeypatch.setattr("prokop.store.sessions.index_message", boom)
+    with pytest.raises(RuntimeError):
+        store.add_message(sid, "user", "альфа")
+
+    assert store.get_messages(sid) == []
+    assert store.get_session(sid)["message_count"] == 0
+    assert store._conn.in_transaction is False, "транзакция не закрыта"
+    assert fts_count(store, "messages_fts") == 0
+
+
+def test_reopened_store_repairs_empty_index(home):
+    """Переоткрытие профиля с пустым индексом перестраивает его один раз."""
+    store = SessionStore(home)
+    try:
+        sid = store.create_session()
+        store.add_message(sid, "user", "гамма")
+        store._conn.execute("DELETE FROM messages_fts")
+        store._conn.execute("DELETE FROM messages_fts_tri")
+    finally:
+        store.close()
+
+    reopened = SessionStore(home)
+    try:
+        assert len(search_messages(reopened._conn, "гамма")) == 1
+        assert fts_count(reopened, "messages_fts") == 1
+    finally:
+        reopened.close()

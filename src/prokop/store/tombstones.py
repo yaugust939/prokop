@@ -109,8 +109,12 @@ def _stems_of(term: str) -> tuple[str, ...]:
 
 
 def ensure_table(conn: sqlite3.Connection) -> None:
-    """Создать таблицу надгробий, если её нет."""
-    conn.executescript(TOMBSTONES_DDL)
+    """Создать таблицу надгробий, если её нет.
+
+    Один ``execute``, а не ``executescript``: вызов приходит и из транзакции
+    ``add_message``, а ``executescript`` неявно коммитит её.
+    """
+    conn.execute(TOMBSTONES_DDL)
 
 
 def record_term(conn: sqlite3.Connection, term: str, cutoff: int) -> Optional[Tombstone]:
