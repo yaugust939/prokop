@@ -581,7 +581,7 @@ prokop graph resume <run_id>          # продолжить: завершённ
 - `until_bash` проходит политику и журнал безопасности как `run_command`:
   `DENY` — узел `failed` (команда не исполняется), `ASK` — ошибка условия
   («требует подтверждения»).
-- Ограничения 0.6.0: `wait` в ветке `fan_out` и в теле `loop` запрещён
+- Ограничения 0.6.0–0.7.0: `wait` в ветке `fan_out` и в теле `loop` запрещён
   валидатором (`wait_in_fan_out`, `wait_in_loop`), вложенные циклы —
   `nested_loop`; `until_bash` — одна команда без оболочки (`&&` и пайпы не
   поддерживаются).
@@ -617,10 +617,30 @@ print(b.run("echo hello && pwd").output)
 запрещены, деструктив получает `DENY/ASK`, решение пишется в аудит с маской
 секретов.
 
+### Граф и рой: `graph run` за 3 строки
+Граф — python-файл с `build() -> Graph`; CLI проверяет его и исполняет.
+```bash
+# 1) собрать и проверить без модели (корректность, structure_hash)
+prokop --json graph validate experiments/2026-12-16_M4-swarms/graphs/sweep-domains.py
+
+# 2) исполнить: 13 шагов-хостов под fan_out(limit=3), затем сведение и отчёт
+prokop --json graph run experiments/2026-12-16_M4-swarms/graphs/sweep-domains.py
+```
+Готовый rой на реальных данных — `experiments/2026-12-16_M4-swarms/`:
+`sweep-domains` (13 хостов реестра доменов) и `legal-deadlines` (сроки картотеки
+`DL`, запись — только payload за гейтом `wait("approve_write")`), плюс
+детерминированные сборщики данных, независимый чекер отчёта и харнесс
+`run.py` с `results.jsonl`/`report.md`/`evidence.ok`. Запуск с профилем и
+машинным учётом стоимости:
+```bash
+python experiments/2026-12-16_M4-swarms/run.py --graph sweep-domains
+python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-domains
+```
+
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 1558 passed, 1 skipped
+python -m pytest tests -q        # 1570 passed, 1 skipped
 ```
 
 ## 7. Устранение неполадок
