@@ -36,10 +36,19 @@
 - [x] 5.2 W10-3: `child.py` — `build_child_turn`/`run_child`, изоляция (история, память, тулсеты), prompt, статусы `DONE/TRUNCATED/FAILED/STOPPED`
 - [x] 5.3 W10-4: инструмент `delegate` через `ContextVar`, runtime со счётчиками, `usage.subagents`, флаг авторитетен, бюджеты дерева/ребёнка в исполнении
 - [x] 5.4 W10-5: сессионный насос доставки (`pump.py`), один `asyncio.run` на сессию в `chat`/TUI, ожидание/отмена детей в одноразовом `turn`, `delivery_max_turns`, `delivered`/`lost`
-- [ ] 5.5 W10-6..W10-8: эксперименты B2 (профильные субагенты) и B3 (рои) — **не выполнены**:
-  требуют прогонов на моделях (стоимость), отдельный шаг после релиза 0.4.0
+- [x] 5.5 W10-6..W10-8: эксперименты B2 (профильные субагенты) и B3 (рои) выполнены на
+  `deepseek/deepseek-chat`, по 5 повторов, реальные прогоны (ключ из env, fake не использовался):
+  - **B2:** глубина 2 не окупается — `quality` 1.00 у всех вариантов (`depth1`/`depth2a`/`depth2b`),
+    `wall_s` ×5.9 (0.93 → 5.49 с), `cost` ×6.7, `tokens_in` ×6.8; ошибку листа родитель
+    передаёт без проверки. Отчёт: `experiments/2026-12-14_B2-subagenty/report.md`.
+  - **B3:** окупается `sweep` — `quality/cost` 514 за 1 USD, `wall_s` 2.73 с при пороге
+    L = 3× `single`; `pipeline` (`cost` ×10.6, `wall` ×4.29) и `panel` (`cost` ×8.2,
+    `wall` ×3.24) дороже и медленнее; в `panel` избыточность без независимой проверки
+    усиливает ошибку (4/5 против 5/5 у `sweep`). Отчёт: `experiments/2026-12-15_B3-roi/report.md`.
 - [x] 5.6 W10-9: версия 0.4.0, релизные документы, CHANGELOG, GUIDE, PRODUCT_SPEC, ROADMAP,
-  EVOLUTION, BACKLOG; change `prokop-subagents-w10` **не архивирован** (B2/B3 открыты)
+  EVOLUTION, BACKLOG; после выполнения 5.5 change `prokop-subagents-w10` архивирован
+  (`openspec/changes/archive/2026-12-13-prokop-subagents-w10`), дельты применены к
+  `openspec/specs/subagents/spec.md`
 
 ## 6. Фикс по вердикту G4 (changes)
 
