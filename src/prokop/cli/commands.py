@@ -27,6 +27,8 @@ from prokop.cron.model import Job, new_job_id, validate_job
 from prokop.cron.schedule import parse_schedule
 from prokop.cron.store import JobStore
 from prokop.cron.ticker import Ticker, add_job
+from prokop.gates.decide import GateRuntime
+from prokop.gates.store import GateStore
 from prokop.home import home_dir, profile_name
 from prokop.learning.candidate import (
     CandidateError,
@@ -54,6 +56,9 @@ from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
 from prokop.paths import database_path
 from prokop.providers.registry import ProviderRegistry
+from prokop.runs import export as run_export
+from prokop.runs import state as turn_state
+from prokop.runs.store import RunStore
 from prokop.security.audit import DEFAULT_TAIL, AuditLog
 from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
 from prokop.skills import metrics as skill_metrics
@@ -72,6 +77,8 @@ from prokop.transport.http_transport import ChatCompletionsTransport
 EXIT_USAGE = 1
 #: Код возврата: ошибка исполнения (модель, инфраструктура).
 EXIT_RUNTIME = 2
+#: Код возврата: ход встал на гейт и ждёт ответа человека.
+EXIT_PAUSED = 3
 
 #: Идентичность агента для CLI-ходов.
 DEFAULT_IDENTITY = "Ты — PROKOP, универсальный помощник. Отвечай кратко и по делу."
@@ -95,10 +102,12 @@ class CliError(Exception):
 
 @dataclass
 class Result:
-    """Итог команды: данные для `--json` и текст для человека."""
+    """Итог команды: данные для `--json`, текст для человека и код возврата."""
 
     data: Any = None
     text: str = ""
+    #: Код возврата процесса (0 — успех; пауза хода — ``EXIT_PAUSED``).
+    code: int = 0
 
 
 def default_skill_discovery(home: Path, config: Config) -> list[Any]:
@@ -133,6 +142,10 @@ class Context:
     #: Фабрика транспорта ребёнка-субагента (тесты/обвязка); ``None`` — штатный
     #: HTTP-транспорт из конфигурации модели.
     subagents_transport_factory: Optional[Callable[..., Any]] = None
+    #: Фабрика хранилища гейтов по хранилищу сессий (тесты подменяют).
+    gate_store_factory: Callable[[SessionStore], GateStore] = GateStore
+    #: Фабрика журналов прогонов ``(home, SessionStore)`` (тесты подменяют).
+    run_store_factory: Callable[[Path, SessionStore], RunStore] = RunStore
 
 
 def make_context(
@@ -350,6 +363,11 @@ async def run_turn_once(
     budgets: Any = None,
     pricing: Any = None,
     runtime: Optional[SessionRuntime] = None,
+    gate: Any = None,
+    journal: Any = None,
+    turn_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    resume: Optional[dict[str, Any]] = None,
 ) -> Any:
     """Один ход через транспорт ядра с памятью и инструментами профиля.
 
@@ -441,6 +459,11 @@ async def run_turn_once(
             "cost_per_1k_in": cost_per_1k_in,
             "cost_per_1k_out": cost_per_1k_out,
         }
+        if gate is not None:
+            turn_kwargs["gate"] = gate
+            turn_kwargs["journal"] = journal
+            turn_kwargs["turn_id"] = turn_id
+            turn_kwargs["session_id"] = session_id
         learning_hook = build_learning_hook(config)
         if learning_hook is not None:
             turn_kwargs["learning"] = learning_hook
@@ -449,7 +472,13 @@ async def run_turn_once(
         turn = ctx.turn_factory(**turn_kwargs)
         token = bind_engine(runtime.engine) if runtime is not None else None
         try:
-            result = await turn.run(prompt)
+            if resume is not None:
+                result = await turn.resume(
+                    approved=bool(resume.get("approved", True)),
+                    note=str(resume.get("note") or ""),
+                )
+            else:
+                result = await turn.run(prompt)
         finally:
             reset_engine(token)
         if runtime is not None:
@@ -1411,14 +1440,78 @@ def turn(
     *,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    gate: Optional[bool] = None,
 ) -> Result:
     """Один ход агента через модель из конфигурации профиля.
+
+    ``gate``: ``True`` — включить паузы на подтверждение независимо от
+    конфигурации, ``False`` — выключить, ``None`` — как в ``gates.enabled``.
+    При паузе ход персистится и возвращается результат с кодом
+    :data:`EXIT_PAUSED`.
 
     При включённом делегировании после ответа ждёт дерево не дольше
     ``tree_wall_seconds`` и доставляет не больше ``delivery_max_turns`` ходов со
     сводками, затем отменяет оставшихся детей (``STOPPED``) — без сирот.
     """
-    return asyncio.run(_turn_async(ctx, prompt, provider=provider, model=model))
+    return asyncio.run(_turn_async(ctx, prompt, provider=provider, model=model, gate=gate))
+
+
+def _gate_section(config: Config, gate: Optional[bool]) -> Any:
+    """Секция ``gates`` с учётом флага команды (``None`` — как в конфиге)."""
+    section = getattr(config, "gates", None)
+    from prokop.config import GatesConfig
+
+    base = section if isinstance(section, GatesConfig) else GatesConfig()
+    if gate is None:
+        return base
+    return GatesConfig(
+        enabled=bool(gate),
+        tools=list(base.tools),
+        pause_on=list(base.pause_on),
+    )
+
+
+def _gates_effective(config: Config, gate: Optional[bool]) -> bool:
+    """Включать ли гейты: флаг команды важнее секции ``gates.enabled``."""
+    return bool(_gate_section(config, gate).enabled)
+
+
+def _journal_hook(run_store: Optional[RunStore], run_id: Optional[str]) -> Optional[Callable[..., Any]]:
+    """Хук журнала прогона для хода (``None`` — журнал выключен)."""
+    if run_store is None or run_id is None:
+        return None
+    return lambda event_type, **fields: run_store.append(run_id, event_type, **fields)
+
+
+def _gate_runtime(
+    ctx: Context,
+    config: Config,
+    store: SessionStore,
+    gate_store: Optional[GateStore] = None,
+    section: Any = None,
+) -> GateRuntime:
+    """Рантайм гейтов профиля: политика и журнал берутся из контекста, не из env."""
+    policy = security_policy(ctx)
+    return GateRuntime(
+        gate_store if gate_store is not None else ctx.gate_store_factory(store),
+        section if section is not None else getattr(config, "gates", None),
+        audit=audit_for(ctx, policy),
+        policy=policy,
+    )
+
+
+def _gate_question(gate: Optional[dict[str, Any]]) -> str:
+    """Текст вопроса человеку по записи гейта."""
+    if not gate:
+        return "требуется подтверждение"
+    parts = [gate.get("label") or gate.get("tool_name") or "подтверждение"]
+    subject = gate.get("subject")
+    if subject:
+        parts.append(f"предмет: {subject}")
+    reason = gate.get("reason")
+    if reason:
+        parts.append(f"причина: {reason}")
+    return "\n".join(parts)
 
 
 async def _turn_async(
@@ -1427,58 +1520,518 @@ async def _turn_async(
     *,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    gate: Optional[bool] = None,
 ) -> Result:
     """Тело одноразового хода: ход, доставка дерева, отчёт."""
     profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
-    result = await run_turn_once(ctx, profile, api_key, model_name, prompt)
-    runtime = getattr(result, "session_runtime", None)
-    delivered: list[Any] = []
-    if runtime is not None:
-        history = list(getattr(result, "messages", None) or [])
-        try:
-            delivered = await _deliver_tree(
-                ctx, runtime, profile, api_key, model_name, history
-            )
-        finally:
-            await runtime.aclose()
-    _record_turn_usage(ctx, model_name, result)
-    if result.failed:
-        raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
-
-    text = result.final_response or ""
-    for item in reversed(delivered):
-        if not getattr(item, "failed", False) and getattr(item, "final_response", None):
-            text = item.final_response
-            break
     config = ctx.config_loader(ctx.home)
-    learning = getattr(config, "learning", None)
-    learning_enabled = bool(learning is not None and learning.enabled)
-    usage: dict[str, Any] = {
-        "iterations": result.api_calls,
-        "tokens_in": getattr(result, "tokens_in", 0),
-        "tokens_out": getattr(result, "tokens_out", 0),
-        "tool_calls": getattr(result, "tool_calls", 0),
-        "wall_s": getattr(result, "wall_s", 0.0),
-    }
-    if runtime is not None:
-        usage["subagents"] = runtime.snapshot()
+    gated = _gates_effective(config, gate)
+    store: Optional[SessionStore] = None
+    run_store: Optional[RunStore] = None
+    gate_store: Optional[GateStore] = None
+    run_id: Optional[str] = None
+    session_id: Optional[str] = None
+    turn_id: Optional[str] = None
+    gate_runtime: Optional[GateRuntime] = None
+    journal: Optional[Callable[..., Any]] = None
+    try:
+        if gated:
+            turn_id = uuid4().hex
+            store = ctx.session_store_factory(ctx.home)
+            session_id = store.create_session(source="cli", model=model_name)
+            run_store = ctx.run_store_factory(ctx.home, store)
+            run_id = run_store.start(turn_id, session_id)
+            gate_store = ctx.gate_store_factory(store)
+            gate_runtime = _gate_runtime(
+                ctx, config, store, gate_store, _gate_section(config, gate)
+            )
+            journal = _journal_hook(run_store, run_id)
+
+        result = await run_turn_once(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            prompt,
+            gate=gate_runtime,
+            journal=journal,
+            turn_id=turn_id,
+            session_id=session_id,
+        )
+        runtime = getattr(result, "session_runtime", None)
+        delivered: list[Any] = []
+        if runtime is not None:
+            history = list(getattr(result, "messages", None) or [])
+            try:
+                if not getattr(result, "paused", False):
+                    delivered = await _deliver_tree(
+                        ctx, runtime, profile, api_key, model_name, history
+                    )
+            finally:
+                await runtime.aclose()
+        _record_turn_usage(ctx, model_name, result)
+
+        if getattr(result, "paused", False):
+            gate_row = gate_store.get(result.gate_id) if gate_store and result.gate_id else None
+            if store is not None:
+                paused = turn_state.TurnState.new(
+                    result.turn_id or "",
+                    session_id,
+                    run_id,
+                    messages=list(getattr(result, "messages", None) or []),
+                )
+                paused.status = "paused"
+                paused.gate_id = result.gate_id
+                turn_state.save(store, paused)
+            if run_store is not None and run_id is not None:
+                run_store.finish(run_id, "paused")
+            question = _gate_question(gate_row)
+            command = f"prokop turns resume {turn_id}"
+            data = {
+                "status": "paused",
+                "turn_id": turn_id,
+                "gate_id": result.gate_id,
+                "question": question,
+                "command": command,
+                "session_id": session_id,
+                "run_id": run_id,
+                "model": model_name,
+                "provider": profile.name,
+                "api_calls": result.api_calls,
+            }
+            return Result(data=data, text=f"{question}\nПродолжить: {command}", code=EXIT_PAUSED)
+
+        if result.failed:
+            if run_store is not None and run_id is not None:
+                run_store.finish(run_id, "failed")
+            raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
+
+        text = result.final_response or ""
+        for item in reversed(delivered):
+            if not getattr(item, "failed", False) and getattr(item, "final_response", None):
+                text = item.final_response
+                break
+        learning = getattr(config, "learning", None)
+        learning_enabled = bool(learning is not None and learning.enabled)
+        usage: dict[str, Any] = {
+            "iterations": result.api_calls,
+            "tokens_in": getattr(result, "tokens_in", 0),
+            "tokens_out": getattr(result, "tokens_out", 0),
+            "tool_calls": getattr(result, "tool_calls", 0),
+            "wall_s": getattr(result, "wall_s", 0.0),
+        }
+        if runtime is not None:
+            usage["subagents"] = runtime.snapshot()
+        data = {
+            "response": text,
+            "model": model_name,
+            "provider": profile.name,
+            "api_calls": result.api_calls,
+            "usage": usage,
+            "learning": {
+                "enabled": learning_enabled,
+                "max_candidates_per_day": int(learning.max_candidates_per_day)
+                if learning is not None
+                else 0,
+                "candidates_today": candidates_today(ctx.home) if learning_enabled else 0,
+            },
+        }
+        if runtime is not None:
+            data["delivered"] = len(delivered)
+        if turn_id is not None:
+            data["turn_id"] = turn_id
+            data["status"] = "completed"
+        if run_id is not None:
+            data["run_id"] = run_id
+        if run_store is not None and run_id is not None:
+            run_store.finish(run_id, "completed")
+        return Result(data=data, text=text)
+    finally:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001 — закрытие не роняет команду
+                pass
+
+
+# --- продолжение хода (пауза → ответ на гейт → resume) --------------------
+
+
+def turns_resume(
+    ctx: Context,
+    turn_id: str,
+    *,
+    approved: bool = True,
+    note: str = "",
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Result:
+    """Продолжить ход с паузы (по умолчанию — одобрить ожидающий вызов)."""
+    return asyncio.run(
+        run_turn_resume(
+            ctx,
+            turn_id,
+            approved=approved,
+            note=note,
+            provider=provider,
+            model=model,
+        )
+    )
+
+
+async def run_turn_resume(
+    ctx: Context,
+    turn_id: str,
+    *,
+    approved: bool = True,
+    note: str = "",
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Result:
+    """Продолжить сохранённый ход: ответ на гейт → claim → resume → состояние.
+
+    Ответ на гейт идёт через :class:`GateRuntime` — иначе аудит
+    ``gate.approve``/``gate.deny`` не пишется. Переход ``paused → resuming``
+    условный: два процесса не продолжат один ход дважды.
+    """
+    profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
+    config = ctx.config_loader(ctx.home)
+    store = ctx.session_store_factory(ctx.home)
+    run_store: Optional[RunStore] = None
+    try:
+        state = turn_state.load(store, turn_id)
+        if state is None:
+            raise CliError(f"ход не найден: {turn_id}", EXIT_USAGE)
+        if state.status != "paused":
+            raise CliError(
+                f"ход не на паузе (статус {state.status}); продолжать нечего",
+                EXIT_USAGE,
+            )
+
+        gate_store = ctx.gate_store_factory(store)
+        gate_runtime = _gate_runtime(
+            ctx, config, store, gate_store, _gate_section(config, True)
+        )
+        for gate in gate_store.pending_for_turn(turn_id):
+            gate_runtime.answer(gate["id"], approved, by="cli", note=note)
+
+        if not turn_state.claim(store, turn_id, "paused", "resuming"):
+            raise CliError("ход уже продолжается другим процессом", EXIT_USAGE)
+
+        if state.run_id:
+            run_store = ctx.run_store_factory(ctx.home, store)
+        journal = _journal_hook(run_store, state.run_id)
+
+        result = await run_turn_once(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            "",
+            history=list(state.messages),
+            gate=gate_runtime,
+            journal=journal,
+            turn_id=turn_id,
+            session_id=state.session_id,
+            resume={"approved": approved, "note": note},
+        )
+        tree_runtime = getattr(result, "session_runtime", None)
+        if tree_runtime is not None:
+            try:
+                await tree_runtime.aclose()
+            except Exception:  # noqa: BLE001 — закрытие не роняет продолжение
+                pass
+        _record_turn_usage(ctx, model_name, result)
+
+        paused_again = bool(getattr(result, "paused", False))
+        failed = bool(getattr(result, "failed", False))
+        final_status = "paused" if paused_again else ("failed" if failed else "completed")
+        state.messages = list(getattr(result, "messages", None) or [])
+        state.status = final_status
+        state.gate_id = getattr(result, "gate_id", None)
+        turn_state.save(store, state)
+        if run_store is not None and state.run_id:
+            run_store.finish(state.run_id, final_status)
+
+        if paused_again:
+            gate_row = gate_store.get(state.gate_id) if state.gate_id else None
+            question = _gate_question(gate_row)
+            command = f"prokop turns resume {turn_id}"
+            data = {
+                "status": "paused",
+                "turn_id": turn_id,
+                "gate_id": state.gate_id,
+                "question": question,
+                "command": command,
+                "run_id": state.run_id,
+                "model": model_name,
+                "provider": profile.name,
+                "api_calls": result.api_calls,
+            }
+            return Result(data=data, text=f"{question}\nПродолжить: {command}", code=EXIT_PAUSED)
+
+        if failed:
+            raise CliError(result.error or "продолжение не завершено", EXIT_RUNTIME)
+
+        text = result.final_response or ""
+        data = {
+            "status": final_status,
+            "turn_id": turn_id,
+            "gate_id": None,
+            "response": text,
+            "run_id": state.run_id,
+            "model": model_name,
+            "provider": profile.name,
+            "api_calls": result.api_calls,
+            "usage": {
+                "iterations": result.api_calls,
+                "tokens_in": getattr(result, "tokens_in", 0),
+                "tokens_out": getattr(result, "tokens_out", 0),
+                "tool_calls": getattr(result, "tool_calls", 0),
+                "wall_s": getattr(result, "wall_s", 0.0),
+            },
+        }
+        return Result(data=data, text=text)
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001 — закрытие не роняет команду
+            pass
+
+
+# --- команды гейтов, ходов и прогонов -------------------------------------
+
+
+def gates_list(ctx: Context, *, status: Optional[str] = None, limit: int = 50) -> Result:
+    """Перечислить гейты профиля (свежие сверху)."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        rows = ctx.gate_store_factory(store).list(status=status, limit=limit)
+    finally:
+        store.close()
+    data = {"count": len(rows), "gates": rows}
+    if not rows:
+        return Result(data=data, text="Гейтов нет")
+    lines = [
+        f"{row['id']}  {row['status']:<9}  {row.get('tool_name') or '—'}  "
+        f"{row.get('label') or ''}"
+        for row in rows
+    ]
+    return Result(data=data, text="\n".join(lines))
+
+
+def gates_show(ctx: Context, gate_id: str) -> Result:
+    """Показать один гейт."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        gate = ctx.gate_store_factory(store).get(gate_id)
+    finally:
+        store.close()
+    if gate is None:
+        raise CliError(f"гейт не найден: {gate_id}", EXIT_USAGE)
+    lines = [
+        f"Гейт: {gate['id']}",
+        f"Статус: {gate['status']}",
+        f"Инструмент: {gate.get('tool_name') or '—'}",
+        f"Причина: {gate.get('reason') or '—'} (trigger: {gate.get('trigger') or '—'})",
+        f"Предмет: {gate.get('subject') or '—'}",
+        f"Ход: {gate.get('turn_id') or '—'}",
+    ]
+    if gate.get("answered_by"):
+        lines.append(f"Ответил: {gate['answered_by']} ({gate.get('answered_at') or '—'})")
+    return Result(data={"gate": gate}, text="\n".join(lines))
+
+
+def gates_answer(
+    ctx: Context,
+    gate_id: str,
+    *,
+    approved: bool = True,
+    note: str = "",
+    by: str = "cli",
+) -> Result:
+    """Ответить на гейт через рантайм (пишет аудит ``gate.approve``/``gate.deny``)."""
+    config = ctx.config_loader(ctx.home)
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        runtime = _gate_runtime(ctx, config, store)
+        answer = runtime.answer(gate_id, approved, by=by, note=note)
+    finally:
+        store.close()
+    if answer.gate is None:
+        raise CliError(f"гейт не найден: {gate_id}", EXIT_USAGE)
     data = {
-        "response": text,
-        "model": model_name,
-        "provider": profile.name,
-        "api_calls": result.api_calls,
-        "usage": usage,
-        "learning": {
-            "enabled": learning_enabled,
-            "max_candidates_per_day": int(learning.max_candidates_per_day)
-            if learning is not None
-            else 0,
-            "candidates_today": candidates_today(ctx.home) if learning_enabled else 0,
-        },
+        "gate_id": gate_id,
+        "status": answer.gate["status"],
+        "changed": answer.changed,
     }
-    if runtime is not None:
-        data["delivered"] = len(delivered)
+    text = (
+        f"Гейт {gate_id}: {answer.gate['status']}"
+        if answer.changed
+        else f"Гейт {gate_id} уже {answer.gate['status']} — без изменений"
+    )
     return Result(data=data, text=text)
+
+
+def turns_list(
+    ctx: Context,
+    *,
+    status: Optional[str] = None,
+    limit: int = 50,
+) -> Result:
+    """Перечислить ходы профиля (свежие сверху)."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        rows = turn_state.list_turns(store, status=status, limit=limit)
+    finally:
+        store.close()
+    data = {"count": len(rows), "turns": rows}
+    if not rows:
+        return Result(data=data, text="Ходов нет")
+    lines = [
+        f"{row['id']}  {row['status']:<9}  гейт: {row.get('gate_id') or '—'}  "
+        f"{row.get('run_id') or '—'}"
+        for row in rows
+    ]
+    return Result(data=data, text="\n".join(lines))
+
+
+def turns_show(ctx: Context, turn_id: str) -> Result:
+    """Показать сохранённый ход (без полной истории, но со счётчиком)."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        state = turn_state.load(store, turn_id)
+    finally:
+        store.close()
+    if state is None:
+        raise CliError(f"ход не найден: {turn_id}", EXIT_USAGE)
+    pending: list[dict[str, Any]] = []
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        pending = ctx.gate_store_factory(store).pending_for_turn(turn_id)
+    finally:
+        store.close()
+    data = {
+        "turn": {
+            "id": state.id,
+            "session_id": state.session_id,
+            "run_id": state.run_id,
+            "status": state.status,
+            "gate_id": state.gate_id,
+            "created_at": state.created_at,
+            "updated_at": state.updated_at,
+            "ended_at": state.ended_at,
+            "end_reason": state.end_reason,
+            "messages": len(state.messages),
+        },
+        "pending_gates": [gate["id"] for gate in pending],
+    }
+    lines = [
+        f"Ход: {state.id}",
+        f"Статус: {state.status}",
+        f"Сессия: {state.session_id or '—'}",
+        f"Прогон: {state.run_id or '—'}",
+        f"Гейт: {state.gate_id or '—'}",
+        f"Сообщений: {len(state.messages)}",
+    ]
+    if pending:
+        lines.append("Ожидают ответа: " + ", ".join(gate["id"] for gate in pending))
+    return Result(data=data, text="\n".join(lines))
+
+
+def runs_list(
+    ctx: Context,
+    *,
+    status: Optional[str] = None,
+    limit: int = 50,
+) -> Result:
+    """Перечислить прогоны профиля (свежие сверху)."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        rows = ctx.run_store_factory(ctx.home, store).list(status=status, limit=limit)
+    finally:
+        store.close()
+    data = {"count": len(rows), "runs": rows}
+    if not rows:
+        return Result(data=data, text="Прогонов нет")
+    lines = [
+        f"{row['id']}  {row.get('status') or '—':<9}  события: {row.get('events', 0)}  "
+        f"курсор: {row.get('cursor', 0)}"
+        for row in rows
+    ]
+    return Result(data=data, text="\n".join(lines))
+
+
+def runs_show(ctx: Context, run_id: str) -> Result:
+    """Показать прогон и его последние события от курсора."""
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        run_store = ctx.run_store_factory(ctx.home, store)
+        run = run_store.get(run_id)
+        if run is None:
+            raise CliError(f"прогон не найден: {run_id}", EXIT_USAGE)
+        events, _ = run_store.read_since(run_id, int(run.get("cursor") or 0))
+    finally:
+        store.close()
+    data = {"run": run, "events": events}
+    lines = [
+        f"Прогон: {run['id']}",
+        f"Статус: {run.get('status') or '—'}",
+        f"Ход: {run.get('turn_id') or '—'}",
+        f"Журнал: {run.get('log_path') or '—'}",
+        f"Событий: {run.get('events', 0)} (курсор {run.get('cursor', 0)})",
+    ]
+    for event in events:
+        lines.append(f"  {event.get('seq')}. {event.get('type')}")
+    return Result(data=data, text="\n".join(lines))
+
+
+def runs_export(ctx: Context, run_id: str, *, to: str = "journal") -> Result:
+    """Экспорт прогона: сводный журнал (``journal``) или карточка (``handoff``)."""
+    if to not in ("journal", "handoff"):
+        raise CliError(f"неизвестный формат экспорта: {to}", EXIT_USAGE)
+    config = ctx.config_loader(ctx.home)
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        run_store = ctx.run_store_factory(ctx.home, store)
+        run = run_store.get(run_id)
+        if run is None:
+            raise CliError(f"прогон не найден: {run_id}", EXIT_USAGE)
+
+        if to == "journal":
+            events, offset = run_store.read_since(run_id, 0)
+            path = run_export.to_journal(ctx.home, run_id, events)
+            paths = [str(path)]
+        else:
+            events, offset = run_store.read_since(run_id, int(run.get("cursor") or 0))
+            state = None
+            gate = None
+            if run.get("turn_id"):
+                state = turn_state.load(store, str(run["turn_id"]))
+            if state is not None:
+                gate_store = ctx.gate_store_factory(store)
+                if state.gate_id:
+                    gate = gate_store.get(state.gate_id)
+                if gate is None:
+                    pending = gate_store.pending_for_turn(state.id)
+                    gate = pending[0] if pending else None
+            json_path, md_path = run_export.to_handoff(
+                ctx.home,
+                run_id,
+                run=run,
+                state=state.to_dict() if state is not None else None,
+                gate=gate,
+                events=events,
+                command=f"prokop turns resume {state.id}" if state is not None else "",
+                limit=int(getattr(config.runs, "export_events", 200)),
+            )
+            paths = [str(json_path), str(md_path)]
+
+        run_store.set_cursor(run_id, offset)
+    finally:
+        store.close()
+    data = {"run_id": run_id, "to": to, "paths": paths, "events": len(events)}
+    return Result(data=data, text="\n".join(paths))
 
 
 async def _deliver_tree(

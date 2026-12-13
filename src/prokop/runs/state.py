@@ -225,6 +225,25 @@ def load(store: SessionStore, turn_id: str) -> Optional[TurnState]:
     return TurnState.from_row(row) if row else None
 
 
+def list_turns(
+    store: SessionStore,
+    status: Optional[str] = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Последние ходы без истории сообщений (свежие сверху)."""
+    query = (
+        "SELECT id, session_id, run_id, status, gate_id, created_at, updated_at, "
+        "ended_at, end_reason FROM turns"
+    )
+    params: list[Any] = []
+    if status:
+        query += " WHERE status = ?"
+        params.append(status)
+    query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    params.append(max(0, int(limit)))
+    return [dict(row) for row in store.connection().execute(query, params)]
+
+
 def claim(
     store: SessionStore,
     turn_id: str,
@@ -273,6 +292,7 @@ __all__ = [
     "TurnState",
     "claim",
     "dump_messages",
+    "list_turns",
     "load",
     "load_messages",
     "message_from_dict",

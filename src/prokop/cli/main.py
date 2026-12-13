@@ -4,7 +4,7 @@
 Логика команд живёт в :mod:`prokop.cli.commands`; здесь только каркас.
 
 Коды возврата: ``0`` — успех, ``1`` — ошибка пользователя или конфигурации,
-``2`` — ошибка исполнения.
+``2`` — ошибка исполнения, ``3`` — ход встал на гейт (пауза, ждёт ответа).
 """
 
 from __future__ import annotations
@@ -208,7 +208,79 @@ def build_parser() -> argparse.ArgumentParser:
     turn_p.add_argument("prompt", help="запрос к агенту")
     turn_p.add_argument("--model", help="модель (иначе из конфигурации)")
     turn_p.add_argument("--provider", help="провайдер (иначе из конфигурации)")
+    turn_p.add_argument(
+        "--gate",
+        dest="gate",
+        action="store_true",
+        default=None,
+        help="пауза на подтверждение опасного инструмента (перекрывает gates.enabled)",
+    )
+    turn_p.add_argument(
+        "--no-gate",
+        dest="gate",
+        action="store_false",
+        help="не ставить ход на паузу даже при gates.enabled",
+    )
     _add_json_flag(turn_p)
+
+    # gates
+    gates_p = sub.add_parser("gates", help="гейты подтверждения")
+    gates_sub = gates_p.add_subparsers(dest="gates_command", metavar="<подкоманда>")
+    gates_list_p = gates_sub.add_parser("list", help="перечислить гейты")
+    gates_list_p.add_argument("--status", help="фильтр по статусу")
+    gates_list_p.add_argument("--limit", type=int, default=50)
+    _add_json_flag(gates_list_p)
+    gates_show_p = gates_sub.add_parser("show", help="показать гейт")
+    gates_show_p.add_argument("gate_id", help="идентификатор гейта")
+    _add_json_flag(gates_show_p)
+    gates_answer_p = gates_sub.add_parser("answer", help="ответить на гейт")
+    gates_answer_p.add_argument("gate_id", help="идентификатор гейта")
+    gates_answer_p.add_argument(
+        "--deny", action="store_true", help="отклонить (по умолчанию — одобрить)"
+    )
+    gates_answer_p.add_argument("--note", default="", help="комментарий к ответу")
+    gates_answer_p.add_argument("--by", default="cli", help="кто ответил")
+    _add_json_flag(gates_answer_p)
+
+    # turns
+    turns_p = sub.add_parser("turns", help="ходы с паузой")
+    turns_sub = turns_p.add_subparsers(dest="turns_command", metavar="<подкоманда>")
+    turns_list_p = turns_sub.add_parser("list", help="перечислить ходы")
+    turns_list_p.add_argument("--status", help="фильтр по статусу")
+    turns_list_p.add_argument("--limit", type=int, default=50)
+    _add_json_flag(turns_list_p)
+    turns_show_p = turns_sub.add_parser("show", help="показать ход")
+    turns_show_p.add_argument("turn_id", help="идентификатор хода")
+    _add_json_flag(turns_show_p)
+    turns_resume_p = turns_sub.add_parser("resume", help="продолжить ход с паузы")
+    turns_resume_p.add_argument("turn_id", help="идентификатор хода")
+    turns_resume_p.add_argument(
+        "--deny", action="store_true", help="отклонить ожидающий вызов"
+    )
+    turns_resume_p.add_argument("--note", default="", help="комментарий к ответу")
+    turns_resume_p.add_argument("--model", help="модель (иначе из конфигурации)")
+    turns_resume_p.add_argument("--provider", help="провайдер (иначе из конфигурации)")
+    _add_json_flag(turns_resume_p)
+
+    # runs
+    runs_p = sub.add_parser("runs", help="прогоны и их журналы")
+    runs_sub = runs_p.add_subparsers(dest="runs_command", metavar="<подкоманда>")
+    runs_list_p = runs_sub.add_parser("list", help="перечислить прогоны")
+    runs_list_p.add_argument("--status", help="фильтр по статусу")
+    runs_list_p.add_argument("--limit", type=int, default=50)
+    _add_json_flag(runs_list_p)
+    runs_show_p = runs_sub.add_parser("show", help="показать прогон")
+    runs_show_p.add_argument("run_id", help="идентификатор прогона")
+    _add_json_flag(runs_show_p)
+    runs_export_p = runs_sub.add_parser("export", help="экспорт прогона")
+    runs_export_p.add_argument("run_id", help="идентификатор прогона")
+    runs_export_p.add_argument(
+        "--to",
+        choices=("journal", "handoff"),
+        default="journal",
+        help="куда экспортировать (по умолчанию journal)",
+    )
+    _add_json_flag(runs_export_p)
 
     # chat
     chat_p = sub.add_parser("chat", help="интерактивный цикл ходов")
@@ -353,8 +425,59 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
 
     if command == "turn":
         return commands.turn(
-            ctx, args.prompt, provider=args.provider, model=args.model
+            ctx,
+            args.prompt,
+            provider=args.provider,
+            model=args.model,
+            gate=args.gate,
         )
+
+    if command == "gates":
+        sub = _require_subcommand(
+            args.gates_command, "gates", "list|show <id>|answer <id>"
+        )
+        if sub == "list":
+            return commands.gates_list(ctx, status=args.status, limit=args.limit)
+        if sub == "show":
+            return commands.gates_show(ctx, args.gate_id)
+        if sub == "answer":
+            return commands.gates_answer(
+                ctx,
+                args.gate_id,
+                approved=not args.deny,
+                note=args.note,
+                by=args.by,
+            )
+        raise CliError(f"неизвестная подкоманда gates {sub!r}", EXIT_USAGE)
+
+    if command == "turns":
+        sub = _require_subcommand(
+            args.turns_command, "turns", "list|show <id>|resume <id>"
+        )
+        if sub == "list":
+            return commands.turns_list(ctx, status=args.status, limit=args.limit)
+        if sub == "show":
+            return commands.turns_show(ctx, args.turn_id)
+        if sub == "resume":
+            return commands.turns_resume(
+                ctx,
+                args.turn_id,
+                approved=not args.deny,
+                note=args.note,
+                provider=args.provider,
+                model=args.model,
+            )
+        raise CliError(f"неизвестная подкоманда turns {sub!r}", EXIT_USAGE)
+
+    if command == "runs":
+        sub = _require_subcommand(args.runs_command, "runs", "list|show <id>|export <id>")
+        if sub == "list":
+            return commands.runs_list(ctx, status=args.status, limit=args.limit)
+        if sub == "show":
+            return commands.runs_show(ctx, args.run_id)
+        if sub == "export":
+            return commands.runs_export(ctx, args.run_id, to=args.to)
+        raise CliError(f"неизвестная подкоманда runs {sub!r}", EXIT_USAGE)
 
     if command == "chat":
         return commands.chat(ctx, provider=args.provider, model=args.model)
@@ -416,7 +539,7 @@ def main(
         return EXIT_RUNTIME
 
     _emit(result, as_json=bool(getattr(args, "json", False)), ctx=ctx)
-    return EXIT_OK
+    return int(getattr(result, "code", EXIT_OK) or EXIT_OK)
 
 
 if __name__ == "__main__":
