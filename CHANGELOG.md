@@ -7,6 +7,46 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### Добавлено
+
+- **Субагенты (W10)** (`subagents`, `config`, `tools`, `cli`, `tui`): делегирование
+  подключено к агенту. Секция профиля `subagents` (`enabled`, `max_depth` 1..5 с
+  двойной проверкой, `orchestration_enabled`, `max_children`, `child_model`,
+  `child_memory` `off`/`inherit`, бюджеты ребёнка `child_iteration_budget`/
+  `child_wall_seconds`/`child_cost_budget`, бюджеты дерева `tree_iteration_budget`/
+  `tree_wall_seconds`/`tree_cost_budget`/`tree_max_children`, `delivery_max_turns`)
+  с кругом `from_dict`/`to_dict`; всё по умолчанию выключено.
+- **Дерево-бюджет и глубина** (`subagents.tree`, `subagents.engine`): `DelegationTree`
+  с общим счётчиком и потокобезопасным резервированием детей; `TreeBoundBudget`
+  привязан к ходу ребёнка (итерации идут в дерево), тарифы доходят до `AgentTurn`
+  (стоимость списывается), исчерпание дерева → `TRUNCATED` и отказ следующего
+  `spawn`; глубина передаётся в `ChildSpec` (ребёнок-оркестратор — `depth + 1`).
+- **Изолированный дочерний ход** (`subagents.child`): `build_child_turn`/`run_child` —
+  свежая история и транспорт, собственный системный промпт, тулсеты родителя за
+  вычетом заблокированных (память — по префиксу `memory_`; схемы без обработчика не
+  отдаются), read-only память при `child_memory: inherit`; статусы
+  `DONE`/`TRUNCATED`/`FAILED`/`STOPPED`.
+- **Инструмент `delegate` + набор `subagents`** (`subagents.tool`, `tools.toolsets`):
+  движок приходит из `ContextVar` (сборка инструментов чистая), набор с capability
+  `delegation`; при снятом `subagents.enabled` набор принудительно выключен даже при
+  явном `toolsets.enabled`, при включённом — `delegate` последней схемой.
+- **Сессионная доставка сводки** (`subagents.runtime`, `subagents.pump`, `cli`, `tui`):
+  один событийный цикл на сессию; сводка доставляется отдельным ходом как
+  user-сообщение (системный промпт не меняется), `delivery_max_turns` — ходов за
+  проход; одноразовый `turn` ждёт дерево до `tree_wall_seconds` и отменяет
+  оставшихся детей без сирот.
+- **`usage.subagents`** (`spawned`, `api_calls`, `tokens_in`, `tokens_out`, `cost`,
+  `wall_s`, `max_depth_reached`, `statuses`, `delivered`, `lost`): в
+  `prokop turn --json`; готовые недоставленные сводки не теряются молча.
+
+### Изменено
+
+- `Config` получил секцию `subagents`; существующие профили читаются без изменений
+  (отсутствие секции = поведение «выключено»).
+- Покрытие: 1169 тестов (было 1047).
+
 ## [0.3.0] - 2026-12-13
 
 ### Добавлено
