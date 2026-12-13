@@ -17,6 +17,7 @@ import pytest
 from prokop.orchestrator import tasks as reg
 from prokop.orchestrator import worker
 from prokop.orchestrator.collect import OrchestratorError, SessionResult
+from prokop.orchestrator.spawn import SpawnConfig
 
 #: Синтетическая фикстура потока opencode (см. test_orchestrator_collect).
 FIXTURE = Path(__file__).parent / "fixtures" / "opencode_run_1.19.6.ndjson"
@@ -188,6 +189,26 @@ def test_corrupted_registry_does_not_crash(registry_path: Path) -> None:
     assert task.status == reg.STATUS_QUEUED
 
 
+def test_broken_registry_is_quarantined_and_write_refused(registry_path: Path) -> None:
+    """Битый ``tasks.json`` уводим в карантин, а не затираем пустым."""
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    broken_text = '{"version": 1, "tasks": [ {"task_id": "x" '
+    registry_path.write_text(broken_text, encoding="utf-8")
+
+    with pytest.raises(reg.TaskError) as excinfo:
+        _create(registry_path, task_id="q-1")
+
+    assert "повреждён" in str(excinfo.value)
+    quarantined = list(registry_path.parent.glob("tasks.json.broken-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == broken_text
+    assert not registry_path.exists()  # пустым не затёрли
+
+    # Новый реестр создаётся нормально, карантин остаётся на месте.
+    assert _create(registry_path, task_id="q-2").status == reg.STATUS_QUEUED
+    assert quarantined[0].exists()
+
+
 def test_default_paths_live_in_profile_home(home, monkeypatch) -> None:
     monkeypatch.setenv("PROKOP_PROFILE", "test")
     assert reg.tasks_path() == reg.tasks_dir() / "tasks.json"
@@ -199,6 +220,38 @@ def test_all_exports_are_sorted_and_unique() -> None:
     assert sorted(reg.__all__) == sorted(set(reg.__all__))
     for name in reg.__all__:
         assert hasattr(reg, name), f"нет экспорта {name}"
+
+
+# --- атомарный переход статусов --------------------------------------------
+
+
+def test_claim_only_from_queued(registry_path: Path) -> None:
+    _create(registry_path, task_id="c-1")
+
+    first = reg.claim("c-1", pid=111, path=registry_path)
+    assert first is not None
+    assert first.status == reg.STATUS_RUNNING
+    assert first.pid == 111
+
+    assert reg.claim("c-1", pid=222, path=registry_path) is None
+    reg.mark_done("c-1", path=registry_path)
+    assert reg.claim("c-1", path=registry_path) is None
+    assert reg.claim("нет-такой", path=registry_path) is None
+
+
+def test_locked_refuses_without_lock(registry_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Не взяли блокировку — тело не выполняется и записи нет."""
+    monkeypatch.setattr(
+        "prokop.cron.store._FileLock.acquire", lambda self: False, raising=True
+    )
+    executed: list[int] = []
+    with pytest.raises(reg.TaskError) as excinfo:
+        with reg.locked(registry_path):
+            executed.append(1)
+
+    assert "ACQUIRE_FAILED" in str(excinfo.value)
+    assert executed == []
+    assert not registry_path.exists()
 
 
 # --- воркер -----------------------------------------------------------------
@@ -277,6 +330,42 @@ def test_worker_blocks_without_env_leak(
 def test_worker_reports_missing_task(registry_path: Path, capsys) -> None:
     assert worker.run_task("нет-такой", path=registry_path) == worker.EXIT_BLOCKED
     assert "задача не найдена" in capsys.readouterr().err
+
+
+def test_worker_does_not_rerun_finished_task(
+    registry_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """Повторный ``launch``/``--task`` не даёт второго прогона задачи."""
+    _create(registry_path, task_id="w-7")
+    calls: list[SpawnConfig] = []
+    monkeypatch.setattr(
+        worker, "run_with_retry", lambda cfg: calls.append(cfg) or _ok_result()
+    )
+
+    assert worker.run_task("w-7", path=registry_path) == worker.EXIT_DONE
+    assert worker.run_task("w-7", path=registry_path) == worker.EXIT_BLOCKED
+
+    assert len(calls) == 1
+    assert "уже в статусе done" in capsys.readouterr().err
+    assert reg.get("w-7", path=registry_path).status == reg.STATUS_DONE
+
+
+def test_worker_does_not_run_running_or_blocked_task(
+    registry_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    _create(registry_path, task_id="w-8")
+    _create(registry_path, task_id="w-9")
+    reg.claim("w-8", pid=999, path=registry_path)      # будто работает другой процесс
+    reg.mark_blocked("w-9", path=registry_path)
+    calls: list[SpawnConfig] = []
+    monkeypatch.setattr(
+        worker, "run_with_retry", lambda cfg: calls.append(cfg) or _ok_result()
+    )
+
+    assert worker.run_task("w-8", path=registry_path) == worker.EXIT_BLOCKED
+    assert worker.run_task("w-9", path=registry_path) == worker.EXIT_BLOCKED
+    assert calls == []
+    assert "running" in capsys.readouterr().err
 
 
 def test_worker_blocks_when_prompt_file_missing(registry_path: Path) -> None:

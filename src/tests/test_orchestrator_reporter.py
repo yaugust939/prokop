@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import socket
 import threading
+import urllib.error
+import urllib.request
+import json
 from pathlib import Path
 
 import pytest
@@ -25,12 +28,14 @@ from prokop.orchestrator.reporter import (
     RESULT_SKIPPED,
     STATUS_BLOCKED,
     STATUS_DONE,
-    STATUS_RUNNING,
     TrackerError,
     _ID_SUFFIX_RE,
     _TRACKER_LINE_RE,
+    _extract_id,
     add_task_line,
+    from_tracker_status,
     report_task,
+    to_tracker_status,
     tracker_mode,
 )
 
@@ -203,9 +208,17 @@ def test_mcp_mode_takes_id_from_tracker(tmp_path: Path) -> None:
         assert result.written is True
         assert result.task_id == FIRST_ID
         assert result.task_id != 8  # max+1 по локальному файлу не применялся
-        assert tracker.methods == ["task_add"]
-        assert tracker.params[0]["description"] == "конвейер"
-        assert tracker.params[0]["status"] == STATUS_RUNNING
+        assert tracker.tools_called == ["task_add"]
+        arguments = tracker.tool_arguments[0]
+        assert arguments["description"] == "конвейер"
+        assert arguments["status"] == "active"     # ~ → active
+        assert arguments["priority"] == 1          # integer, не "1"
+        assert isinstance(arguments["priority"], int)
+        # Контракт MCP: оба типа в Accept и сессия из initialize.
+        assert "application/json" in tracker.calls[0]["accept"]
+        assert "text/event-stream" in tracker.calls[0]["accept"]
+        assert tracker.methods[0] == "initialize"
+        assert tracker.calls[-1]["session"] in tracker.sessions
 
     # Локальные трекеры не тронуты, id нигде не «додуман».
     assert global_md.read_text(encoding="utf-8") == "- [x] P1 · старый · давно (#7)\n"
@@ -225,8 +238,9 @@ def test_mcp_mode_update_sends_task_id(tmp_path: Path) -> None:
             status=STATUS_DONE,
             url=tracker.url,
         )
-        assert tracker.methods == ["task_add", "task_update"]
-        assert tracker.params[1]["task_id"] == created.task_id
+        assert tracker.tools_called == ["task_add", "task_update"]
+        assert tracker.tool_arguments[1]["task_id"] == created.task_id
+        assert tracker.tool_arguments[1]["status"] == "done"
         assert updated.task_id == created.task_id
         assert updated.written is True
 
@@ -319,11 +333,15 @@ def test_add_task_line_refuses_local_id_without_flag(tmp_path: Path) -> None:
     assert not global_md.exists()
 
 
-def test_add_task_line_keeps_legacy_behaviour_with_explicit_tracker(tmp_path: Path) -> None:
-    """Прямой вызов с явным файлом — историческое поведение (max+1)."""
+def test_add_task_line_requires_explicit_flag_even_with_tracker(tmp_path: Path) -> None:
+    """Прямой вызов с явным файлом тоже требует ``allow_local_ids``."""
     path = tmp_path / "legacy.md"
-    assert add_task_line(tracker=path, description="раз") == 1
-    assert add_task_line(tracker=path, description="два") == 2
+    with pytest.raises(TrackerError):
+        add_task_line(tracker=path, description="раз")
+    assert not path.exists()
+
+    assert add_task_line(tracker=path, description="раз", allow_local_ids=True) == 1
+    assert add_task_line(tracker=path, description="два", allow_local_ids=True) == 2
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
@@ -397,3 +415,153 @@ def test_mode_comes_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_unknown_mode_is_error() -> None:
     with pytest.raises(TrackerError):
         tracker_mode("почти-файл")
+
+
+# --- контракт живого MCP-трекера -------------------------------------------
+
+
+def test_stub_rejects_request_without_sse_accept() -> None:
+    """Стаб, как и живой сервер, отвечает 406 без обоих типов в Accept."""
+    with FakeTracker() as tracker:
+        request = urllib.request.Request(
+            tracker.url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request, timeout=5)
+        assert excinfo.value.code == 406
+        body = excinfo.value.read().decode("utf-8")
+        assert "text/event-stream" in body
+
+
+def test_stub_rejects_tools_call_without_session() -> None:
+    """Без ``Mcp-Session-Id`` инструмент не вызывается (HTTP 400)."""
+    with FakeTracker() as tracker:
+        request = urllib.request.Request(
+            tracker.url,
+            data=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "task_add", "arguments": {"description": "x"}},
+                }
+            ).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(request, timeout=5)
+        assert excinfo.value.code == 400
+        assert "session" in excinfo.value.read().decode("utf-8").lower()
+
+
+@pytest.mark.parametrize(
+    ("local", "remote"),
+    [(" ", "waiting"), ("~", "active"), ("x", "done"), ("!", "blocked")],
+)
+def test_status_mapping_to_tracker(
+    tmp_path: Path, local: str, remote: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    with FakeTracker() as tracker:
+        report_task(
+            mode="mcp",
+            project=str(project),
+            description="конвейер",
+            status=local,
+            url=tracker.url,
+        )
+        assert tracker.tool_arguments[0]["status"] == remote
+
+    # Обратный маппинг — для чтения ответов трекера.
+    assert from_tracker_status(remote) == local
+    assert to_tracker_status(f"[{local}]") == remote
+
+
+def test_status_mapping_rejects_unknown() -> None:
+    with pytest.raises(TrackerError):
+        to_tracker_status("почти-готово")
+    with pytest.raises(TrackerError):
+        from_tracker_status("почти-готово")
+
+
+def test_extract_id_from_tracker_reply_text() -> None:
+    """Живой трекер отдаёт id текстом ``OK: #1733 …`` — его и берём."""
+    reply = "OK: #1733 добавлена в «Активные» (трекер prokop): - [~] P1 · прокопий · G5 probe (#1733)"
+    assert _extract_id(reply) == 1733
+    assert _extract_id("ERROR: задача #999999 не найдена") == 999999
+
+
+def test_global_tracker_follows_prokop_home_and_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Путь трекера считается от PROKOP_HOME/PROKOP_PROFILE, не от Path.home()."""
+    from prokop import home as home_mod
+    from prokop.orchestrator.reporter import global_tracker
+
+    monkeypatch.delenv(ENV_TRACKER, raising=False)
+    monkeypatch.setenv(home_mod.ENV_HOME, str(tmp_path / "home"))
+    try:
+        monkeypatch.setenv(home_mod.ENV_PROFILE, "default")
+        home_mod.reset_cache()
+        assert global_tracker() == tmp_path / "home" / "tasks.md"
+
+        monkeypatch.setenv(home_mod.ENV_PROFILE, "alt")
+        home_mod.reset_cache()
+        assert global_tracker() == tmp_path / "home" / "alt" / "tasks.md"
+    finally:
+        home_mod.reset_cache()
+
+
+def test_mcp_update_unknown_task_is_blocked(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    with FakeTracker() as tracker:
+        result = report_task(
+            mode="mcp",
+            project=str(project),
+            task_id=999999,
+            status=STATUS_DONE,
+            url=tracker.url,
+        )
+
+    assert result.status == RESULT_BLOCKED
+    assert "не найдена" in (result.reason or "")
+
+
+# --- блокировка не взята: тело не выполняется ------------------------------
+
+
+def test_locked_tracker_refuses_without_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prokop.orchestrator.reporter import locked_tracker
+
+    monkeypatch.setattr("prokop.cron.store._FileLock.acquire", lambda self: False)
+    executed: list[int] = []
+    with pytest.raises(TrackerError) as excinfo:
+        with locked_tracker(tmp_path / "tasks.md"):
+            executed.append(1)
+
+    assert "ACQUIRE_FAILED" in str(excinfo.value)
+    assert executed == []
+
+
+def test_report_task_returns_blocked_when_lock_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    monkeypatch.setattr("prokop.cron.store._FileLock.acquire", lambda self: False)
+
+    result = report_task(
+        mode="file", project=str(project), description="новая", allow_local_ids=True
+    )
+
+    assert result.status == RESULT_BLOCKED
+    assert "ACQUIRE_FAILED" in (result.reason or "")
+    assert _tracker_file(project).read_text(encoding="utf-8") == ""

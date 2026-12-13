@@ -30,6 +30,7 @@ def test_add_task_line_uses_single_priority_prefix(tmp_path: Path) -> None:
         priority="P1",
         executor="hermes",
         description="проверка формата",
+        allow_local_ids=True,
     )
     text = path.read_text(encoding="utf-8")
     assert text == f"- [~] P1 · hermes · проверка формата (#{task_id})\n"
@@ -39,7 +40,12 @@ def test_add_task_line_uses_single_priority_prefix(tmp_path: Path) -> None:
 def test_update_task_line_finds_and_updates(tmp_path: Path) -> None:
     path = _tracker(tmp_path)
     task_id = add_task_line(
-        tracker=path, status="~", priority="P0", executor="hermes", description="в работе"
+        tracker=path,
+        status="~",
+        priority="P0",
+        executor="hermes",
+        description="в работе",
+        allow_local_ids=True,
     )
     assert update_task_line(tracker=path, task_id=task_id, status="x") is True
     line = path.read_text(encoding="utf-8").strip()
@@ -49,7 +55,12 @@ def test_update_task_line_finds_and_updates(tmp_path: Path) -> None:
 def test_update_task_line_keeps_description_when_not_given(tmp_path: Path) -> None:
     path = _tracker(tmp_path)
     task_id = add_task_line(
-        tracker=path, status="~", priority="P2", executor="договор", description="сверка"
+        tracker=path,
+        status="~",
+        priority="P2",
+        executor="договор",
+        description="сверка",
+        allow_local_ids=True,
     )
     assert update_task_line(tracker=path, task_id=task_id, status="!") is True
     assert "сверка" in path.read_text(encoding="utf-8")
@@ -68,7 +79,12 @@ def test_legacy_double_prefix_line_is_parsed_and_fixed(tmp_path: Path) -> None:
 def test_priority_without_prefix_is_accepted(tmp_path: Path) -> None:
     path = _tracker(tmp_path)
     task_id = add_task_line(
-        tracker=path, status=" ", priority="0", executor="hermes", description="без префикса"
+        tracker=path,
+        status=" ",
+        priority="0",
+        executor="hermes",
+        description="без префикса",
+        allow_local_ids=True,
     )
     assert f"- [ ] P0 · hermes · без префикса (#{task_id})" in path.read_text(encoding="utf-8")
 
