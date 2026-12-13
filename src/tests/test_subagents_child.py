@@ -21,6 +21,7 @@ from prokop.subagents.child import (
     CHILD_PLATFORM,
     SUMMARY_MAX_CHARS,
     TRUNCATED_SUMMARY,
+    TreeBudgets,
     build_child_turn,
     run_child,
     truncate_summary,
@@ -29,6 +30,7 @@ from prokop.subagents.config import SubagentsConfig
 from prokop.subagents.isolation import build_child_system_prompt
 from prokop.subagents.model import ChildSpec, SubagentStatus
 from prokop.subagents.tool import delegation_tool_schema
+from prokop.subagents.tree import DelegationTree
 from prokop.tools.registry import Tool, ToolRegistry
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 from prokop.transport.http_transport import ChatCompletionsTransport
@@ -360,3 +362,165 @@ def test_child_result_carries_subagent_id_and_role():
     assert result.subagent_id == "abc123"
     assert result.role == "orchestrator"
     assert result.goal == "g"
+
+
+# --- 6. бюджеты в исполнении (G4) -------------------------------------------
+
+
+class TokenTransport(ModelTransport):
+    """Транспорт с фиксированным расходом токенов (для счёта себестоимости)."""
+
+    def __init__(self, tokens_in: int = 2000, tokens_out: int = 1000) -> None:
+        super().__init__(PROFILE)
+        self.tokens_in = tokens_in
+        self.tokens_out = tokens_out
+        self.calls = 0
+
+    async def call(self, config: TransportConfig) -> ModelResponse:
+        self.calls += 1
+        return ModelResponse(
+            content="итог", tokens_in=self.tokens_in, tokens_out=self.tokens_out
+        )
+
+
+def test_child_cost_budget_truncates_with_pricing():
+    spec = ChildSpec(
+        goal="g",
+        config=make_config(child_cost_budget=0.01, child_iteration_budget=None),
+    )
+    turn = build_child_turn(
+        spec,
+        profile=PROFILE,
+        transport=TokenTransport(),
+        cost_per_1k_in=100.0,
+        cost_per_1k_out=100.0,
+    )
+    assert turn.cost_per_1k_in == 100.0
+    assert turn.cost_per_1k_out == 100.0
+
+    result = asyncio.run(
+        run_child(
+            spec,
+            profile=PROFILE,
+            transport=TokenTransport(),
+            cost_per_1k_in=100.0,
+            cost_per_1k_out=100.0,
+        )
+    )
+    # 2000/1000 токенов по 100 за 1k ≈ 300 единиц при потолке 0.01.
+    assert result.status == SubagentStatus.TRUNCATED.value
+
+
+def test_iteration_budget_is_bound_to_tree():
+    tree = DelegationTree(iterations=10)
+    budget = tree.reserve_child()
+    assert budget is not None
+    assert budget.limit == 9
+    spec = ChildSpec(
+        goal="g",
+        config=make_config(child_iteration_budget=None),
+        tree=tree,
+        iteration_budget=budget,
+    )
+    transport = ScriptedTransport(ModelResponse(content="ok"))
+    turn = build_child_turn(
+        spec,
+        profile=PROFILE,
+        transport=transport,
+        iteration_budget=budget,
+    )
+
+    assert isinstance(turn.budgets, TreeBudgets)
+    assert turn.budgets.iteration_budget == budget.limit
+    asyncio.run(turn.run("g"))
+    assert turn.budgets.iterations_used == 1
+    assert tree.iterations_used == 1  # итерация ушла в общий счётчик дерева
+
+
+# --- 7. изоляция памяти (G4) ------------------------------------------------
+
+
+class ParentMemory:
+    """Фейковая память родителя: чтение, запись, схемы."""
+
+    def __init__(self) -> None:
+        self.sync_calls = 0
+        self.calls: list[str] = []
+
+    async def prefetch(self, query: str) -> str:
+        return "факт: Х"
+
+    async def sync_turn(self, *args: Any, **kwargs: Any) -> None:
+        self.sync_calls += 1
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return [
+            {"type": "function", "function": {"name": "memory_save", "parameters": {}}},
+            {"type": "function", "function": {"name": "memory_search", "parameters": {}}},
+            {"type": "function", "function": {"name": "memory_forget", "parameters": {}}},
+        ]
+
+    async def handle_tool_call(self, name: str, args: dict[str, Any]) -> str:
+        self.calls.append(name)
+        return '{"ok": true}'
+
+
+def test_child_memory_inherit_is_read_only():
+    parent = ParentMemory()
+    spec = ChildSpec(goal="g", config=make_config(child_memory="inherit"))
+    turn = build_child_turn(
+        spec,
+        profile=PROFILE,
+        parent_memory=parent,
+        parent_tools=parent.tool_schemas(),
+    )
+    assert turn.memory is not None
+    assert asyncio.run(turn.memory.prefetch("q")) == "факт: Х"
+    assert [schema["function"]["name"] for schema in turn.memory.tool_schemas()] == [
+        "memory_search"
+    ]
+    names = [schema["function"]["name"] for schema in turn.tool_schemas]
+    assert "memory_search" in names
+    assert "memory_save" not in names and "memory_forget" not in names
+    assert asyncio.run(turn.memory.handle_tool_call("memory_search", {})) == '{"ok": true}'
+    assert asyncio.run(turn.memory.handle_tool_call("memory_save", {})) is None
+    assert asyncio.run(turn.memory.sync_turn("u", "a", [])) is None
+    assert parent.sync_calls == 0
+    assert parent.calls == ["memory_search"]
+
+
+def test_child_off_has_no_memory_even_with_parent():
+    parent = ParentMemory()
+    spec = ChildSpec(goal="g", config=make_config(child_memory="off"))
+    turn = build_child_turn(spec, profile=PROFILE, parent_memory=parent)
+    assert turn.memory is None
+
+
+def test_child_gets_only_schemas_with_handler():
+    def handler(**kwargs: Any) -> str:
+        return "{}"
+
+    def make_tool(name: str) -> Tool:
+        return Tool(
+            name=name,
+            toolset="core",
+            schema={"description": "", "parameters": {}},
+            handler=handler,
+        )
+
+    registry = ToolRegistry()
+    registry.register(make_tool("echo"))
+    parent_tools = [
+        make_tool("echo").openai_schema(),
+        make_tool("ghost").openai_schema(),
+        {"type": "function", "function": {"name": "memory_save", "parameters": {}}},
+    ]
+    spec = ChildSpec(goal="g", config=make_config())
+    turn = build_child_turn(
+        spec, profile=PROFILE, parent_tools=parent_tools, tool_registry=registry
+    )
+    assert [schema["function"]["name"] for schema in turn.tool_schemas] == ["echo"]
+    assert turn.tool_registry is not None
+    assert turn.tool_registry.get("echo") is not None
+    assert turn.tool_registry.get("ghost") is None
+    assert turn.tool_registry.get("memory_save") is None

@@ -153,10 +153,13 @@ class DelegationEngine:
             owner=self.owner,
         )
         self.registry.register(record)
-        if self.tree.reserve_child(child_limit=self.config.child_iteration_budget) is None:
+        budget = self.tree.reserve_child(
+            child_limit=self.config.child_iteration_budget
+        )
+        if budget is None:
             self.registry.remove(record.id)
             raise TreeExhaustedError()
-        child = self._launch_child(record, goal, context, resolved.value)
+        child = self._launch_child(record, goal, context, resolved.value, budget)
         asyncio.create_task(self._deliver(child))
         return record.id
 
@@ -208,9 +211,16 @@ class DelegationEngine:
     # --- исполнение ребёнка -------------------------------------------------------
 
     def _launch_child(
-        self, record: SubagentRecord, goal: str, context: str, role: str
+        self,
+        record: SubagentRecord,
+        goal: str,
+        context: str,
+        role: str,
+        budget: Optional[Any] = None,
     ) -> asyncio.Task:
-        task = asyncio.create_task(self._run_child(record, goal, context, role))
+        task = asyncio.create_task(
+            self._run_child(record, goal, context, role, budget)
+        )
         with self._tasks_lock:
             self._tasks[record.id] = task
         task.add_done_callback(lambda _t, rid=record.id: self._forget(rid))
@@ -220,7 +230,13 @@ class DelegationEngine:
         with self._tasks_lock:
             self._tasks.pop(subagent_id, None)
 
-    async def _spawn(self, goal: str, context: str, role: str) -> SubagentResult:
+    async def _spawn(
+        self,
+        goal: str,
+        context: str,
+        role: str,
+        budget: Optional[Any] = None,
+    ) -> SubagentResult:
         """Породить ребёнка предпочтительным колбэком, иначе старым."""
         if self.spawn_child is not None:
             spec = ChildSpec(
@@ -230,6 +246,7 @@ class DelegationEngine:
                 depth=self.depth + 1,
                 config=self.config,
                 tree=self.tree,
+                iteration_budget=budget,
             )
             return await self.spawn_child(spec)
         if self.spawn_fn is not None:
@@ -237,10 +254,15 @@ class DelegationEngine:
         raise RuntimeError("не задан колбэк порождения субагента")
 
     async def _run_child(
-        self, record: SubagentRecord, goal: str, context: str, role: str
+        self,
+        record: SubagentRecord,
+        goal: str,
+        context: str,
+        role: str,
+        budget: Optional[Any] = None,
     ) -> SubagentResult:
         try:
-            result = await self._spawn(goal, context, role)
+            result = await self._spawn(goal, context, role, budget)
         except asyncio.CancelledError:
             result = SubagentResult(
                 goal=goal,

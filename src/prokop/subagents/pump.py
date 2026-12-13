@@ -75,6 +75,7 @@ async def deliver_pending(
         prompt = format_completion(result)
         turn_result = await run_turn(prompt, list(history))
         _apply_history(history, turn_result)
+        runtime.note_delivered()
         delivered.append(turn_result)
     return delivered
 
@@ -123,5 +124,6 @@ async def deliver_waiting(
         prompt = format_completion(result)
         turn_result = await run_turn(prompt, list(history))
         _apply_history(history, turn_result)
+        runtime.note_delivered()
         delivered.append(turn_result)
     return delivered

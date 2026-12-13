@@ -239,6 +239,9 @@ class ChildSpec:
     config: Optional[SubagentsConfig] = None
     tree: Optional[TreeBudget] = None
     model: Optional[str] = None
+    #: Зарезервированный движком бюджет итераций (``TreeBoundBudget``): ход
+    #: ребёнка тратит его и общий счётчик дерева, а не новый счётчик.
+    iteration_budget: Optional[Any] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "depth", clamp_max_depth(self.depth))

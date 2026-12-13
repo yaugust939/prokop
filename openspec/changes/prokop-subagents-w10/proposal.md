@@ -44,20 +44,27 @@
 
 ## Impact
 
-- **Код:** `src/prokop/subagents/config.py`, `src/prokop/subagents/model.py`,
-  `src/prokop/config.py`; новый тест `src/tests/test_subagents_config.py`.
+- **Код:** `src/prokop/subagents/` — `config.py`, `model.py`, `tree.py`, `child.py`, `engine.py`,
+  `tool.py`, `runtime.py`, `pump.py`, `isolation.py`, `budgets`/экспорты `__init__.py`;
+  `src/prokop/config.py` (секция `subagents`); `src/prokop/tools/toolsets.py` (набор
+  `subagents` и авторитетный флаг); `src/prokop/cli/commands.py` (ход, `chat`, `turn`);
+  `src/prokop/tui/app.py` (цикл сессии). Тесты: `test_subagents_config/tree/child.py`,
+  `test_delegation_wiring.py`, `test_delegation_delivery.py`.
 - **Не трогается:** `loop/turn.py`, `memory/*`, `transport/*`, `tools/registry.py`,
-  `tools/dispatcher.py`, `openspec/specs/**` (спека меняется только дельтой).
+  `tools/dispatcher.py`, `roles.py`, `openspec/specs/**` (спека меняется только дельтой).
 - **Конфигурация профиля:** новая секция `subagents`; существующие файлы профиля читаются без
   изменений — отсутствие секции равно поведению «выключено».
+- **Исполнение:** при `subagents.enabled: true` в схемах хода появляется `delegate` (последним),
+  дети исполняются `run_child`, бюджеты ребёнка и дерева списываются в исполнении (тарифы,
+  итерации, стоимость), сводки доставляются ходами в одном событийном цикле сессии.
 - **Совместимость:** значения по умолчанию сохраняют текущее поведение агента; версия пакета
   не меняется (0.4.0 — W10-9).
 - **Зависимости:** нет новых.
 
 ## Non-Goals
 
-- Подключение инструмента делегирования к циклу хода и реальный транспорт порождения — следующие
-  задачи волны (в этом change только конфигурация, профили ролей и модели данных).
 - Эксперименты B2 (профильные субагенты) и B3 (рои) — отдельные замеры после включения.
 - Изменение спецификации в `openspec/specs/subagents/spec.md` — спека обновляется архивацией change.
 - Бамп версии и релизные документы — W10-9.
+- Мультипровайдерный разбор `child_model` формата `provider/model` и отдельный
+  `response`/`delivered_response` в `--json` — зафиксированы рисками в `design.md`.

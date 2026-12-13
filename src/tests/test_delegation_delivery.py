@@ -330,6 +330,8 @@ def test_turn_delivers_completed_child_as_extra_turn(tmp_path):
     assert result.data["delivered"] == 1
     assert subagents["spawned"] == 1
     assert subagents["statuses"] == {SubagentStatus.DONE.value: 1}
+    assert subagents["delivered"] == 1
+    assert subagents["lost"] == 0
     assert "Субагент" in result.text  # сводка ушла пользовательским сообщением
 
 
@@ -394,4 +396,39 @@ def test_deliver_waiting_times_out_and_keeps_order():
     delivered, prompts, pending = asyncio.run(scenario())
     assert len(delivered) == 1
     assert prompts and prompts[0].startswith("Субагент")
+    assert pending == 0
+
+
+def test_delivery_and_lost_counters():
+    """Доставленное считается, а готовое-недоставленное — в ``lost``."""
+
+    async def scenario():
+        gate = asyncio.Event()
+        gate.set()
+        runtime = make_runtime(gate)
+        token = bind_engine(runtime.engine)
+        try:
+            handler = make_delegation_tool().handler
+            await handler(action="spawn", goal="a")
+            await handler(action="spawn", goal="b")
+            await runtime.wait_children()
+        finally:
+            reset_engine(token)
+        history: list[Any] = []
+
+        async def run_turn(prompt: str, hist: list[Any]) -> Any:
+            return SimpleNamespace(
+                messages=[*hist, Message(role="user", content=prompt)]
+            )
+
+        delivered = await deliver_pending(runtime, run_turn, history, 1)
+        after = runtime.snapshot()
+        await runtime.aclose()
+        return len(delivered), after, runtime.snapshot(), runtime.pending()
+
+    count, after, closed, pending = asyncio.run(scenario())
+    assert count == 1
+    assert after["delivered"] == 1
+    assert after["lost"] == 0
+    assert closed["lost"] == 1  # вторая готовая сводка не потерялась молча
     assert pending == 0

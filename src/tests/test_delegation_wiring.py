@@ -22,7 +22,8 @@ from prokop.config import Config
 from prokop.loop.messages import Message
 from prokop.providers.registry import ProviderRegistry
 from prokop.providers.profile import ProviderProfile
-from prokop.subagents.model import SubagentStatus
+from prokop.subagents.child import build_child_turn
+from prokop.subagents.model import ChildSpec, SubagentStatus
 from prokop.subagents.runtime import USAGE_KEYS, SessionRuntime
 from prokop.subagents.tool import (
     DELEGATION_TOOL_NAME,
@@ -32,6 +33,7 @@ from prokop.subagents.tool import (
     make_delegation_tool,
     reset_engine,
 )
+from prokop.subagents.tree import TREE_EXHAUSTED_MESSAGE
 from prokop.tools.toolsets import DEFAULT_TOOLSETS, build_toolbelt
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
@@ -335,3 +337,181 @@ def test_turn_result_has_no_subagents_block_by_default(tmp_path):
     ctx = make_ctx(tmp_path, Config.from_dict({"model": {"provider": "deepseek", "model": "deepseek-chat"}}))
     result = commands.turn(ctx, "привет")
     assert "subagents" not in result.data["usage"]
+
+
+# --- 5. флаг авторитетен (G4) ----------------------------------------------
+
+
+def test_disabled_flag_wins_over_explicit_toolset():
+    config = Config.from_dict({"toolsets": {"enabled": ["skills", "subagents"]}})
+    _, schemas = build_toolbelt(config)
+    names = [schema["function"]["name"] for schema in schemas]
+    assert DELEGATION_TOOL_NAME not in names
+    assert "skills_list" in names  # остальные наборы не затронуты
+
+
+def test_disabled_flag_wins_over_all_alias():
+    config = Config.from_dict({"toolsets": {"enabled": ["all"]}})
+    _, schemas = build_toolbelt(config)
+    names = [schema["function"]["name"] for schema in schemas]
+    assert DELEGATION_TOOL_NAME not in names
+
+
+# --- 6. бюджеты в исполнении (G4) ------------------------------------------
+
+
+class ToolCallTransport(ModelTransport):
+    """Транспорт, который всегда просит инструмент: ход упирается в бюджет."""
+
+    def __init__(self, profile: ProviderProfile = PROFILE, **_: Any) -> None:
+        super().__init__(profile)
+        self.calls = 0
+
+    async def call(self, config: TransportConfig) -> ModelResponse:
+        self.calls += 1
+        return ModelResponse(
+            tool_calls=[{"id": f"c{self.calls}", "name": "echo", "arguments": {}}]
+        )
+
+
+def test_tree_cost_budget_truncates_child_and_blocks_next_spawn():
+    async def scenario():
+        config = Config.from_dict(
+            {
+                "subagents": {
+                    "enabled": True,
+                    "max_depth": 2,
+                    "tree_cost_budget": 0.001,
+                    "child_iteration_budget": 3,
+                }
+            }
+        )
+        runtime = SessionRuntime(
+            config,
+            profile=PROFILE,
+            parent_model="m",
+            cost_per_1k_in=100.0,
+            cost_per_1k_out=100.0,
+            transport_factory=lambda profile, api_key=None: ScriptedTransport(
+                profile, tokens_in=2000, tokens_out=1000
+            ),
+        )
+        token = bind_engine(runtime.engine)
+        try:
+            handler = make_delegation_tool().handler
+            first = json.loads(await handler(action="spawn", goal="a"))
+            result = await runtime.wait_completion(timeout=5)
+            second = json.loads(await handler(action="spawn", goal="b"))
+        finally:
+            reset_engine(token)
+        return first, result, second, runtime.snapshot(), runtime.tree.snapshot()
+
+    first, result, second, usage, tree = asyncio.run(scenario())
+    assert first["ok"] is True
+    assert result is not None
+    assert result.status == SubagentStatus.TRUNCATED.value
+    assert second == {"ok": False, "error": TREE_EXHAUSTED_MESSAGE}
+    assert tree["cost_used"] > 0
+    assert tree["exhausted"] is True
+    assert usage["statuses"] == {SubagentStatus.TRUNCATED.value: 1}
+
+
+def test_tree_iteration_budget_exhausts_and_blocks_spawn():
+    async def scenario():
+        config = Config.from_dict(
+            {
+                "subagents": {
+                    "enabled": True,
+                    "max_depth": 2,
+                    "tree_iteration_budget": 2,
+                    "child_iteration_budget": 5,
+                }
+            }
+        )
+        runtime = SessionRuntime(
+            config,
+            profile=PROFILE,
+            parent_model="m",
+            transport_factory=ToolCallTransport,
+        )
+        token = bind_engine(runtime.engine)
+        try:
+            handler = make_delegation_tool().handler
+            first = json.loads(await handler(action="spawn", goal="a"))
+            result = await runtime.wait_completion(timeout=5)
+            second = json.loads(await handler(action="spawn", goal="b"))
+        finally:
+            reset_engine(token)
+        return first, result, second, runtime.tree.snapshot()
+
+    first, result, second, tree = asyncio.run(scenario())
+    assert first["ok"] is True
+    assert result is not None
+    assert result.status == SubagentStatus.TRUNCATED.value
+    assert tree["iterations_used"] > 0
+    assert tree["exhausted"] is True
+    assert second == {"ok": False, "error": TREE_EXHAUSTED_MESSAGE}
+
+
+def test_aclose_counts_undelivered_summaries_as_lost():
+    async def scenario():
+        runtime = SessionRuntime(
+            enabled_config(),
+            profile=PROFILE,
+            parent_model="m",
+            transport_factory=transport_factory,
+        )
+        token = bind_engine(runtime.engine)
+        try:
+            handler = make_delegation_tool().handler
+            await handler(action="spawn", goal="a")
+            await handler(action="spawn", goal="b")
+            await runtime.wait_children()
+            before = runtime.pending()
+        finally:
+            reset_engine(token)
+        await runtime.aclose()
+        return before, runtime.snapshot()
+
+    before, usage = asyncio.run(scenario())
+    assert before == 2
+    assert usage["delivered"] == 0
+    assert usage["lost"] == 2  # готовые сводки не теряются молча
+
+
+# --- 7. изоляция памяти на живом ходе (G4) ---------------------------------
+
+
+def test_child_of_live_turn_has_no_memory_tools(tmp_path):
+    config = Config.from_dict(
+        {
+            "model": {"provider": "deepseek", "model": "deepseek-chat"},
+            "memory": {"provider": "file"},
+            "subagents": {"enabled": True, "max_depth": 2},
+        }
+    )
+    ctx = make_ctx(tmp_path, config)
+    registry = ProviderRegistry()
+    registry.discover()
+    profile = registry.get("deepseek")
+
+    result = asyncio.run(
+        commands.run_turn_once(ctx, profile, "k", "deepseek-chat", "привет")
+    )
+    runtime = result.session_runtime
+    assert runtime is not None
+
+    parent_names = [schema["function"]["name"] for schema in runtime.parent_tools]
+    assert any(name.startswith("memory_") for name in parent_names)
+
+    child = build_child_turn(
+        ChildSpec(goal="g", config=config.subagents),
+        profile=profile,
+        parent_tools=runtime.parent_tools,
+        tool_registry=runtime.parent_registry,
+    )
+    child_names = [schema["function"]["name"] for schema in child.tool_schemas]
+    assert not any(name.startswith("memory_") for name in child_names)
+    assert child.tool_registry is not None
+    assert child.tool_registry.get("memory_save") is None
+    assert child.tool_registry.get("memory_search") is None

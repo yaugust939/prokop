@@ -21,7 +21,7 @@ from prokop.config import Config
 from prokop.providers.profile import ProviderProfile
 from prokop.subagents.child import build_child_transport, run_child
 from prokop.subagents.engine import DelegationEngine
-from prokop.subagents.model import ChildSpec, SubagentResult
+from prokop.subagents.model import ChildSpec, SubagentResult, SubagentStatus
 from prokop.subagents.tool import bind_engine, reset_engine
 from prokop.subagents.tree import DelegationTree
 from prokop.tools.registry import ToolRegistry
@@ -37,6 +37,8 @@ USAGE_KEYS = (
     "wall_s",
     "max_depth_reached",
     "statuses",
+    "delivered",
+    "lost",
 )
 
 
@@ -99,6 +101,7 @@ class SessionRuntime:
         )
         self._parent_tools: list[dict[str, Any]] = []
         self._parent_registry: Optional[ToolRegistry] = None
+        self._parent_memory: Optional[Any] = None
         self._tasks: set[asyncio.Task] = set()
         self._spawned = 0
         self._api_calls = 0
@@ -108,6 +111,8 @@ class SessionRuntime:
         self._wall_s = 0.0
         self._max_depth = 0
         self._statuses: dict[str, int] = {}
+        self._delivered = 0
+        self._lost = 0
 
     # --- окружение хода -------------------------------------------------------
 
@@ -116,15 +121,27 @@ class SessionRuntime:
         """Секция конфигурации ``subagents`` этой сессии."""
         return self.config.subagents
 
+    @property
+    def parent_tools(self) -> list[dict[str, Any]]:
+        """Видимые родителю схемы инструментов (снимок)."""
+        return list(self._parent_tools)
+
+    @property
+    def parent_registry(self) -> Optional[ToolRegistry]:
+        """Реестр инструментов родителя, доступный детям."""
+        return self._parent_registry
+
     def set_parent_context(
         self,
         schemas: Optional[list[dict[str, Any]]] = None,
         registry: Optional[ToolRegistry] = None,
+        memory: Optional[Any] = None,
     ) -> None:
-        """Запомнить видимые родителю схемы и реестр для тулсетов детей."""
+        """Запомнить видимые родителю схемы, реестр и память для детей."""
         if schemas is not None:
             self._parent_tools = list(schemas)
         self._parent_registry = registry
+        self._parent_memory = memory
 
     def update_credentials(
         self,
@@ -171,6 +188,10 @@ class SessionRuntime:
                 transport=transport,
                 parent_tools=self._parent_tools,
                 tool_registry=self._parent_registry,
+                parent_memory=self._parent_memory,
+                iteration_budget=getattr(spec, "iteration_budget", None),
+                cost_per_1k_in=self.cost_per_1k_in,
+                cost_per_1k_out=self.cost_per_1k_out,
             )
         finally:
             reset_engine(token)
@@ -190,17 +211,32 @@ class SessionRuntime:
         transport: CountingTransport,
         wall_s: float,
     ) -> None:
-        """Учесть завершённого ребёнка в счётчиках сессии."""
+        """Учесть завершённого ребёнка в счётчиках сессии и бюджете дерева."""
         self._spawned += 1
-        self._api_calls += max(0, int(getattr(result, "api_calls", 0) or 0))
+        api_calls = max(0, int(getattr(result, "api_calls", 0) or 0))
+        self._api_calls += api_calls
         self._tokens_in += transport.tokens_in
         self._tokens_out += transport.tokens_out
-        self._cost += (
+        cost = (
             transport.tokens_in * self.cost_per_1k_in / 1000.0
             + transport.tokens_out * self.cost_per_1k_out / 1000.0
         )
+        self._cost += cost
         self._wall_s += max(0.0, float(wall_s))
         self._max_depth = max(self._max_depth, int(spec.depth))
+        # Бюджет дерева: стоимость списывается всегда; итерации — через
+        # привязанный движком TreeBoundBudget, а на старом пути (пакет/легаси)
+        # отдельным счётчиком, чтобы дерево не осталось без учёта.
+        self.tree.charge(cost)
+        if getattr(spec, "iteration_budget", None) is None:
+            self.tree.consume(iterations=api_calls)
+        if (
+            self.tree.exhausted
+            and result.status == SubagentStatus.DONE.value
+        ):
+            # Ребёнок исчерпал общий бюджет дерева: его результат усечён, а
+            # следующее порождение будет отклонено деревом.
+            result.status = SubagentStatus.TRUNCATED.value
         status = str(getattr(result, "status", "") or "")
         if status:
             self._statuses[status] = self._statuses.get(status, 0) + 1
@@ -219,6 +255,14 @@ class SessionRuntime:
         """Вернуть необработанные сводки в очередь (сохраняя порядок)."""
         for result in results:
             self.engine.completions.put_nowait(result)
+
+    def note_delivered(self, count: int = 1) -> None:
+        """Учесть доставленные ходы-сводки (для ``usage.subagents``)."""
+        self._delivered += max(0, int(count))
+
+    def note_lost(self, count: int = 1) -> None:
+        """Учесть готовые, но недоставленные сводки (не терять молча)."""
+        self._lost += max(0, int(count))
 
     def active_children(self) -> int:
         """Сколько детей ещё исполняется (по реестру движка)."""
@@ -261,6 +305,8 @@ class SessionRuntime:
             "wall_s": self._wall_s,
             "max_depth_reached": self._max_depth,
             "statuses": dict(self._statuses),
+            "delivered": self._delivered,
+            "lost": self._lost,
         }
 
     async def aclose(self) -> None:
@@ -277,4 +323,9 @@ class SessionRuntime:
         # разложить сводки в очередь и снять задачи.
         for _ in range(2):
             await asyncio.sleep(0)
+        # Готовые, но недоставленные сводки не теряются молча: считаем их в
+        # ``usage.subagents.lost``.
+        leftover = self.engine.completions.drain_nowait()
+        if leftover:
+            self.note_lost(len(leftover))
         self._tasks.clear()

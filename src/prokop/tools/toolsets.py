@@ -267,9 +267,11 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
     """Собрать реестр и схемы инструментов по конфигурации профиля.
 
     Наборы берутся из ``toolsets.enabled`` (пусто → ``core``), отключённые
-    вычитаются существующим механизмом. Набор ``subagents`` добавляется в конец
-    только при ``subagents.enabled: true`` — по умолчанию ``delegate`` нет.
-    Схемы возвращаются упорядоченно и только для доступных инструментов. Схемы
+    вычитаются существующим механизмом. Флаг ``subagents.enabled`` авторитетен:
+    включён — набор ``subagents`` добавляется в конец (``delegate`` последний);
+    выключен — набор принудительно вычитается, даже если он указан в
+    ``toolsets.enabled`` или попал через псевдоним ``all``/``*``. Схемы
+    возвращаются упорядоченно и только для доступных инструментов. Схемы
     инструментов памяти добавляет вызывающий: они живут в менеджере памяти, а не
     в реестре.
     """
@@ -283,12 +285,17 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
             "Ошибка конфигурации: наборы %r не найдены; используется core", requested
         )
         enabled = list(DEFAULT_ENABLED)
-    # Делегирование включается флагом ``subagents.enabled`` и добавляется в
-    # конец списка наборов: схема ``delegate`` стабильно последняя.
     subagents = getattr(config, "subagents", None)
-    if bool(getattr(subagents, "enabled", False)) and "subagents" not in enabled:
-        enabled = [*enabled, "subagents"]
+    subagents_enabled = bool(getattr(subagents, "enabled", False))
     disabled = _as_names(config.toolsets.disabled)
+    if subagents_enabled:
+        # Делегирование включается флагом и добавляется последним набором:
+        # схема ``delegate`` стабильно последняя.
+        if "subagents" not in enabled:
+            enabled = [*enabled, "subagents"]
+    elif "subagents" not in disabled:
+        # Флаг снят — набор не должен появиться в схемах ни при каком enabled.
+        disabled = [*disabled, "subagents"]
     schemas = get_tool_definitions(enabled, disabled, registry=reg)
     return reg, schemas
 

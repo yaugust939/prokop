@@ -2,11 +2,12 @@
 
 Ребёнок получает свежий разговор (``history=[]``), свежий транспорт под свою
 модель (или наследует модель родителя), собственный системный промпт из цели и
-контекста, тулсеты родителя за вычетом заблокированных и бюджет из среза
-``child_*``. Память родителя не подключается: ``child_memory = off`` по
-умолчанию, поэтому ``turn.memory is None`` и ``sync_turn`` родителя не
-вызывается. ``run_child`` переводит исход хода в статус субагента:
-провал → ``FAILED``, исчерпанный бюджет без содержательного ответа → ``TRUNCATED``,
+контекста, тулсеты родителя за вычетом заблокированных (память — по префиксу
+``memory_``) и бюджет из среза ``child_*``; итерации идут в общий счётчик
+дерева. Память по умолчанию ``off`` (``turn.memory is None``); ``inherit``
+подключает read-only обёртку, где запись и ``sync_turn`` — no-op. ``run_child``
+переводит исход хода в статус субагента: провал → ``FAILED``, исчерпанный
+бюджет (ребёнка или дерева) без содержательного ответа → ``TRUNCATED``,
 отмена → ``STOPPED``.
 """
 
@@ -19,7 +20,8 @@ from prokop.loop.budgets import Budgets
 from prokop.loop.system_prompt import SystemPromptState, build_tail_part, prompt_hash
 from prokop.loop.turn import DEFAULT_MAX_ITERATIONS, AgentTurn, TurnResult
 from prokop.providers.profile import ProviderProfile
-from prokop.subagents.config import SubagentsConfig
+from prokop.subagents.budget import IterationBudget
+from prokop.subagents.config import CHILD_MEMORY_INHERIT, SubagentsConfig
 from prokop.subagents.isolation import build_child_system_prompt, filter_child_tools
 from prokop.subagents.model import ChildSpec, SubagentResult, SubagentStatus
 from prokop.subagents.tool import delegation_tool_schema
@@ -43,6 +45,133 @@ TRUNCATED_SUMMARY = "работа усечена по бюджету итера�
 #: Текст сводки, если ребёнок остановлен владельцем.
 STOPPED_SUMMARY = "остановлен владельцем"
 
+#: Read-only инструменты памяти, доступные ребёнку в режиме ``inherit``.
+READONLY_MEMORY_TOOL_NAMES = frozenset({"memory_search"})
+
+
+class TreeBudgets(Budgets):
+    """Бюджеты хода ребёнка, итерации которых идут в общий счётчик дерева.
+
+    Итерация разрешена, только если её допускает и личный бюджет ребёнка
+    (``TreeBoundBudget``), и бюджет дерева; каждый вызов модели учитывается
+    движком дерева. Настенный лимит и потолок стоимости — из секции
+    ``subagents``, как у обычного хода.
+    """
+
+    def __init__(
+        self,
+        iteration: Optional[IterationBudget],
+        *,
+        run_budget_seconds: Optional[float] = None,
+        cost_budget: Optional[float] = None,
+    ) -> None:
+        super().__init__(
+            iteration_budget=getattr(iteration, "limit", None),
+            run_budget_seconds=run_budget_seconds,
+            cost_budget=cost_budget,
+        )
+        self._iteration = iteration
+
+    def can_call_model(self) -> bool:
+        if self._iteration is not None and not self._iteration.can_call_model():
+            return False
+        return super().can_call_model()
+
+    def consume_iteration(self) -> None:
+        super().consume_iteration()
+        if self._iteration is not None:
+            self._iteration.consume_iteration()
+
+
+class ReadOnlyMemory:
+    """Память ребёнка в режиме ``inherit``: чтение разрешено, запись — no-op.
+
+    ``prefetch``/``memory_search`` идут в память родителя, ``sync_turn`` и
+    инструменты записи ничего не делают: ребёнок не меняет общую память.
+    """
+
+    def __init__(self, parent: Any) -> None:
+        self._parent = parent
+
+    async def init(self, **kwargs: Any) -> None:
+        return None
+
+    async def prefetch(self, query: str) -> str:
+        return await self._parent.prefetch(query)
+
+    async def queue_prefetch(self, query: str) -> None:
+        return None
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        try:
+            schemas = self._parent.tool_schemas()
+        except Exception:  # noqa: BLE001 — память не отменяет ход
+            return []
+        return [
+            schema
+            for schema in schemas
+            if _schema_name(schema) in READONLY_MEMORY_TOOL_NAMES
+        ]
+
+    async def handle_tool_call(self, name: str, args: dict[str, Any]) -> Optional[str]:
+        if name in READONLY_MEMORY_TOOL_NAMES:
+            return await self._parent.handle_tool_call(name, args)
+        return None
+
+    async def sync_turn(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+    def system_prompt_block(self) -> str:
+        return ""
+
+
+def _schema_name(schema: Any) -> str:
+    if not isinstance(schema, dict):
+        return ""
+    function = schema.get("function")
+    if not isinstance(function, dict):
+        return ""
+    return str(function.get("name") or "")
+
+
+def build_child_memory(spec: ChildSpec, parent_memory: Optional[Any]) -> Optional[Any]:
+    """Память ребёнка по режиму ``child_memory``.
+
+    ``off`` — собственной памяти нет (``None``); ``inherit`` — read-only
+    обёртка над памятью родителя. Без памяти родителя наследовать нечего.
+    """
+    if parent_memory is None:
+        return None
+    config = spec.config or SubagentsConfig()
+    if config.child_memory == CHILD_MEMORY_INHERIT:
+        return ReadOnlyMemory(parent_memory)
+    return None
+
+
+def _visible_schemas(
+    schemas: list[dict[str, Any]],
+    tool_registry: Optional[ToolRegistry],
+    memory: Optional[Any],
+) -> list[dict[str, Any]]:
+    """Оставить только схемы с обработчиком (реестр или память ребёнка).
+
+    Без реестра фильтровать нечем — схемы доверяются вызывающему.
+    """
+    if tool_registry is None:
+        return schemas
+    memory_names = {
+        _schema_name(schema) for schema in (memory.tool_schemas() if memory else [])
+    }
+    visible: list[dict[str, Any]] = []
+    for schema in schemas:
+        name = _schema_name(schema)
+        if tool_registry.get(name) is not None or name in memory_names:
+            visible.append(schema)
+    return visible
+
 
 def build_child_transport(
     profile: ProviderProfile, *, api_key: Optional[str] = None
@@ -61,17 +190,21 @@ def build_child_turn(
     parent_tools: Iterable[dict] = (),
     tool_registry: Optional[ToolRegistry] = None,
     parent_memory: Optional[Any] = None,
+    iteration_budget: Optional[IterationBudget] = None,
+    cost_per_1k_in: float = 0.0,
+    cost_per_1k_out: float = 0.0,
     identity: str = CHILD_IDENTITY,
     platform: str = CHILD_PLATFORM,
 ) -> AgentTurn:
     """Собрать изолированный ход ребёнка по его описанию.
 
     ``transport`` инжектируется в тестах; без него строится свежий транспорт под
-    профиль. ``parent_memory`` принимается для явного контракта изоляции: память
-    родителя к ребёнку не подключается (``child_memory = off``), ``turn.memory``
-    остаётся ``None``.
+    профиль. ``iteration_budget`` — зарезервированный движком ``TreeBoundBudget``:
+    итерации ребёнка идут в общий счётчик дерева. Тарифы ``cost_per_1k_*``
+    включают счёт себестоимости, чтобы ``child_cost_budget`` реально работал.
+    ``parent_memory`` подключается только в режиме ``child_memory = inherit`` и
+    только на чтение; в режиме ``off`` ``turn.memory`` остаётся ``None``.
     """
-    del parent_memory  # изоляция памяти ребёнка: родительская память не подключается
     config = spec.config or SubagentsConfig()
     model = spec.effective_model() or parent_model or "unknown-model"
     provider_name = profile.name
@@ -83,28 +216,44 @@ def build_child_turn(
     tail = build_tail_part(model=model, provider=provider_name, platform=platform_name)
     system_prompt = SystemPromptState(content=prompt, tail_hash=prompt_hash(tail))
 
+    memory = build_child_memory(spec, parent_memory)
     schemas = filter_child_tools(
         list(parent_tools),
         role=spec.role,
         orchestration_enabled=config.orchestration_enabled,
         delegation_tool=delegation_tool_schema(),
     )
+    if memory is not None:
+        schemas = [*schemas, *memory.tool_schemas()]
+    schemas = _visible_schemas(schemas, tool_registry, memory)
     registry: Optional[ToolRegistry] = None
     if tool_registry is not None:
         registry = restrict_registry(tool_registry, schemas)
 
-    budgets = Budgets(
-        iteration_budget=config.child_iteration_budget,
-        run_budget_seconds=config.child_wall_seconds,
-        cost_budget=config.child_cost_budget,
-    )
-    max_iterations = config.child_iteration_budget or DEFAULT_MAX_ITERATIONS
+    if iteration_budget is not None:
+        budgets: Budgets = TreeBudgets(
+            iteration_budget,
+            run_budget_seconds=config.child_wall_seconds,
+            cost_budget=config.child_cost_budget,
+        )
+        max_iterations = (
+            getattr(iteration_budget, "limit", None)
+            or config.child_iteration_budget
+            or DEFAULT_MAX_ITERATIONS
+        )
+    else:
+        budgets = Budgets(
+            iteration_budget=config.child_iteration_budget,
+            run_budget_seconds=config.child_wall_seconds,
+            cost_budget=config.child_cost_budget,
+        )
+        max_iterations = config.child_iteration_budget or DEFAULT_MAX_ITERATIONS
     child_transport = transport or build_child_transport(profile, api_key=api_key)
 
     return AgentTurn(
         transport=child_transport,
         tool_registry=registry,
-        memory=None,
+        memory=memory,
         system_prompt=system_prompt,
         identity=identity,
         model=model,
@@ -114,6 +263,8 @@ def build_child_turn(
         max_iterations=max_iterations,
         budgets=budgets,
         history=[],
+        cost_per_1k_in=cost_per_1k_in,
+        cost_per_1k_out=cost_per_1k_out,
     )
 
 
@@ -123,6 +274,12 @@ def truncate_summary(text: Optional[str], limit: int = SUMMARY_MAX_CHARS) -> str
     if limit <= 0 or len(body) <= limit:
         return body
     return body[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _tree_exhausted(spec: ChildSpec) -> bool:
+    """Исчерпан ли общий бюджет дерева (итерации, время или стоимость)."""
+    tree = spec.tree
+    return bool(tree is not None and getattr(tree, "exhausted", False))
 
 
 def _budget_exhausted(budgets: Budgets, result: TurnResult) -> bool:
@@ -158,13 +315,17 @@ async def run_child(
     parent_tools: Iterable[dict] = (),
     tool_registry: Optional[ToolRegistry] = None,
     parent_memory: Optional[Any] = None,
+    iteration_budget: Optional[IterationBudget] = None,
+    cost_per_1k_in: float = 0.0,
+    cost_per_1k_out: float = 0.0,
     subagent_id: Optional[str] = None,
 ) -> SubagentResult:
     """Выполнить дочерний ход и вернуть самодостаточный результат.
 
-    Провал вызова модели → ``FAILED``; исчерпанный бюджет без содержательного
-    ответа модели → ``TRUNCATED`` с частичной сводкой; отмена → ``STOPPED``.
-    Память родителя не трогается, даже если передана.
+    Провал вызова модели → ``FAILED``; исчерпанный бюджет ребёнка **или
+    дерева** без содержательного ответа → ``TRUNCATED`` с частичной сводкой;
+    отмена → ``STOPPED``. Память родителя читается только при
+    ``child_memory = inherit`` и никогда не пишется.
     """
     turn = build_child_turn(
         spec,
@@ -175,6 +336,9 @@ async def run_child(
         parent_tools=parent_tools,
         tool_registry=tool_registry,
         parent_memory=parent_memory,
+        iteration_budget=iteration_budget,
+        cost_per_1k_in=cost_per_1k_in,
+        cost_per_1k_out=cost_per_1k_out,
     )
 
     try:
@@ -193,7 +357,7 @@ async def run_child(
 
     if result.failed:
         status = SubagentStatus.FAILED.value
-    elif _budget_exhausted(turn.budgets, result):
+    elif _tree_exhausted(spec) or _budget_exhausted(turn.budgets, result):
         status = SubagentStatus.TRUNCATED.value
     else:
         status = SubagentStatus.DONE.value

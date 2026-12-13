@@ -427,7 +427,7 @@ async def run_turn_once(
         if runtime is not None:
             # Схема делегирования — последней: порядок стабилен для кэша.
             schemas = _delegation_last(schemas)
-            runtime.set_parent_context(schemas, registry)
+            runtime.set_parent_context(schemas, registry, memory=manager)
         turn_kwargs: dict[str, Any] = {
             "transport": transport,
             "model": model_name,
