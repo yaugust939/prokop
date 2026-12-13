@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from prokop.config import Config
 from prokop.graph import Graph, fan_out, loop, when
 from prokop.graph import step as make_step
 from prokop.graph.runner import (
@@ -47,15 +48,21 @@ from prokop.graph.runner import (
     plan,
 )
 from prokop.graph.validate import ValidationError
+from prokop.providers.profile import ProviderProfile
 from prokop.runs.state import load as load_turn
 from prokop.security import audit as audit_module
 from prokop.security import policy as policy_module
 from prokop.security.policy import SecurityPolicy
 from prokop.store.sessions import SessionStore
 from prokop.subagents.model import SubagentResult
+from prokop.subagents.runtime import SessionRuntime
 from prokop.subagents.tree import TREE_EXHAUSTED_MESSAGE
+from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
 FIXTURES = Path(__file__).parent / "fixtures" / "graph"
+
+#: Профиль без сети: транспорт подменён в тестах живого runtime.
+LIVE_PROFILE = ProviderProfile(name="fake-live")
 
 
 def load_fixture(name: str) -> Graph:
@@ -569,6 +576,135 @@ def test_step_timeout_fails_the_node():
     assert result.status == RUN_FAILED
     assert "не ответил вовремя" in result.error
     assert len(engine.calls) == 1
+
+
+# --- живой SessionRuntime (без сети): сводка адресуется по subagent_id ------
+
+
+class ScriptedTransport(ModelTransport):
+    """Транспорт ребёнка без сети: один фиксированный ответ и счёт токенов."""
+
+    def __init__(self, profile: ProviderProfile = LIVE_PROFILE, *, content: str = "итог шага"):
+        super().__init__(profile)
+        self.content = content
+        self.calls = 0
+
+    async def call(self, config: TransportConfig) -> ModelResponse:
+        self.calls += 1
+        return ModelResponse(content=self.content, tokens_in=5, tokens_out=2)
+
+
+def live_runtime(*, max_children: int = 3) -> SessionRuntime:
+    """Настоящий SessionRuntime с подменённым транспортом — без сети и ключей."""
+    config = Config.from_dict(
+        {
+            "model": {"provider": "deepseek", "model": "deepseek-chat"},
+            "subagents": {
+                "enabled": True,
+                "max_depth": 2,
+                "max_children": max_children,
+                "child_iteration_budget": 2,
+            },
+        }
+    )
+    return SessionRuntime(
+        config,
+        profile=LIVE_PROFILE,
+        parent_model="deepseek-chat",
+        transport_factory=lambda profile, api_key=None: ScriptedTransport(profile),
+    )
+
+
+async def run_on_runtime(graph: Graph, runtime: Any, timeout: float = 15.0) -> GraphResult:
+    """Прогнать граф на живом runtime с жёстким сроком: зависание = провал теста."""
+    runner = GraphRunner(lambda: runtime)
+    try:
+        return await asyncio.wait_for(runner.run(graph), timeout)
+    finally:
+        await runtime.aclose()
+
+
+def test_graph_finishes_on_live_session_runtime():
+    """Регресс M4: сводка без ``subagent_id`` вешала шаг, теперь движок её адресует."""
+    graph = Graph(
+        "live",
+        [
+            make_step("one", "Собери первое"),
+            make_step("two", "Собери второе", context="Контекст второго шага"),
+            make_step("three", "Собери третье"),
+        ],
+        max_steps=10,
+    )
+    runtime = live_runtime()
+    result = asyncio.run(run_on_runtime(graph, runtime))
+
+    assert result.status == RUN_DONE
+    assert result.steps == 3
+    assert result.node_statuses == {"one": DONE, "two": DONE, "three": DONE}
+    assert [node.summary for node in result.nodes] == ["итог шага"] * 3
+    assert all(node.subagent_id for node in result.nodes), "сводка пришла без subagent_id"
+    assert len({node.subagent_id for node in result.nodes}) == 3
+    assert runtime.snapshot()["spawned"] == 3
+
+
+def test_live_runtime_fan_out_matches_summaries_to_branches():
+    """Ветки не «съедают» сводки друг друга: у каждой свой результат и свой id."""
+    graph = Graph(
+        "live-fan",
+        [
+            fan_out(
+                "split",
+                [
+                    [make_step("a", "Собери A")],
+                    [make_step("b", "Собери B")],
+                    [make_step("c", "Собери C")],
+                ],
+                limit=3,
+            ),
+        ],
+        max_steps=10,
+    )
+    runtime = live_runtime()
+    result = asyncio.run(run_on_runtime(graph, runtime))
+
+    assert result.status == RUN_DONE
+    assert result.steps == 3
+    split = node_of(result, "split")
+    steps = [branch.branches[0] for branch in split.branches]
+    assert [step.id for step in steps] == ["a", "b", "c"]
+    assert all(step.status == DONE for step in steps)
+    assert all(step.subagent_id for step in steps)
+    assert len({step.subagent_id for step in steps}) == 3
+    assert runtime.snapshot()["spawned"] == 3
+
+
+def test_graph_falls_back_to_goal_and_context_when_engine_drops_id():
+    """Страховка раннера: движок не дал id — сводку находим по паре (цель, контекст)."""
+
+    class IdlessEngine(FakeEngine):
+        """Движок старого образца: сводка без ``subagent_id``."""
+
+        async def _finish(self, goal: str, subagent_id: str) -> None:
+            await asyncio.sleep(self.delay)
+            self.active -= 1
+            await self.queue.put(
+                SubagentResult(goal=goal, status="done", summary=f"готово: {goal}")
+            )
+
+    graph = Graph(
+        "fallback",
+        [
+            make_step("one", "Цель первая"),
+            make_step("two", "Цель вторая", context="Контекст второй"),
+        ],
+        max_steps=10,
+    )
+    engine = IdlessEngine()
+    result, _, _ = run_graph(graph, engine=engine)
+
+    assert result.status == RUN_DONE
+    assert [node.summary for node in result.nodes] == ["готово: Цель первая", "готово: Цель вторая"]
+    assert [node.subagent_id for node in result.nodes] == ["sa1", "sa2"]
 
 
 # --- персистенция ---------------------------------------------------------

@@ -281,6 +281,11 @@ class DelegationEngine:
                 error=str(exc),
                 subagent_id=record.id,
             )
+        # Сводку адресуют по идентификатору порождения: без него потребитель
+        # (например, GraphRunner) не отличит свою сводку от чужой и будет ждать
+        # вечно. ``run_child`` идентификатора не знает, поэтому ставим его здесь —
+        # это единственный автор правильного id, и он же вернул его делегатору.
+        result.subagent_id = record.id
         self.registry.remove(record.id)
         return result
 
@@ -299,7 +304,10 @@ def consolidate_batch_results(
     """Свернуть результаты пакета в одно консолидированное сообщение."""
     if not results:
         return SubagentResult(
-            goal=delegation_id, status=SubagentStatus.DONE.value, summary="пустой пакет"
+            goal=delegation_id,
+            status=SubagentStatus.DONE.value,
+            summary="пустой пакет",
+            subagent_id=delegation_id,
         )
     statuses = {r.status for r in results}
     if SubagentStatus.FAILED.value in statuses:
@@ -322,4 +330,5 @@ def consolidate_batch_results(
         api_calls=sum(r.api_calls for r in results),
         model=", ".join(sorted(models)),
         error="; ".join(errors) or None,
+        subagent_id=delegation_id,
     )

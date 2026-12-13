@@ -124,12 +124,18 @@ class _Completions:
     забирает всё, что приходит, и раскладывает по идентификаторам; ожидающие
     просыпаются по событию, а не по таймауту — поэтому параллельные ветки не
     «съедают» сводки друг друга.
+
+    Если движок прислал сводку без идентификатора (старый движок или сторонний
+    runtime), она попадает в список «сирот» и выдаётся ожидающему шагу по паре
+    (цель, контекст): у графа эти значения уникальны для шага. Основной путь —
+    по id, страховка нужна, чтобы прогон не вставал намертво.
     """
 
     def __init__(self, runtime: Any, clock: Callable[[], float]) -> None:
         self._runtime = runtime
         self._clock = clock
         self._items: dict[str, list[Any]] = {}
+        self._orphans: list[Any] = []
         self._event = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._closed = False
@@ -145,15 +151,46 @@ class _Completions:
             if completion is None:
                 continue
             key = str(getattr(completion, "subagent_id", "") or "")
-            self._items.setdefault(key, []).append(completion)
+            if key:
+                self._items.setdefault(key, []).append(completion)
+            else:
+                self._orphans.append(completion)
             self._event.set()
 
-    async def get(self, subagent_id: str, deadline: float | None) -> Any:
+    def _take_orphan(self, goal: str, context: str) -> Any | None:
+        """Сводка без id: ищем по паре (цель, контекст), затем единственную безадресную."""
+        if goal:
+            for index, item in enumerate(self._orphans):
+                if str(getattr(item, "goal", "") or "") != goal:
+                    continue
+                if str(getattr(item, "context", "") or "") != context:
+                    continue
+                return self._orphans.pop(index)
+        if len(self._orphans) == 1:
+            return self._orphans.pop(0)
+        return None
+
+    async def get(
+        self,
+        subagent_id: str,
+        deadline: float | None,
+        *,
+        goal: str = "",
+        context: str = "",
+    ) -> Any:
         """Дождаться сводки ребёнка; ``None`` — истёк срок или прогон закрыт."""
         while True:
             bucket = self._items.get(subagent_id)
             if bucket:
                 return bucket.pop(0)
+            orphan = self._take_orphan(goal, context)
+            if orphan is not None:
+                # Адресуем найденную сводку ожидаемому id: снимок и логи сходятся.
+                try:
+                    orphan.subagent_id = subagent_id
+                except AttributeError:  # чужой неизменяемый объект — id остаётся его
+                    log.debug("сводка без subagent_id: объект не изменяем")
+                return orphan
             if self._closed:
                 return None
             timeout = None if deadline is None else max(0.0, deadline - self._clock())
@@ -602,7 +639,7 @@ class GraphRunner:
         if not subagent_id:
             return self._failed(node, "движок не вернул subagent_id")
 
-        completion = await self._await_subagent(runtime, subagent_id, node)
+        completion = await self._await_subagent(runtime, subagent_id, node, context)
         if completion is None:
             return self._failed(node, f"субагент {subagent_id} не ответил вовремя")
 
@@ -618,11 +655,22 @@ class GraphRunner:
             subagent_id=subagent_id,
         )
 
-    async def _await_subagent(self, runtime: Any, subagent_id: str, node: NodeOp) -> Any:
-        """Дождаться сводки конкретного ребёнка (насос — общий на прогон)."""
+    async def _await_subagent(
+        self, runtime: Any, subagent_id: str, node: NodeOp, context: str = ""
+    ) -> Any:
+        """Дождаться сводки конкретного ребёнка (насос — общий на прогон).
+
+        ``goal``/``context`` нужны только для страховки: если движок прислал
+        сводку без ``subagent_id``, насос найдёт её по паре (цель, контекст).
+        """
         timeout = getattr(node, "timeout", None)
         deadline = None if timeout is None else self.clock() + float(timeout)
-        return await self._completion_box(runtime).get(subagent_id, deadline)
+        return await self._completion_box(runtime).get(
+            subagent_id,
+            deadline,
+            goal=str(getattr(node, "goal", "") or ""),
+            context=context,
+        )
 
     def _completion_box(self, runtime: Any) -> _Completions:
         """Насос сводок для текущего runtime (создаётся лениво)."""

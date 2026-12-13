@@ -287,3 +287,32 @@ cd src; python -m pytest tests -q
 exit 0 и «Просрочек: 54» = пересчёт; legal `--write` — exit 3, `status=paused`, `gate_id`;
 тесты — 7 passed и 1565 passed. Продолжение записи: `prokop gates answer <gate_id>` (человек),
 затем `run.py --graph legal-deadlines --write --resume <run_id>`.
+
+---
+
+## Дополнение: дефект адресации сводок закрыт
+
+Пункт 4.1 выше («CLI `graph run|resume` висит на первом шаге») больше не действует.
+
+- **Причина:** `DelegationEngine._run_child` ставил `subagent_id` только в ветках
+  остановки и ошибки; успешная сводка приходила с `subagent_id=None`, а `GraphRunner`
+  адресует сводки по этому id — шаг ждал «свою» вечно.
+- **Движок:** `_run_child` теперь всегда ставит `result.subagent_id = record.id`
+  (единственный автор правильного id — тот же, кто вернул его делегатору);
+  свёртка пакета адресуется по `delegation_id`.
+- **Раннер:** основной путь — по id; страховка — сводка без id ищется по паре
+  (цель, контекст), затем по единственной безадресной. Зависания больше нет даже
+  со сторонним движком без id.
+- **Тесты:** `test_graph_finishes_on_live_session_runtime` (3 шага, живой
+  `SessionRuntime` с подменённым транспортом, жёсткий срок 15 с),
+  `test_live_runtime_fan_out_matches_summaries_to_branches` (3 ветки не путают сводки),
+  `test_graph_falls_back_to_goal_and_context_when_engine_drops_id`,
+  `test_engine_sets_subagent_id_on_successful_summary`,
+  `test_consolidated_batch_is_addressable_by_delegation_id`.
+- **Живьём:** `prokop --json graph run graphs/legal-deadlines.py` (без адаптера)
+  → exit 0, `status=done`, `steps=3`, у каждого узла свой `subagent_id` (14,5 с).
+  Прогон роя через `run.py --graph sweep-domains` → exit 0, `spawned=13`, `peak=3`,
+  `depth=1`, `fingerprint_changed=0`, и в `evidence.json`
+  `completion_ids_synthesized: 0` — адаптер `IdRoutingRuntime` больше не работает,
+  остаётся страховкой.
+- Полный прогон: **1570 passed, 1 skipped, 0 failed**; `openspec validate --all --strict` — 25 passed.

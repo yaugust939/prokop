@@ -290,6 +290,41 @@ def test_engine_single_delegate_returns_self_contained_result():
     assert result.status == SubagentStatus.DONE.value
 
 
+def test_engine_sets_subagent_id_on_successful_summary():
+    """Регресс M4: успешная сводка обязана быть адресуемой по ``subagent_id``.
+
+    Иначе потребитель (``GraphRunner``) не отличит свою сводку от чужой и будет
+    ждать её вечно: движок выдаёт id при порождении, но раньше не переносил его
+    в результат успешного ребёнка.
+    """
+
+    async def spawn(goal, context, role):
+        return SubagentResult(goal=goal, context=context, role=role, summary="готово")
+
+    async def scenario():
+        engine = DelegationEngine(spawn_fn=spawn)
+        receipt = await engine.delegate(goal="адресуй меня", context="c", role="leaf")
+        result = await engine.completions.next_completion()
+        return receipt["subagent_ids"][0], result
+
+    expected_id, result = asyncio.run(scenario())
+    assert expected_id
+    assert result.status == SubagentStatus.DONE.value
+    assert result.subagent_id == expected_id
+
+
+def test_consolidated_batch_is_addressable_by_delegation_id():
+    """Свёртка пакета адресуется по ``delegation_id`` — как её и ждёт вызывающий."""
+    children = [
+        SubagentResult(goal="a", summary="r:a", subagent_id="sa1"),
+        SubagentResult(goal="b", summary="r:b", subagent_id="sa2"),
+    ]
+    result = consolidate_batch_results("dlg-1", children)
+    assert result.subagent_id == "dlg-1"
+    assert "[sa1]" in result.summary and "[sa2]" in result.summary
+    assert consolidate_batch_results("dlg-2", []).subagent_id == "dlg-2"
+
+
 def test_engine_batch_runs_in_parallel_and_consolidates():
     async def scenario():
         gate = asyncio.Event()
