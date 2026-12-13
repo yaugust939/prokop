@@ -49,6 +49,8 @@ def test_defaults_keep_current_behaviour():
     assert config.tree_cost_budget is None
     assert config.tree_max_children is None
     assert config.delivery_max_turns == 3
+    assert config.verify == "off"
+    assert config.verify_model is None
 
 
 # --- 2. глубина: границы 1..5 и двойная проверка ----------------------------
@@ -138,6 +140,40 @@ def test_budgets_ignore_non_positive_values():
     assert config.tree_cost_budget is None
 
 
+# --- 3a. верификация сводки --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("reviewer", "reviewer"),
+        ("REVIEWER", "reviewer"),
+        (" Self ", "self"),
+        ("off", "off"),
+        ("OFF", "off"),
+        ("bogus", "off"),
+        ("", "off"),
+        (None, "off"),
+        (5, "off"),
+        (True, "off"),
+    ],
+)
+def test_verify_mode_normalized(raw, expected):
+    assert SubagentsConfig(verify=raw).verify == expected
+
+
+def test_verify_mode_from_dict_and_garbage():
+    assert SubagentsConfig.from_dict({"verify": "REVIEWER"}).verify == "reviewer"
+    assert SubagentsConfig.from_dict({"verify": "мусор"}).verify == "off"
+    assert SubagentsConfig.from_dict({}).verify == "off"
+
+
+def test_verify_model_empty_is_none():
+    assert SubagentsConfig(verify_model="").verify_model is None
+    assert SubagentsConfig(verify_model="prov/reviewer").verify_model == "prov/reviewer"
+    assert SubagentsConfig(verify_model=42).verify_model == "42"
+
+
 # --- 4. разбор секции --------------------------------------------------------
 
 
@@ -158,6 +194,8 @@ def test_from_dict_parses_full_section():
             "tree_cost_budget": 10,
             "tree_max_children": 12,
             "delivery_max_turns": 2,
+            "verify": "Reviewer",
+            "verify_model": "prov/checker",
             "unknown_key": "ignored",
         }
     )
@@ -175,6 +213,8 @@ def test_from_dict_parses_full_section():
     assert config.tree_cost_budget == 10.0
     assert config.tree_max_children == 12
     assert config.delivery_max_turns == 2
+    assert config.verify == "reviewer"
+    assert config.verify_model == "prov/checker"
 
 
 @pytest.mark.parametrize("raw", [None, [], "nope", 42])
@@ -200,6 +240,15 @@ def test_config_has_subagents_section_by_default():
     assert "subagents" in data
     assert data["subagents"]["enabled"] is False
     assert data["subagents"]["max_depth"] == 1
+    assert data["subagents"]["verify"] == "off"
+    assert data["subagents"]["verify_model"] is None
+
+
+def test_verify_keys_always_present_in_to_dict():
+    for config in (SubagentsConfig(), SubagentsConfig(verify="reviewer")):
+        data = config.to_dict()
+        assert "verify" in data
+        assert "verify_model" in data
 
 
 def test_config_parses_subagents_from_dict():
@@ -244,6 +293,18 @@ def test_config_subagents_roundtrip_through_yaml(home):
     assert loaded.subagents.max_depth == 4
     assert loaded.subagents.child_model == "prov/model"
     assert loaded.subagents.tree_wall_seconds == 120.0
+    assert loaded.subagents.verify == "off"
+
+
+def test_config_verify_roundtrip():
+    config = Config()
+    config.subagents = SubagentsConfig(
+        enabled=True, verify="Reviewer", verify_model="prov/checker"
+    )
+    again = Config.from_dict(config.to_dict())
+    assert again.subagents.verify == "reviewer"
+    assert again.subagents.verify_model == "prov/checker"
+    assert again.subagents == config.subagents
 
 
 # --- 6. профили ролей --------------------------------------------------------

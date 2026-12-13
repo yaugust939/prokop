@@ -8,7 +8,8 @@
 от корня); ``None`` означает «без ограничения».
 
 Модель ребёнка по умолчанию наследуется от родителя (``child_model = None``),
-память ребёнка по умолчанию собственная (``child_memory = "off"``).
+память ребёнка по умолчанию собственная (``child_memory = "off"``). Верификация
+сводки по умолчанию выключена (``verify = "off"``): поведение 0.7.0 не меняется.
 """
 
 from __future__ import annotations
@@ -188,6 +189,10 @@ class SubagentsConfig:
     tree_max_children: Optional[int] = None
     #: Предел ходов родителя на доставку одной сводки.
     delivery_max_turns: int = 3
+    #: Верификация сводки: ``off`` (поведение 0.7.0), ``self`` или ``reviewer``.
+    verify: str = "off"
+    #: Модель проверяющего; ``None`` — модель проверяемого ребёнка/родителя.
+    verify_model: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.enabled = _as_bool(self.enabled)
@@ -207,6 +212,14 @@ class SubagentsConfig:
         self.tree_cost_budget = _optional_positive_float(self.tree_cost_budget)
         self.tree_max_children = _optional_positive_int(self.tree_max_children)
         self.delivery_max_turns = _int_floor(3, self.delivery_max_turns)
+        # Локальный импорт: verify зависит от model, а model — от config.
+        from prokop.subagents.verify import normalize_verify_mode
+
+        self.verify = normalize_verify_mode(self.verify)
+        verify_model = self.verify_model
+        self.verify_model = (
+            str(verify_model) if verify_model not in (None, "") else None
+        )
 
     # --- бюджеты --------------------------------------------------------------
 
@@ -248,4 +261,6 @@ class SubagentsConfig:
             tree_cost_budget=data.get("tree_cost_budget"),
             tree_max_children=data.get("tree_max_children"),
             delivery_max_turns=data.get("delivery_max_turns", 3),
+            verify=data.get("verify", "off"),
+            verify_model=data.get("verify_model"),
         )
