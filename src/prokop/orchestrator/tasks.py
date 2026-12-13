@@ -70,6 +70,7 @@ FIELDS: tuple[str, ...] = (
     "started_at",
     "finished_at",
     "log_path",
+    "note",
 )
 
 #: Поля, которые можно менять через ``update`` (``task_id`` — ключ, не поле).
@@ -107,6 +108,8 @@ class Task:
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     log_path: Optional[str] = None
+    #: Пометка исхода (например ``orphan_killed`` от sweeper) — для диагностики.
+    note: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -169,6 +172,24 @@ def locked(path: Optional[Path] = None, timeout: float = LOCK_TIMEOUT_SECONDS) -
         yield
     finally:
         lock.release()
+
+
+@contextmanager
+def transaction(
+    path: Optional[Path] = None, timeout: float = LOCK_TIMEOUT_SECONDS
+) -> Iterator[builtins.list[Task]]:
+    """Открыть реестр на изменение: блокировка → ``_load`` → тело → ``_save``.
+
+    Очереди (``prokop.orchestrator.queue``) нужно решать «кого запускать» по
+    всем задачам сразу (семафор параллельности, сериализация по проекту),
+    поэтому читать, выбирать и записывать надо под одной блокировкой. Тело
+    меняет переданный список на месте; исключение внутри тела отменяет запись.
+    """
+    registry = Path(path) if path else tasks_path()
+    with locked(registry, timeout=timeout):
+        tasks = _load(registry, strict=True)
+        yield tasks
+        _save(registry, tasks)
 
 
 def _quarantine(path: Path) -> Optional[Path]:
@@ -420,9 +441,18 @@ def mark_done(
     return update(task_id, path=path, **changes)
 
 
-def mark_blocked(task_id: str, *, path: Optional[Path] = None) -> Optional[Task]:
-    """Пометить задачу заблокированной (таймаут, ошибка, нет бинаря)."""
-    return update(task_id, path=path, status=STATUS_BLOCKED, finished_at=_now())
+def mark_blocked(
+    task_id: str, *, note: Optional[str] = None, path: Optional[Path] = None
+) -> Optional[Task]:
+    """Пометить задачу заблокированной (таймаут, ошибка, нет бинаря).
+
+    ``note`` — короткая пометка исхода для диагностики (например
+    ``orphan_killed`` от sweeper); в статус не влияет.
+    """
+    changes: dict[str, Any] = {"status": STATUS_BLOCKED, "finished_at": _now()}
+    if note is not None:
+        changes["note"] = note
+    return update(task_id, path=path, **changes)
 
 
 __all__ = [
@@ -454,5 +484,6 @@ __all__ = [
     "take_next",
     "tasks_dir",
     "tasks_path",
+    "transaction",
     "update",
 ]

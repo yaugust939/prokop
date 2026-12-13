@@ -31,6 +31,13 @@
 
 Пункты 2.1–2.6 остаются открытыми: сканирование `D:\OBS_*`/`D:\opencode`, MCP-инструменты (`prokop_orchestrate_list`, `prokop_registry_refresh`), выбор проекта в `prokop_orchestrate`/`/dispatch` и smoke-тест этапа 2 — следующие шаги.
 
+## W9c (0.3.1, часть) — очередь и sweeper — выполнено
+
+- [x] W9-15 `queue.py` поверх `tasks.json` (отдельного `queue.json` нет — вторая точка правды не нужна): семафор `PROKOP_ORCH_MAX_PARALLEL` (по умолчанию 2, потолок 3), не больше одной `running`-задачи на проект, `enqueue/take/complete`, выбор и запись под одной блокировкой (`tasks.transaction`) — факт: 3 задачи при лимите 2 → 2 `running` + 1 `queued`; два проекта идут параллельно, два таска одного проекта — последовательно; 4 диспетчера одновременно берут ровно 3 задачи без дублей.
+- [x] W9-16 `sweeper.py`: `Get-CimInstance Win32_Process` (Windows) / `ps` (POSIX), без `psutil`; кандидат — `opencode run`, чей pid записан в `tasks.json` (задача уже закрыта либо `running` дольше порога: `--min-age`/`PROKOP_ORCH_ORPHAN_AGE`, по умолчанию 1 ч); kill дерева (`taskkill /T /F` / `killpg` — общий `collect._kill_process_tree`), задача → `blocked` + `note: orphan_killed`, событие `sweeper.orphan_killed` в NDJSON-лог; процессы вне `tasks.json` не трогаются; CLI `python -m prokop.orchestrator.sweeper [--dry-run]` → «кандидатов: N», exit 0 (2 — сканер недоступен).
+- [x] W9-17 Тесты: `Barrier` (3 задачи при лимите 2 → 2 одновременно, третий ждёт), сериализация по проекту, конкурентный `take` без дублей, фейковые сканер/убийца (реальные процессы не трогаются), идемпотентность sweep, `--dry-run` не убивает и не меняет статусы, разбор вывода `Get-CimInstance`/`ps`, узкое опознание `opencode run` (десктоп/`serve`/`daemon` не путаются).
+- Расхождение с пунктом 3.3 плана: очередь живёт в `tasks.json`, а не в отдельном `queue.json` — второй файл дал бы две точки правды и гонку с реестром. Пункты 3.3/3.4 в нумерованном плане оставлены открытыми до интеграции с планировщиком (delivery-target `opencode`).
+
 ## 2. Реестр и маршрутизация — 0.3.1
 
 - [ ] 2.1 Реализовать `registry.py`: чтение `opencode.db` (фактическая схема 1.19.6: `project`, `project_directory`, `session`, `session_v2`, `session_message`, `session_part`; таблицы `session_input` нет) только на чтение с graceful degrade; снимок `~/.prokop/registry.json` (projects/sessions/tasks); атомарная перезапись (tmp + `os.replace`)
