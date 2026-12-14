@@ -66,7 +66,18 @@
 > (`backends.type: ssh`), системный клиент `ssh`, `remote_workdir` с
 > POSIX-цитированием, коды `255` по категориям, `doctor` без сети. Gateway RU
 > (0.10.0) и model router (0.11.0) тоже закрыты — бэкенды `local`/`docker`/`ssh`
-> закрыты; в очереди остались Task Engine и голосовые пакеты, веха M5 не начата.
+> закрыты; веха M5 не начата.
+>
+> **Примечание (2026-12-14, релиз 0.13.0):** **голосовой контур** сделан в ядре
+> — opt-in секция `voice` (`enabled: false`, `language="ru"`, loopback по
+> умолчанию + `allow_remote`), STT/TTS `http` OpenAI-совместимый
+> (`/audio/transcriptions` multipart, `/audio/speech` JSON) и `command` (argv
+> без shell, `{input}`/`{language}`/`{output}`, stdin UTF-8, allowlist env,
+> `kill_tree`), `VoiceService`/`VoiceIngest`, входящий голос Telegram →
+> транскрипт в ход (ошибка → ответ + `voice_failures`), CLI
+> `voice transcribe|say`, чек `voice` в `doctor` без сети. В очереди остался
+> Task Engine; ответ голосом в мессенджерах, MAX/VK аудио, микрофон и
+> wake-word — вне 0.13.0.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

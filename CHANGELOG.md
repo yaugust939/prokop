@@ -7,6 +7,115 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
+### Добавлено
+
+- **Голосовой контур (opt-in, 0.13.0).** Секция `voice` профиля выключена по
+  умолчанию (`voice.enabled: false`); строгий разбор (`корень` `url` без `/`,
+  неизвестный ключ любого уровня — `ConfigError`, `engine` ∈ `{http, command}`,
+  `enabled: true` требует `stt`/`tts`, `token_env` — только имя переменной,
+  умолчания `language="ru"`, `max_bytes=20971520`, `stt.timeout=60`,
+  `tts.timeout=30`, `tts.format="wav"`).
+- **STT/TTS `http` — OpenAI-совместимый.** STT: `POST {url}/audio/transcriptions`
+  (`multipart/form-data`: `file` с MIME по расширению, `language`,
+  `response_format=json`, опционально `model`), ответ JSON `{"text": ...}` или
+  `text/plain`. TTS: `POST {url}/audio/speech` (JSON `{"input", "response_format"}`
+  + опционально `model`/`voice`), ответ — байты аудио (`audio/*`,
+  `application/ogg`, `application/octet-stream` или пустой тип; иной тип —
+  `engine`). Токен — только из `token_env` заголовком `Authorization: Bearer`,
+  в конфиг/логи/ошибки не попадает.
+- **STT/TTS `command` — argv без shell.** Список аргументов (`subprocess.Popen`,
+  `shell=False`), плейсхолдеры `{input}`/`{language}`/`{output}` по элементу
+  argv, для STT без `{input}` путь дописывается последним; TTS получает текст
+  на **stdin** в UTF-8, результат — файл `{output}` (не пустой и ≤ 50 MiB);
+  временные файлы удаляются в `finally`; таймаут убивает дерево процессов
+  (`kill_tree`) в категорию `timeout`; окружение — allowlist `engine_env`
+  (`PATH`, `SystemRoot`, `COMSPEC`, `TEMP`, `TMP`, `HOME`, `USERPROFILE`,
+  `LANG`, `LC_ALL`, `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`).
+- **Сетевые ограничения голоса.** Loopback по умолчанию (`localhost`,
+  `127.0.0.0/8`, `::1`); внешний URL запрещён разбором, пока явно не задано
+  `voice.allow_remote: true`; зашитых облачных URL и новых зависимостей нет.
+- **Ошибки голоса и лимиты.** `VoiceErrorCategory`: `timeout`, `network`,
+  `invalid`, `auth`, `engine`, `unsupported`; `retryable` только для
+  `timeout`/`network`; `VoiceService` проверяет размер по `stat` до чтения,
+  расширения `AUDIO_EXTENSIONS`, пустоту, длину текста ≤ 10000 символов,
+  атомарно пишет результат (`temp` + `paths.replace_file`).
+- **Шов входящего голоса в гейтвее.** `FetchedAttachment` и необязательный
+  `PlatformAdapter.fetch_attachment(...) -> None`; Telegram-адаптер скачивает
+  вложение через `getFile` + `/file/bot<token>/<file_path>` с лимитом 20 MiB
+  (сбои → `None` + предупреждение без токена); `GatewayRuntime(...,
+  voice_ingest=None)` для `MessageType.AUDIO` с вложениями подменяет текст
+  события транскриптом (подпись сохраняется перед ним), при сбое распознавания
+  отвечает «Не удалось распознать голосовое сообщение.», увеличивает
+  `voice_failures` и не запускает ход; без `voice_ingest` поведение 0.12.0
+  байт-в-байт. MAX/VK загрузку аудио не поддерживают (`unsupported`).
+- **CLI `prokop voice transcribe|say`.** `voice transcribe <audio> [--json]`
+  (`{"text", "language", "file"}`) и `voice say <текст> --out <файл> [--json]`
+  (`{"path", "format", "bytes"}`); `--out` обязателен. Коды: `1` — выключен,
+  не настроен, аргументы, `ConfigError`, `VoiceError(invalid)`; `2` —
+  `timeout`, `network`, `auth`, `engine`, `unsupported`.
+- **`doctor`: чек `voice` без сети и без запуска движков.** Выключен —
+  `OK voice: выключен (voice.enabled: false)`; включён — перечень
+  `STT/TTS: engine (url|бинарь, язык/формат)`; для `command` проверяется
+  наличие бинаря в `PATH`, для `http` — только разобранный URL/loopback/
+  `allow_remote`; битая секция — предупреждение с кодом `0`.
+- **Проводка гейтвея.** `_build_gateway_runtime` строго разбирает `voice`;
+  при `voice.enabled` и настроенном `stt` передаёт
+  `voice_ingest=VoiceIngest(service)`, иначе `None`; ошибка разбора —
+  `ConfigError` (код `1`).
+- **OpenSpec change `prokop-voice`**: новая capability `voice`, дельты `cli`
+  и `gateway` (строгий конфиг, протоколы, ошибки, сервис, ingest, шов гейтвея,
+  CLI и `doctor`).
+
+### Изменено
+
+- Версия пакета — 0.13.0 (`pyproject.toml`, `prokop.__version__`).
+- `config.py`: поле `Config.voice: dict[str, Any]` и `_parse_voice`
+  (не-словарь → `ConfigError`); разбор — в `prokop.voice.config`.
+- `gateway/adapters.py`, `gateway/telegram.py`, `gateway/runtime.py` — шов
+  `fetch_attachment`/`voice_ingest` (аддитивно, без изменения поведения без
+  `voice_ingest`); `cli/main.py`, `cli/commands.py` — подкоманда `voice`, чек
+  `voice` в `doctor`, проводка `voice_ingest` в `_build_gateway_runtime`.
+- `docs/GUIDE.md` — раздел «Голос (STT/TTS, opt-in)»; обновлены
+  `docs/EVOLUTION.md`, `docs/PRODUCT_SPEC.md`, `docs/ROADMAP.md`,
+  `docs/PARITY.md`, `BACKLOG.md`, `README.md`, `docs/FAQ.md`.
+
+### Тесты
+
+- Полный прогон: **2563 passed, 3 skipped, 0 failed** (собрано 2566) на
+  Windows; было 2408 passed, 3 skipped в 0.12.0 (+155 тестов). Новые наборы:
+  `test_voice_config` (38: правила секции, `ConfigError`, loopback,
+  `allow_remote`, command-строка, `{output}`, `token_env`), `test_gateway_voice`
+  (шов гейтвея и Telegram `fetch_attachment` через `MockTransport`, токен не в
+  логах), `test_voice_engines` (43: multipart/JSON OpenAI-протокола, статусы
+  401/400/408/429/5xx, таймаут/сеть/битый JSON; command: инъекции argv, env
+  allowlist, таймаут <5 с, RU round-trip), `test_voice_service` (21: лимиты
+  `stat`, расширения, атомарная запись, коды), `test_voice_ingest` (8: вложение,
+  подпись, `unsupported`), `test_cli_voice` (коды 1/2, JSON, 4 ветки `doctor`),
+  `test_gateway_voice_wiring` (9: `voice_ingest`/`None`, битый `voice` → код 1).
+  Тесты без сети: `MockTransport`, временные python-скрипты, фейковые движки и
+  `voice_service_factory`.
+
+### Известные ограничения
+
+- Голос в мессенджерах — только **входящий Telegram**: `getFile` + скачивание
+  аудио и транскрипт в ход.
+- MAX и VK аудио не загружают: `fetch_attachment` возвращает `None`, категория
+  `unsupported` (рантайм отвечает «Не удалось распознать голосовое сообщение.»
+  и считает `voice_failures`).
+- Ответ голосом в мессенджерах (синтез и отправка voice/audio в чат) — нет.
+- Без `voice.enabled: true` голос выключен: движки не собираются и сеть не
+  трогается.
+- Движки не устанавливаются: `http` ждёт локальный OpenAI-совместимый сервер,
+  `command` — установленный пользователем CLI/скрипт.
+- Облачные URL — только явно (`voice.allow_remote: true`) и только `http|https`.
+- Голос в `prokop turn`/`chat`/TUI (микрофон, live-ввод) — нет.
+- Живые движки в CI не проверяются (только `MockTransport` и временные
+  скрипты).
+- Command-движок синхронный в async-контексте: `Popen.communicate(timeout)`
+  блокирует event loop на время команды.
+
 ## [0.12.0] - 2026-12-14
 
 ### Добавлено

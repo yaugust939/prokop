@@ -438,6 +438,8 @@ subagents:
 | `prokop models list [--json]` | каталог моделей и маршрутов секции `router` (локальная) |
 | `prokop models route "<промпт>" [--tools] [--vision] [--subagent] [--tokens N] [--json]` | решение роутера без сети и ключа: `task_kind`, `model`, `provider`, `reason`, `chain` |
 | `prokop usage [--json]` | дневной расход стоимости из ledger `<профиль>/usage/cost.json` (локальная) |
+| `prokop voice transcribe <audio> [--json]` | распознать аудиофайл в текст (нужен `voice.enabled: true` и `voice.stt`) |
+| `prokop voice say <текст> --out <файл> [--json]` | синтезировать текст в файл (нужен `voice.enabled: true` и `voice.tts`) |
 | `prokop cron list` | задания планировщика |
 | `prokop cron add --name N --schedule S [--prompt P \| --script X] [--no-agent]` | создать задание |
 | `prokop cron tick` | исполнить наступившие задания (один тик) |
@@ -760,6 +762,114 @@ KillSignal=SIGTERM
 TimeoutStopSec=60
 ```
 
+### Голос (STT/TTS, opt-in)
+
+Голосовой контур выключен по умолчанию (`voice.enabled: false`). Включается
+только явной секцией `voice`; движки не устанавливаются и облачные адреса не
+зашиты. В 0.13.0 поддерживается локальный/совместимый HTTP (OpenAI-протокол)
+и запуск команды по argv без shell.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+voice:
+  enabled: true
+  language: ru                 # язык по умолчанию (RU-приоритет)
+  max_bytes: 20971520          # лимит входящего аудио, 20 MiB
+  allow_remote: false          # внешние URL запрещены, пока не true
+  stt:
+    engine: http               # http | command
+    url: http://127.0.0.1:8000/v1   # корень API; путь /audio/transcriptions дописывается
+    token_env: PROKOP_STT_TOKEN     # опционально; только имя переменной окружения
+    timeout: 60
+    language: ru               # опционально; перекрывает voice.language
+    model: whisper-1           # опционально: whisper.cpp / faster-whisper-server
+  tts:
+    engine: command            # пример: Silero/piper-обёртка, текст идёт на stdin
+    command: ["python", "/opt/silero_tts.py", "--lang", "{language}", "--out", "{output}"]
+    timeout: 30
+    format: wav
+```
+
+Пример command-STT через `whisper-cli` (whisper.cpp):
+
+```yaml
+voice:
+  enabled: true
+  stt:
+    engine: command
+    command: ["whisper-cli", "-m", "/models/ggml-base.bin", "-l", "{language}", "-nt", "-f", "{input}"]
+```
+
+Правила разбора строгие: неизвестный ключ любого уровня, `engine` вне
+`http|command`, `enabled: true` без `stt`/`tts`, строка вместо argv-списка,
+`url`/`token_env` у `command`, отсутствие `{output}` у command-TTS,
+не-loopback `url` без `allow_remote: true`, `token_env` не имя переменной —
+`ConfigError` (код 1). Для `command` `{input}` необязателен: без него путь к
+временному файлу дописывается последним аргументом; `{language}` и `{output}`
+подставляются в элементы argv, TTS-текст уходит на stdin в UTF-8. Дочерний
+процесс получает только allowlist окружения (`PATH`, `SystemRoot`, `COMSPEC`,
+`TEMP`, `TMP`, `HOME`, `USERPROFILE`, `LANG`, `LC_ALL`, `PYTHONUTF8=1`,
+`PYTHONIOENCODING=utf-8`) — секреты родителя в него не попадают.
+
+**HTTP-протокол (OpenAI-совместимый):**
+
+- STT: `POST {url}/audio/transcriptions`, `multipart/form-data` — поле `file`
+  (`filename`, байты, MIME по расширению: `.wav`→`audio/wav`,
+  `.ogg/.oga/.opus`→`audio/ogg`, `.mp3`→`audio/mpeg`, `.m4a`→`audio/mp4`,
+  `.flac`→`audio/flac`, иначе `application/octet-stream`), поля `language`,
+  `response_format=json`, `model` (если задан); при `token_env` —
+  `Authorization: Bearer <значение из окружения>`. Ответ: JSON
+  `{"text": "..."}` (fallback — `text/plain`).
+- TTS: `POST {url}/audio/speech`, `Content-Type: application/json`:
+  `{"input": "...", "response_format": "wav"}` + `model`/`voice` (если заданы);
+  ответ — байты аудио (`audio/*`, `application/ogg`,
+  `application/octet-stream` или пустой тип; иной `content-type` — ошибка
+  `engine`).
+- Ошибки: `httpx.TimeoutException` → `timeout`, прочие `httpx.HTTPError` →
+  `network`, `401/403` → `auth`, `400/404/413/415/422` → `invalid`, `408` →
+  `timeout`, `429`/`5xx`/прочие не-2xx → `engine`; битый JSON/нет `text` →
+  `engine`. Повторяются только `timeout`/`network`.
+- URL трактуется как корень без завершающего `/` (`rstrip("/")`); по
+  умолчанию разрешён только loopback (`localhost`, `127.0.0.0/8`, `::1`).
+
+Команды и коды:
+
+```bash
+export PROKOP_STT_TOKEN=...             # если задан token_env (значение только в окружении)
+prokop voice transcribe voice.oga        # текст в stdout
+prokop voice transcribe voice.oga --json # {"text","language","file"}
+prokop voice say "Привет, мир" --out out.wav
+prokop voice say "Привет, мир" --out out.wav --json   # {"path","format","bytes"}
+prokop doctor                            # чек voice: выключен / включён / предупреждение
+```
+
+- Коды: `0` — успех; `1` — голос выключен (`voice.enabled: false`),
+  направление не настроено («STT не настроен»/«TTS не настроен»), неверные
+  аргументы (в т. ч. `say` без `--out`), `ConfigError`, `VoiceError(invalid)`;
+  `2` — `VoiceError` категорий `timeout`, `network`, `auth`, `engine`,
+  `unsupported`.
+- `prokop doctor` не ходит в сеть и не запускает движки: выключен —
+  `OK voice: выключен (voice.enabled: false)`; включён — перечень
+  `STT/TTS: engine (url|бинарь, язык/формат)`; для `command` бинарь ищется по
+  `PATH`, отсутствие — `-- voice: предупреждение: …` (код 0); битая секция —
+  предупреждение с кодом 0.
+
+Гейтвей: входящее голосовое **Telegram** (`MessageType.AUDIO` с вложением)
+скачивается адаптером (`getFile` + `/file/bot<token>/<file_path>`, лимит
+20 MiB) и распознаётся, если у рантайма есть `voice_ingest` (собирается
+`_build_gateway_runtime` при `voice.enabled: true` и настроенном `stt`).
+Транскрипт подменяет текст события перед ходом (подпись сообщения остаётся
+перед ним); при сбое в чат уходит «Не удалось распознать голосовое
+сообщение.», растёт счётчик `voice_failures`, ход не запускается. Без
+`voice_ingest` поведение 0.12.0 не меняется. MAX/VK аудио не загружают
+(`unsupported`).
+
+Ограничения 0.13.0: ответ голосом в мессенджерах — нет; MAX/VK —
+`unsupported`; голос в `turn`/`chat`/TUI (микрофон, live-ввод) — нет;
+движки не устанавливаются; облачные URL — только явно
+(`allow_remote: true`); живые движки в CI не проверяются; command-движок
+синхронный в async-контексте (блокирует event loop на время команды).
+
 ### Терминальный интерфейс (TUI)
 ```bash
 pip install prokop[tui]      # опциональная зависимость (prompt_toolkit)
@@ -1037,7 +1147,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 2408 passed, 3 skipped
+python -m pytest tests -q        # 2563 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

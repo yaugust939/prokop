@@ -67,6 +67,7 @@
 | **10. Гейтвей RU в рантайме (E5)** | контракт опроса `PollingAdapter` (`platform`, `cursor`, `get_updates`, `normalize`); адаптер **VK** (Bots Long Poll, `groups.getLongPollServer` + `act=a_check`, курсор `ts`, `random_id` на часть и вызов, конверт `{"error": …}` → категории, медиа `UNSUPPORTED`); `event_id`/`mentions_bot`/`reply_to_bot` в событии; адресация (ЛС всегда, группа/канал — упоминание или ответ, границы слова); `GatewayState` (`gateway/state.json`: версия, pid, курсоры, кольцо событий ≤200, статусы сессий) под `FileLock`; `GatewayRuntime` (дедуп, сериализация по сессии `interrupt`/`queue`, ретраи доставки только у `retry_safe`, дренаж с `mark_pending`, автопродолжение `resume_prompt`); секция `gateway` (opt-in `enabled: false`, токены только из `token_env`, `allowed`/`allow_all`, VK требует `group_id`); CLI `gateway run|status` (коды 0/1/2). Демонизации нет, Discord/Slack вне горизонта | 5–6 | 0.10.0 |
 | **11. Модельный роутер** | пакет `routing/` (**opt-in**, `router.enabled: false`): локальный эвристический классификатор (`text`/`code`/`long_context`/`tools`/`vision`/`subagent`, без сети и LLM), `Router.decide`/`RoutingSession` с маршрутами и причинами пропуска (`no_key`, `unsupported_api`, `no_vision`, `no_context_length`/`context_length`, `no_price`), `RoutedTransport` с fallback по `ErrorKind` (`transient`/`billing` по умолчанию; `local` запрещён), липким кандидатом и байт-стабильным промптом; стоимость по `usage` в единицах `*_per_1k` без валюты; `CostBudget` сессии/дня (`refuse` по умолчанию или `downgrade`) с ledger `<профиль>/usage/cost.json` под `FileLock`; роутинг субагентов по маршруту `subagent` (явный `child_model`/`verify_model` важнее); CLI `models list|route`, `usage`, чек `router` в `doctor`, аддитивные `usage`/`route` в `turn --json`, события `model.route`/`model.fallback`. TUI и явные `--model`/`--provider` без роутера | 5–6 | 0.11.0 |
 | **12. Удалённый бэкенд (P2, SSH)** | `backends.type: ssh` (**opt-in**, секция `backends.ssh`): системный клиент `ssh` через `subprocess` (без paramiko), один процесс на команду (`-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes` по умолчанию), `remote_workdir` с отображением `cwd` и POSIX-цитированием `cd … || { … } && exec …`, env не форвардится; `255` классифицируется по stderr (`network`/`auth`/`host_key`/`identity`/`config`, `host_key` — с `ssh-keyscan`), белый список `-o`, строгая секция `backends.ssh`, чек `doctor` без сети (`ssh -G`); выбор профилем в `run_command` и `until_bash`. Синхронизации воркспейса и `ControlMaster` нет | 3–4 | 0.12.0 |
+| **13. Голос (STT/TTS, opt-in)** | Секция `voice` (**opt-in**, `enabled: false`), строгий конфиг; движки `http` (OpenAI-совместимый: `POST {url}/audio/transcriptions` multipart и `POST {url}/audio/speech` JSON, loopback по умолчанию, внешний URL только с `allow_remote: true`, `Authorization: Bearer` из `token_env`) и `command` (argv без shell, `{input}`/`{language}`/`{output}`, текст TTS на stdin UTF-8, allowlist `engine_env`, `kill_tree` по таймауту, лимит результата 50 MiB); `VoiceService` (stat до чтения, расширения, ≤10000 символов, атомарная запись), `VoiceIngest`; шов гейтвея: Telegram `AUDIO` → `getFile` + скачивание (20 MiB) → транскрипт в ход, ошибка → ответ + `voice_failures`; CLI `voice transcribe|say` (коды 1/2), чек `voice` в `doctor` без сети; MAX/VK — `unsupported`; без ответа голосом в мессенджерах и микрофона | 4–5 | 0.13.0 |
 
 **P2 (после контура):** Docker opt-in — **сделано в 0.9.0** (контейнерный бэкенд,
 уровни изоляции, `doctor`); gateway RU (VK/MAX/Telegram) — **сделано в 0.10.0**
@@ -75,9 +76,12 @@
 fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг субагентов; LLM-
 классификатор и автообновление прайса вне волны); SSH-бэкенд — **сделано в
 0.12.0** (opt-in, системный клиент, `remote_workdir`, категории `255`, `doctor`
-без сети; синхронизации воркспейса и `ControlMaster` нет) — бэкенды
-`local`/`docker`/`ssh` закрыты. Остаются Task Engine и голосовые пакеты
-(форк `prokop-voice`, MVP voice-заметки Vosk→Silero).
+без сети; синхронизации воркспейса и `ControlMaster` нет); голос — **сделано в
+0.13.0 в ядре** (`prokop-voice`: opt-in `voice`, STT/TTS `http`
+OpenAI-совместимый и `command`, входящий голос Telegram, `VoiceService`/
+`VoiceIngest`, CLI `voice transcribe|say`, чек `doctor`; без ответа голосом в
+мессенджерах, MAX/VK аудио, микрофона/стриминга и wake-word) — бэкенды
+`local`/`docker`/`ssh` закрыты. Остаётся Task Engine.
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
 
@@ -167,6 +171,23 @@ fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг 
   Ограничения: нет `ControlMaster`, нужна POSIX-оболочка (`sh`/`bash`/`dash`),
   нет `level`/`command_timeout`, нет пароля и agent-форвардинга, флага
   `--backend` в CLI нет.
+- **Голосовой контур (opt-in, сделано 14.12, 0.13.0).** Секция `voice`
+  (`enabled: false` по умолчанию, `language="ru"`, `max_bytes=20 MiB`,
+  `allow_remote=false`, `token_env` — только имя переменной). STT/TTS `http`
+  по OpenAI-совместимому протоколу (`/audio/transcriptions` multipart,
+  `/audio/speech` JSON; loopback по умолчанию, внешний URL только с
+  `allow_remote: true`), `command` — argv без shell (`subprocess.Popen`),
+  плейсхолдеры `{input}`/`{language}`/`{output}`, TTS-текст на stdin UTF-8,
+  allowlist окружения `engine_env`, таймаут через `kill_tree`, лимит
+  результата TTS 50 MiB. `VoiceService`: проверка размера по `stat` до чтения,
+  `AUDIO_EXTENSIONS`, текст ≤10000 символов, атомарная запись. `VoiceIngest`
+  и шов гейтвея: входящее голосовое Telegram (`getFile` + скачивание, лимит
+  20 MiB) → транскрипт в ход (подпись сохраняется), ошибка → ответ «Не удалось
+  распознать голосовое сообщение.» + `voice_failures`, ход не стартует; без
+  `voice_ingest` поведение 0.12.0 байт-в-байт. CLI `voice transcribe|say`,
+  чек `voice` в `doctor` без сети. Ограничения: MAX/VK не загружают аудио
+  (`unsupported`), ответ голосом в мессенджерах, микрофон и live-стриминг —
+  нет, движки не устанавливаются, command-движок синхронный в async-контексте.
 
 ## 6. Память — доработки
 
@@ -235,8 +256,12 @@ fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг 
   клиент, `remote_workdir`, категории `255`, `doctor` без сети.
 - Gateway RU: VK-адаптер, группы/@mentions для MAX и Telegram, запуск гейтвея в рантайме.
 - Model router + учёт стоимости; Task Engine.
-- Голосовые пакеты: форк `prokop-voice`, MVP голосовые заметки (Vosk STT → ход → Silero TTS),
-  без wake-word и live-стриминга. В ядро — ничего, пока нет второго потребителя голоса.
+- Голос — **сделано в 0.13.0 в ядре** (`prokop-voice`): opt-in секция `voice`,
+  STT/TTS `http` OpenAI-совместимый и `command` (argv без shell, stdin TTS),
+  loopback по умолчанию + `allow_remote`, `VoiceService`/`VoiceIngest`, входящий
+  голос Telegram (транскрипт в ход), CLI `voice transcribe|say`, чек `doctor`.
+  Без ответа голосом в мессенджерах, MAX/VK загрузки аудио, микрофона,
+  wake-word и live-стриминга.
 
 ## 11. Порядок на ближайшие 2 недели
 

@@ -6,26 +6,42 @@
 
 ### Requirement: Голосовые команды `voice transcribe|say`
 
-CLI SHALL предоставлять подкоманду `prokop voice` с операциями `transcribe` и `say`. `voice transcribe <file> [--language XX] [--json]` SHALL распознавать локальный аудиофайл и печатать текст; при `--json` вывод MUST быть валидным JSON с полем `text` и кириллицей без экранирования. `voice say <text> | --file <path> [--format FMT] [--out PATH] [--json]` SHALL синтезировать речь из текста или файла; при `--out` результат MUST записываться в указанный файл, без `--out` — в файл профиля/временный с печатью пути. Отсутствие текста/файла, неверный аргумент, выключенный голос или ненастроенное направление MUST завершаться кодом возврата `1`; ошибки исполнения голоса категорий `timeout`, `network`, `auth`, `engine` MUST завершаться кодом `2`; ошибки `invalid` и `unsupported` — кодом `1`. Секреты и значения токенов MUST NOT выводиться в stdout, stderr и JSON.
+CLI SHALL предоставлять подкоманду `prokop voice` с операциями `transcribe` и `say`. `voice transcribe <audio> [--json]` SHALL распознавать локальный аудиофайл и печатать текст; при `--json` вывод MUST быть валидным JSON с полями `text`, `language`, `file` и кириллицей без экранирования (`language` — `stt.language` или `voice.language`). `voice say <текст> --out <файл> [--json]` SHALL синтезировать речь в указанный файл; отсутствие `--out` MUST завершаться кодом `1`; при `--json` вывод MUST быть валидным JSON с полями `path`, `format`, `bytes`. Секция `voice` SHALL разбираться через `voice_config_from_dict`; сервис собирается через `ctx.voice_service_factory(voice_cfg, env)` или `build_voice_service(voice_cfg, env)`. Отсутствие текста/файла, неверный аргумент, выключенный голос (`voice.enabled: false`), ненастроенное направление («STT не настроен»/«TTS не настроен»), `ConfigError` и `VoiceError(invalid)` MUST завершаться кодом возврата `1`; `VoiceError` категорий `timeout`, `network`, `auth`, `engine`, `unsupported` MUST завершаться кодом `2`. Секреты и значения токенов MUST NOT выводиться в stdout, stderr и JSON.
 
 #### Scenario: Распознавание файла
 - **WHEN** голос настроен, файл существует и распознавание успешно
 - **THEN** выводится текст и код возврата равен `0`
 
-#### Scenario: Машинный вывод
-- **WHEN** выполнено `prokop voice transcribe <file> --json`
-- **THEN** stdout — валидный JSON с полем `text`, кириллица сохранена
+#### Scenario: Машинный вывод распознавания
+- **WHEN** выполнено `prokop voice transcribe <audio> --json`
+- **THEN** stdout — валидный JSON с полями `text`, `language`, `file`, кириллица сохранена
 
 #### Scenario: Синтез с записью в файл
-- **WHEN** выполнено `prokop voice say "привет" --out out.wav`
-- **THEN** файл `out.wav` создан, код возврата равен `0`
+- **WHEN** выполнено `prokop voice say "привет" --out out.wav --json`
+- **THEN** файл `out.wav` создан, код возврата равен `0`, JSON содержит `path`, `format`, `bytes`
+
+#### Scenario: Синтез без `--out`
+- **WHEN** выполнено `prokop voice say "привет"` без флага `--out`
+- **THEN** выводится ошибка и код возврата равен `1`
 
 #### Scenario: Голос выключен
 - **WHEN** секция `voice` отсутствует или `enabled: false`
-- **THEN** выводится понятное сообщение, сетевых запросов нет, код возврата равен `1`
+- **THEN** выводится «голос выключен», сетевых запросов нет, код возврата равен `1`
+
+#### Scenario: Направление не настроено
+- **WHEN** для `transcribe` не задан `stt` или для `say` не задан `tts`
+- **THEN** выводится «STT не настроен»/«TTS не настроен», код возврата равен `1`
+
+#### Scenario: Битая секция `voice`
+- **WHEN** секция `voice` не проходит строгий разбор
+- **THEN** выводится ошибка конфигурации, код возврата равен `1`, сервис не собирается
+
+#### Scenario: Ошибка категории `invalid`
+- **WHEN** сервис поднял `VoiceError` категории `invalid`
+- **THEN** код возврата равен `1`
 
 #### Scenario: Ошибка исполнения движка
-- **WHEN** движок завершился ошибкой категории `timeout`, `network`, `auth` или `engine`
+- **WHEN** сервис поднял `VoiceError` категории `timeout`, `network`, `auth`, `engine` или `unsupported`
 - **THEN** код возврата равен `2`
 
 #### Scenario: Нет входного файла
@@ -34,16 +50,40 @@ CLI SHALL предоставлять подкоманду `prokop voice` с оп
 
 ### Requirement: Проверка голоса в `prokop doctor`
 
-`prokop doctor` SHALL отображать состояние голосового контура: включён ли он, какие направления (`stt`/`tts`) и движки (`http`/`command`) настроены, заданы ли имена переменных `token_env`. Проверка MUST работать без обращения к сети и без вызова STT/TTS-движков; значения токенов и аудиоданные MUST NOT выводиться. Строка `voice` SHALL быть информационной и MUST NOT менять код возврата `doctor` при выключенном голосе.
+`prokop doctor` SHALL добавлять чек `voice` без обращения к сети и без запуска STT/TTS-движков: выключенный голос даёт `OK voice: выключен (voice.enabled: false)`; включённый — перечень `STT/TTS: engine (url|бинарь, язык/формат)`. Для `command` бинарь SHALL искаться по `PATH` окружения команды (`_which_in(ctx, command[0])`); не найденный бинарь MUST давать предупреждение `-- voice: предупреждение: …` с кодом `0`. Для `http` проверяются только разобранные URL, loopback и `allow_remote`, сетевой запрос MUST NOT выполняться. Битая секция `voice` MUST давать предупреждение с кодом `0`. Значения токенов и аудиоданные MUST NOT выводиться.
 
 #### Scenario: Голос выключен
 - **WHEN** выполняется `prokop doctor` без секции `voice`
-- **THEN** выводится строка о выключенном голосе, код возврата `doctor` равен `0`, сетевых запросов нет
+- **THEN** выводится `OK voice: выключен (voice.enabled: false)`, код возврата равен `0`, сетевых запросов нет
 
-#### Scenario: Голос настроен
-- **WHEN** секция `voice` задана с `stt`/`tts` и `token_env`
-- **THEN** вывод показывает направления, движки и имена переменных окружения, но не значения токенов
+#### Scenario: Голос включён с командным движком
+- **WHEN** секция `voice` задана с `stt`/`tts` `engine: command` и бинари существуют
+- **THEN** вывод показывает направления, пути бинарей, язык и формат, бинари не запускаются
 
-#### Scenario: Сбой сети недоступен
-- **WHEN** `prokop doctor` запущен в окружении без сети
-- **THEN** проверка голоса завершается успешно, потому что сетевые вызовы не выполняются
+#### Scenario: Бинарь команды не найден
+- **WHEN** `command` указывает на отсутствующий бинарь при пустом `PATH`
+- **THEN** выводится `-- voice: предупреждение: …`, код возврата равен `0`
+
+#### Scenario: Битая секция
+- **WHEN** секция `voice` не проходит разбор
+- **THEN** выводится `-- voice: предупреждение: секция voice некорректна: …`, код возврата равен `0`
+
+#### Scenario: HTTP без сети
+- **WHEN** голос включён с `stt`/`tts` `engine: http` на loopback-адресах
+- **THEN** вывод показывает URL, язык и формат, HTTP-клиент не создаётся и запросы не выполняются
+
+### Requirement: Проводка голоса в рантайм гейтвея
+
+`_build_gateway_runtime` SHALL строго разбирать секцию `voice` профиля. Если `voice.enabled` истинно и настроен `stt`, рантайм SHALL получать `voice_ingest=VoiceIngest(service)`, где сервис собран через `ctx.voice_service_factory(voice_cfg, env)` или `build_voice_service(voice_cfg, env)`; иначе `voice_ingest` MUST быть `None`. Ошибка разбора `voice` MUST поднимать `ConfigError` и в CLI `gateway run` давать код возврата `1` (как ошибка разбора `gateway`).
+
+#### Scenario: Голос и STT настроены
+- **WHEN** профиль имеет `gateway.enabled: true` и `voice.enabled: true` с `stt`
+- **THEN** собранный `GatewayRuntime` имеет `voice_ingest` экземпляр `VoiceIngest`
+
+#### Scenario: Голос не настроен
+- **WHEN** секция `voice` отсутствует, выключена или не содержит `stt`
+- **THEN** `GatewayRuntime.voice_ingest` равен `None`
+
+#### Scenario: Битая секция `voice` в гейтвее
+- **WHEN** секция `voice` не проходит разбор
+- **THEN** `_build_gateway_runtime` поднимает `ConfigError`, а `prokop gateway run` завершается кодом `1`

@@ -1,6 +1,6 @@
 # Tasks: prokop-voice
 
-Волна 1 — задачи 1–3 (OpenSpec, конфиг/ошибки, шов гейтвея). Задачи 4–5 — следующие волны.
+Задачи 1–6 выполнены в ветке `feat/voice` (версия 0.13.0). Задача 7 — архив change (не входит в эту волну).
 
 ## 1. OpenSpec change `prokop-voice`
 
@@ -35,8 +35,20 @@
 - [x] 4.5 Тесты движков/сервиса/ingest без сети (`tests/test_voice_engines.py`, `tests/test_voice_service.py`, `tests/test_voice_ingest.py`): `MockTransport`, временные python-скрипты, фейковый адаптер
 - [x] 4.6 Правка протокола: HTTP STT/TTS привести к OpenAI-совместимому плану G1 (`design.md` D3, `specs/voice/spec.md`)
 
-## 5. CLI и `doctor`
+## 5. CLI и `doctor` + проводка gateway
 
-- [ ] 5.1 `prokop voice transcribe <file> [--language] [--json]` и `prokop voice say <text|--file> [--format] [--out] [--json]`; коды 0/1/2 по категориям
-- [ ] 5.2 `prokop doctor`: строка состояния `voice` (вкл/выкл, движки, имена `token_env` без значений), без сети
-- [ ] 5.3 Тесты CLI (фейковый сервис, без сети), `tests/test_cli.py` и `tests/test_gateway_wiring.py` не ломать
+- [x] 5.1 `prokop voice transcribe <audio> [--json]` и `prokop voice say <текст> --out <файл> [--json]`; JSON `{"text","language","file"}` и `{"path","format","bytes"}`; коды: 1 для выключенного/не настроенного/`ConfigError`/`invalid`, 2 для `timeout|network|auth|engine|unsupported`
+- [x] 5.2 `prokop doctor`: чек `voice` без сети и без запуска движков (выключен — OK; command — поиск бинаря `_which_in`; HTTP — только разобранные URL; битая секция — предупреждение, код 0)
+- [x] 5.3 `_build_gateway_runtime`: строгий разбор `voice`; при `voice.enabled` + `stt` передаётся `voice_ingest=VoiceIngest(service)`, иначе `None`; ошибка разбора — `ConfigError` (код 1)
+- [x] 5.4 Тесты `tests/test_cli_voice.py`, `tests/test_gateway_voice_wiring.py` (фейковый сервис/фабрика, без сети); `tests/test_cli.py` и `tests/test_gateway_wiring.py` не изменены и зелёные
+
+## 6. Версия 0.13.0 и документация
+
+- [x] 6.1 Версия 0.13.0 в `src/prokop/__init__.py` и `src/pyproject.toml`
+- [x] 6.2 `CHANGELOG.md` `[0.13.0]`: возможности голоса, факт тестов, ограничения
+- [x] 6.3 `docs/GUIDE.md` — раздел «Голос (STT/TTS, opt-in)»: YAML, http/command, протокол, команды, `doctor`, коды, ограничения
+- [x] 6.4 `docs/EVOLUTION.md`, `docs/PRODUCT_SPEC.md`, `docs/ROADMAP.md`, `BACKLOG.md`, `docs/PARITY.md`, `README.md`, `docs/FAQ.md` — голос 0.13.0 и актуальные цифры тестов (2563 passed)
+
+## 7. Архив
+
+- [ ] 7.1 Архивировать change `prokop-voice` после приёмки (не входит в волну 5–6)

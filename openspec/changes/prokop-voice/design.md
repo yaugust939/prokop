@@ -119,15 +119,18 @@ voice:
   - при `voice_ingest=None` ветка не выполняется — поведение 0.12.0 байт-в-байт.
 - MAX/VK наследуют `fetch_attachment -> None`, поэтому `VoiceIngest` даёт `unsupported`, а рантайм — тот же ответ и счётчик `voice_failures`.
 
-### D7. CLI и `doctor` (отдельная задача change)
+### D7. CLI, `doctor` и проводка гейтвея
 
-- `prokop voice transcribe <file> [--language XX] [--json]` — печатает текст; `--json` → `{"text": ...}`.
-- `prokop voice say <text> | --file <path> [--format FMT] [--out PATH] [--json]` — синтез; без `--out` печатает путь/байты по контракту CLI, с `--out` пишет файл.
-- Коды: `0` успех; `1` — голос выключен, не настроен, неверные аргументы/вход, `invalid`/`unsupported`; `2` — исполнение (`timeout`, `network`, `auth`, `engine`).
-- `prokop doctor` показывает статус `voice` (вкл/выкл, какие направления и движки настроены, имена `token_env`, но не значения), без сетевых запросов.
+- `prokop voice transcribe <audio> [--json]` — распознаёт файл, печатает текст; `--json` → `{"text", "language", "file"}` (`language` — `stt.language` или `voice.language`).
+- `prokop voice say <текст> --out <файл> [--json]` — синтез в файл; `--out` обязателен (без него код `1`); `--json` → `{"path", "format", "bytes"}`.
+- Сборка: `voice_config_from_dict(config.voice)` (ошибка разбора → `ConfigError`, код `1`), сервис через `ctx.voice_service_factory(voice_cfg, ctx.env)` или `build_voice_service(voice_cfg, ctx.env)`. Выключенный голос → код `1` «голос выключен (voice.enabled: false)»; ненастроенное направление → код `1` «STT не настроен» / «TTS не настроен».
+- Коды: `0` успех; `1` — выключено/не настроено/ошибка аргументов/`VoiceError(invalid)`/`ConfigError`; `2` — `VoiceError` категорий `timeout`, `network`, `auth`, `engine`, `unsupported`. Тексты без секретов.
+- `prokop doctor` добавляет чек `voice` без сети и без запуска движков: выключен → `OK voice: выключен (voice.enabled: false)`; включён → перечень `STT/TTS: engine (url|бинарь, язык/формат)`; для `command` бинарь ищется `_which_in(ctx, command[0])` (не найден → `-- voice: предупреждение: …`, код `0`); для `http` проверяются только разобранные URL/loopback/`allow_remote`; битая секция → предупреждение, код `0`.
+- `_build_gateway_runtime` строго разбирает `voice`: при `voice.enabled` и настроенном `stt` собирает сервис (`voice_service_factory` или `build_voice_service`) и передаёт `voice_ingest=VoiceIngest(service)` в `GatewayRuntime`; иначе `voice_ingest=None`. Ошибка разбора `voice` → `ConfigError` (код `1`, как у `gateway`).
 
 ### D8. Тесты без сети
 
 - Конфигурация и ошибки — `tests/test_voice_config.py` (без сети).
 - Гейтвей и Telegram `fetch_attachment` — `tests/test_gateway_voice.py`: фейковый адаптер, фейковый `voice_ingest`, `httpx.MockTransport`; проверяются успех, 404/сеть/лимит → `None`, отсутствие токена в логах, счётчик `voice_failures` и ответ, отсутствие хода, совместимость с 0.12.0 при `voice_ingest=None`.
-- Движки и сервис — `tests/test_voice_engines.py`, `tests/test_voice_service.py`, `tests/test_voice_ingest.py`: `httpx.MockTransport` для HTTP (форма multipart/JSON, статусы, таймаут, сеть, битый JSON), временные python-скрипты для command (успех, коды, таймаут <5 с, нет бинаря, инъекции в argv, allowlist env, RU round-trip), фейковые движки для сервиса и ingest; CLI — с фейковым сервисом.
+- Движки и сервис — `tests/test_voice_engines.py`, `tests/test_voice_service.py`, `tests/test_voice_ingest.py`: `httpx.MockTransport` для HTTP (форма multipart/JSON, статусы, таймаут, сеть, битый JSON), временные python-скрипты для command (успех, коды, таймаут <5 с, нет бинаря, инъекции в argv, allowlist env, RU round-trip), фейковые движки для сервиса и ingest.
+- CLI и проводка — `tests/test_cli_voice.py` (через `voice_service_factory`, коды 1/2, JSON, 4 ветки `doctor`: выключен, фейковый command-бинарь, нет бинаря, битая секция + HTTP без клиента), `tests/test_gateway_voice_wiring.py` (`voice_ingest` / `None`, битый `voice` → код 1); существующие `test_cli.py` и `test_gateway_wiring.py` не меняются.

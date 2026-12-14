@@ -6,7 +6,7 @@
 ## Метод
 
 - **prokop**: исходники `src/prokop` (~7.7 тыс. строк) и пакета доступа
-  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 2408 passed (3 skipped),
+  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 2563 passed (3 skipped),
   поведенческие спеки в `openspec/specs`.
 - **Аналог**: публичная документация и агентский гайд зрелого
   аналогичного ядра (разделы возможностей и платформы обмена сообщениями).
@@ -55,7 +55,7 @@
 | Слой безопасности/песочница | `security.md` | **частично закрыт**: слой политик (deny/allow для команд и путей, аудит, инспекция) + контейнерная изоляция исполнения команд (**opt-in**, 0.9.0: уровни `restricted`/`workspace`/`privileged`). Полной песочницы продукта (сеть/ФС/ресурсы для любых инструментов) нет | **P2** |
 | Checkpoints и откат | `checkpoints-and-rollback.md` | **закрыт**: `prokop checkpoints` — снимки путей, откат со страховочным снимком, потолки и игнорирование; инструмент `checkpoint` для агента | — |
 | Web-search / X-search / browser | `web-search.md`, `x-search.md`, `browser.md` | нет (есть у хоста opencode) | **P2** |
-| Vision / TTS / voice / wake-word / image-gen | 5 разделов | нет (в конфиге есть слот `auxiliary.vision`) | **P2** |
+| Vision / TTS / voice / wake-word / image-gen | 5 разделов | **частично (0.13.0)**: голос opt-in — STT/TTS `http` OpenAI-совместимый и `command`, `VoiceService`/`VoiceIngest`, входящий голос Telegram → транскрипт, CLI `voice transcribe|say`, чек `doctor`; нет ответа голосом в мессенджерах, MAX/VK аудио, микрофона/стриминга, wake-word; vision — слот `auxiliary.vision` | **P2** (частично) |
 | Плагины и hooks | `plugins.md`, `hooks.md` | нет | **P2** |
 | API-server (OpenAI-совместимый) | `api-server.md` | нет | **P2** |
 | Web-dashboard | `web-dashboard.md` | нет | **P2** |
