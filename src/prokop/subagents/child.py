@@ -207,6 +207,7 @@ def build_child_turn(
     cost_per_1k_out: float = 0.0,
     identity: str = CHILD_IDENTITY,
     platform: str = CHILD_PLATFORM,
+    routing: Optional[Any] = None,
 ) -> AgentTurn:
     """Собрать изолированный ход ребёнка по его описанию.
 
@@ -216,9 +217,29 @@ def build_child_turn(
     включают счёт себестоимости, чтобы ``child_cost_budget`` реально работал.
     ``parent_memory`` подключается только в режиме ``child_memory = inherit`` и
     только на чтение; в режиме ``off`` ``turn.memory`` остаётся ``None``.
+
+    ``routing`` (``RoutingSession``) включает модельный роутер: если явная
+    модель ребёнка (``ChildSpec.model``/``child_model``) не задана, модель и
+    провайдер берутся из маршрута ``subagent`` (``TaskRequest(is_subagent=True)``),
+    транспорт — :class:`RoutedTransport`. Явная модель важнее роутера, а без
+    ``routing`` поведение прежнее.
     """
     config = spec.config or SubagentsConfig()
-    model = spec.effective_model() or parent_model or "unknown-model"
+    explicit_model = spec.effective_model()
+    decision: Optional[Any] = None
+    if routing is not None and explicit_model is None:
+        from prokop.routing.classifier import TaskRequest
+
+        decision = routing.decide(
+            TaskRequest(text=spec.goal or "", is_subagent=True)
+        )
+        getter = getattr(getattr(routing, "registry", None), "get", None)
+        resolved = getter(decision.provider) if getter is not None else None
+        if resolved is not None:
+            profile = resolved
+        model = decision.model
+    else:
+        model = explicit_model or parent_model or "unknown-model"
     provider_name = profile.name
     platform_name = platform
 
@@ -267,7 +288,12 @@ def build_child_turn(
     # Проверяющий выносит вердикт одним вызовом модели.
     if getattr(spec, "purpose", "work") == VERIFY_PURPOSE:
         max_iterations = 1
-    child_transport = transport or build_child_transport(profile, api_key=api_key)
+    if transport is not None:
+        child_transport = transport
+    elif decision is not None:
+        child_transport = routing.build_transport(decision)
+    else:
+        child_transport = build_child_transport(profile, api_key=api_key)
 
     return AgentTurn(
         transport=child_transport,
@@ -374,13 +400,15 @@ async def run_child(
     cost_per_1k_in: float = 0.0,
     cost_per_1k_out: float = 0.0,
     subagent_id: Optional[str] = None,
+    routing: Optional[Any] = None,
 ) -> SubagentResult:
     """Выполнить дочерний ход и вернуть самодостаточный результат.
 
     Провал вызова модели → ``FAILED``; исчерпанный бюджет ребёнка **или
     дерева** без содержательного ответа → ``TRUNCATED`` с частичной сводкой;
     отмена → ``STOPPED``. Память родителя читается только при
-    ``child_memory = inherit`` и никогда не пишется.
+    ``child_memory = inherit`` и никогда не пишется. ``routing`` передаётся в
+    :func:`build_child_turn` (модельный роутер для ребёнка без явной модели).
     """
     turn = build_child_turn(
         spec,
@@ -394,6 +422,7 @@ async def run_child(
         iteration_budget=iteration_budget,
         cost_per_1k_in=cost_per_1k_in,
         cost_per_1k_out=cost_per_1k_out,
+        routing=routing,
     )
 
     try:

@@ -91,6 +91,7 @@ class SessionRuntime:
         clock: Callable[[], float] = time.monotonic,
         transport_factory: Optional[Callable[..., ModelTransport]] = None,
         tree: Optional[DelegationTree] = None,
+        routing: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.profile = profile
@@ -99,6 +100,9 @@ class SessionRuntime:
         self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
         self.cost_per_1k_out = max(0.0, float(cost_per_1k_out))
         self.clock = clock
+        #: Сессия модельного роутера (``None`` — поведение 0.10.0: модель
+        #: ребёнка — явная или родительская).
+        self.routing = routing
         self._transport_factory = transport_factory or build_child_transport
         self.tree = tree if tree is not None else DelegationTree.from_config(
             config.subagents, clock=clock
@@ -184,9 +188,26 @@ class SessionRuntime:
         if task is not None:
             self._tasks.add(task)
         started = self.clock()
-        transport = CountingTransport(
-            self._transport_factory(self.profile, api_key=self.api_key)
-        )
+        child_profile = self.profile
+        child_model = self.parent_model
+        explicit_model = spec.effective_model()
+        if self.routing is not None and explicit_model is None:
+            # Модельный роутер: ребёнок без явной модели идёт по маршруту
+            # ``subagent``; провайдер решения — для транспорта и хвоста промпта.
+            from prokop.routing.classifier import TaskRequest
+
+            decision = self.routing.decide(
+                TaskRequest(text=spec.goal or "", is_subagent=True)
+            )
+            getter = getattr(getattr(self.routing, "registry", None), "get", None)
+            resolved = getter(decision.provider) if getter is not None else None
+            if resolved is not None:
+                child_profile = resolved
+            child_model = decision.model
+            inner_transport: Any = self.routing.build_transport(decision)
+        else:
+            inner_transport = self._transport_factory(self.profile, api_key=self.api_key)
+        transport = CountingTransport(inner_transport)
         child_engine: Optional[DelegationEngine] = None
         if spec.profile.delegation and spec.config.orchestration_enabled:
             child_engine = DelegationEngine(
@@ -200,9 +221,9 @@ class SessionRuntime:
         try:
             result = await run_child(
                 spec,
-                profile=self.profile,
+                profile=child_profile,
                 api_key=self.api_key,
-                parent_model=self.parent_model,
+                parent_model=child_model,
                 transport=transport,
                 parent_tools=self._parent_tools,
                 tool_registry=self._parent_registry,
