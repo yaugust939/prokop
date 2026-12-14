@@ -63,8 +63,10 @@
 | **6. Граф шагов (M3)** | пакет `graph`: DSL (`step`, `fan_out` с лимитом, `when` с предикатом над `ctx`, `wait`, `loop` с `until`/`until_bash`), зависимости `needs` и `structure_hash`; валидатор с 15 кодами и путём узла; раннер (порядок Кана, fail-closed, общий семафор прогона, `max_steps` по факту, ленивый runtime); `until_bash` через политику и аудит; пауза `wait` поверх `gates` (exit 3) и `resume` по `structure_hash` через снимок в `turns.state`; CLI `graph validate|run|resume|show` | 3 | 0.6.0 |
 | **7. Два роя (M4)** | `sweep-domains` (13 хостов реестра доменов: `fan_out` лимит 3, 15 шагов, сведение 13 досье, отчёт) и `legal-deadlines` (триаж сроков `DL` → развилка «есть просрочка» → отчёт, 148 карточек / 54 просрочки); read-only профиль (`toolsets [core]`, `security.commands.deny ["*"]`, потолки делегирования); гейт `wait("approve_write")` на запись (код 3, только payload); детерминированные сборщики (`probe_domains`, `collect_deadlines`, `fingerprint`); независимый чекер отчёта; адресация сводок по `subagent_id` (фикс зависания `graph run`); харнесс `run.py` + `results.jsonl`/`report.md`/`evidence.ok` | 2 | 0.7.0 |
 | **8. Верификация субагентов (W11)** | режимы `off`/`self`/`reviewer` (по умолчанию `off` — поведение 0.7.0 байт-в-байт); проверяющий — отдельный лист без инструментов (`max_iterations=1`) на глубине проверяемого, без рекурсии; вердикт JSON `{ok, issues, corrected}`; блок «Проверка: не пройдена» в доставке и в контексте зависимого шага графа; `usage.subagents.verify`; проверка в бюджете дерева, повтор ребёнка не делается | 2 | 0.8.0 |
+| **9. Контейнерный бэкенд (P2, Docker)** | `backends.type: docker` (**opt-in**, секция `backends.docker`): одноразовый контейнер на команду (`docker run --rm --init`), образ `python:3.12-slim` (дайджест допускается), уровни `restricted`/`workspace`/`privileged`, сеть/`user`/`tmpfs`/лимиты, дополнительные `mounts`; рабочая копия в `/workspace`, окружение по именам, коды 125/126/127, таймаут с `rm -f`; выбор профилем в `run_command` и `until_bash`; чек `doctor`. Тихий откат на local запрещён; SSH — позже | 4–5 | 0.9.0 |
 
-**P2 (после контура):** Docker opt-in/SSH, gateway RU (VK/MAX/Telegram), model router, Task Engine,
+**P2 (после контура):** Docker opt-in — **сделано в 0.9.0** (контейнерный бэкенд,
+уровни изоляции, `doctor`); SSH, gateway RU (VK/MAX/Telegram), model router, Task Engine,
 голосовые пакеты (форк `prokop-voice`, MVP voice-заметки Vosk→Silero).
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
@@ -127,6 +129,19 @@
   дерева, рекурсии нет, повтор ребёнка не делается; `usage.subagents.verify` считает расход
   проверяющего отдельно от `spawned`/`statuses`. Детерминированный предфильтр отсекает
   `truncated`, пустые, короткие сводки и `[REPLAY_EXHAUSTED]`.
+- **Контейнерный бэкенд (P2, Docker, сделано 14.12, 0.9.0).** Первый P2-пункт после
+  контура: исполнение команд в одноразовом контейнере (`docker run --rm --init` на вызов).
+  Секция `backends` профиля (`type`, `enabled`, `backends.docker`: образ `python:3.12-slim`
+  или свой/с дайджестом, уровень `restricted`/`workspace`/`privileged`, сеть, `user`,
+  `tmpfs`, `pids_limit`/`cpus`/`memory`, дополнительные `mounts`). Рабочая копия
+  монтируется в `/workspace`, `cwd` отображается относительным путём, окружение
+  передаётся именами (`-e NAME`) без значений и без `os.environ`. Код `125` — сбой
+  docker CLI/демона (инфраструктурная ошибка), `126`/`127` — код команды; таймаут
+  снимает контейнер. Выбор бэкенда — только явный (`backend_from_profile`), тихого
+  отката на `local` нет: `run_command` и `until_bash` идут выбранным бэкендом,
+  `doctor` показывает чек `docker`. Ограничения: ≈0.3–1 с на команду, bind mount на
+  Windows, изоляция ≠ песочница, `until_bash` на `restricted` с `:ro` может падать.
+  SSH остаётся в P2.
 
 ## 6. Память — доработки
 
@@ -190,7 +205,8 @@
 
 ## 10. P2 — вне контура (не начинать до 0.5.0)
 
-- Docker opt-in / SSH backends.
+- Docker opt-in — **сделано в 0.9.0**: контейнерный бэкенд, уровни изоляции,
+  выбор профилем, `doctor`. SSH backends — очередь.
 - Gateway RU: VK-адаптер, группы/@mentions для MAX и Telegram, запуск гейтвея в рантайме.
 - Model router + учёт стоимости; Task Engine.
 - Голосовые пакеты: форк `prokop-voice`, MVP голосовые заметки (Vosk STT → ход → Silero TTS),

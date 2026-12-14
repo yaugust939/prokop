@@ -123,7 +123,7 @@ disclosure, компрессия контекста и FTS-индекс **нап
 | W3 | M-3: Learning Loop — nudge, кандидаты в навыки, куратор по метрикам (не mtime) | **сделано 13.12**: сигналы/nudge, кандидаты+`promote`, метрики и куратор, стык SERV_PRACTICA; 913 passed; change `prokop-memory-learning-mvp` в архиве | P1 |
 | W4 | Подключить `compress_context` и инкрементальный `index_message` (написаны, не вызваны) | открыта | P1 |
 | W5 | Security: командная политика привязана к незарегистрированному `run_command` — зарегистрировать и покрыть тестом | открыта | P1 |
-| W6 | После MVP: Docker (opt-in)/SSH backends, gateway RU (VK/MAX/Telegram), model router, Task Engine, голос (форк) | очередь | P2 |
+| W6 | После MVP: Docker (opt-in)/SSH backends, gateway RU (VK/MAX/Telegram), model router, Task Engine, голос (форк) | **Docker — сделано 14.12 (0.9.0)**: `backends.docker`, `DockerBackend`, уровни изоляции, выбор профилем, `doctor`; SSH, gateway RU, model router, Task Engine, голос — очередь | P2 |
 | W7 | Вынос `quota`/`promo`+guard в форк, **0 портов** в ядре — проектные форки не смешивать с ядром | открыта | **P0** |
 | W8 | Перенос в **GitVerse** (главный репо), пуш, `openspec validate` в CI, bump `0.1.1` | открыта | **P0** |
 | W9 | **Оркестрация (замещение)**: `spawn`/`collect`/`reporter` → `registry`/`router` → `queue`/`sweeper` | открыта | P1 |

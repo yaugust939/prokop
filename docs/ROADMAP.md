@@ -56,6 +56,13 @@
 > `experiments/2026-12-16_M4-swarms/`. Следующий шаг — **M5?** (кандидаты:
 > запись по подтверждению, WHOIS, рой в CI), состав не утверждён.
 
+> **Примечание (2026-12-14, релиз 0.9.0):** первый пункт **P2** закрыт частично —
+> контейнерный бэкенд **Docker (opt-in)**: секция `backends`, `DockerBackend` и
+> `build_docker_argv`, уровни `restricted`/`workspace`/`privileged`, выбор бэкенда
+> профилем для `run_command`/`until_bash`, чек `doctor`. Тихий откат на `local`
+> запрещён. **SSH-бэкенд** и остальные P2-пункты (gateway RU, model router, Task
+> Engine) — в очереди; веха M5 не начата.
+
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
 

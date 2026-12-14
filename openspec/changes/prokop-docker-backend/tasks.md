@@ -56,6 +56,14 @@
 
 ## 6. Версия и документация (T-05)
 
-- [ ] 6.1 Версия `0.9.0`, `CHANGELOG.md`
-- [ ] 6.2 `README.md`/`docs/GUIDE.md`: включение Docker и ограничения уровней
-- [ ] 6.3 `openspec archive prokop-docker-backend` после приёмки волны
+- [x] 6.1 Версия `0.9.0` (`pyproject.toml`, `prokop.__version__`), раздел
+  `[0.9.0] - 2026-12-14` в `CHANGELOG.md` с известными ограничениями
+- [x] 6.2 Доки: `PRODUCT_SPEC` (версия, 1792 теста, ограничения, роадмап),
+  `README`/`FAQ`/`GUIDE`/`PARITY` (цифра тестов), `GUIDE` — раздел
+  «Терминальный бэкенд (Docker, opt-in)», `EVOLUTION`/`ROADMAP`/`BACKLOG` —
+  P2 Docker закрыт, SSH в очереди
+
+## 7. После приёмки (вне T-05)
+
+- [ ] 7.1 `openspec archive prokop-docker-backend` — только после G4 и мержа
+  интегратором; в этом прогоне change остаётся открытым
