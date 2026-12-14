@@ -441,7 +441,6 @@ def test_options_from_dict():
             "pids_limit": "128",
             "cpus": "2",
             "memory": "1g",
-            "unknown_key": "ignored",
         }
     )
     assert options.image.startswith("alpine:3.20@sha256:")
@@ -497,3 +496,61 @@ def test_command_does_not_run_on_host(tmp_path):
     assert backend.run_argv(["touch", str(marker)]).ok
     assert not marker.exists()
     assert _calls(log)
+
+
+# --- путь рабочей копии и имена окружения ----------------------------------
+
+
+def test_workspace_with_comma_is_infra_error(tmp_path):
+    """Запятая ломает `--mount`: ошибка до запуска, а не код 125 от docker."""
+    bad = tmp_path / "work,prod"
+
+    with pytest.raises(InfrastructureError) as exc:
+        DockerBackend(workspace=str(bad), options=DockerOptions())
+
+    assert "запятую" in str(exc.value)
+    assert not bad.exists(), "каталог не должен создаваться до проверки"
+
+
+def test_workspace_with_quote_is_infra_error(tmp_path):
+    bad = tmp_path / 'work"x'
+
+    with pytest.raises(InfrastructureError) as exc:
+        DockerBackend(workspace=str(bad), options=DockerOptions())
+
+    assert "кавычку" in str(exc.value)
+    assert not bad.exists()
+
+
+def test_workspace_unc_path_is_infra_error():
+    with pytest.raises(InfrastructureError) as exc:
+        build_docker_argv(
+            DockerOptions(),
+            workspace=r"\\server\share",
+            argv=["echo", "hi"],
+            name="prokop-0123456789ab",
+        )
+
+    assert "UNC" in str(exc.value)
+
+
+def test_env_name_with_equals_does_not_reach_argv(tmp_path):
+    """Имя `A=B` не форвардится: иначе значение попало бы прямо в argv."""
+    backend, log = _make(tmp_path)
+
+    result = backend.run_argv(["show", "GOOD"], env={"GOOD": "значение", "A=B": "leak"})
+    assert result.ok
+
+    args = _calls(log)[0]
+    assert _pair(args, "-e") == ["PYTHONUTF8", "GOOD"]
+    assert "A=B" not in args
+    assert "leak" not in " ".join(args)
+    # значение явной переменной дошло до контейнера только через окружение CLI
+    assert result.output.strip() == "значение"
+
+
+def test_invalid_env_name_is_not_forwarded(tmp_path):
+    backend, log = _make(tmp_path)
+
+    assert backend.run_argv(["echo", "hi"], env={"1BAD": "x", "GOOD_1": "y"}).ok
+    assert _pair(_calls(log)[0], "-e") == ["PYTHONUTF8", "GOOD_1"]

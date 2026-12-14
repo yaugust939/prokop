@@ -5,7 +5,12 @@
 ``toolsets.*`` — наборы инструментов, ``auxiliary.*`` — вспомогательные модели
 (компрессия, зрение, заголовки, поиск по сессиям, переписывание запросов памяти),
 ``subagents.*`` — делегирование (по умолчанию выключено), ``gates.*`` — паузы на
-подтверждение (по умолчанию выключены), ``runs.*`` — журнал прогонов.
+подтверждение (по умолчанию выключены), ``runs.*`` — журнал прогонов,
+``backends.*`` — терминальный бэкенд (по умолчанию локальный).
+
+Секция ``backends`` проверяется формой, а не только содержимым: скаляр или
+список вместо словаря — ошибка конфигурации (:class:`ConfigError`), потому что
+молчаливое превращение в пустую секцию исполнило бы команды на хосте.
 
 Запись на диск — атомарная (временный файл + ``os.replace``).
 """
@@ -24,6 +29,14 @@ if TYPE_CHECKING:  # секция субагентов импортируетс�
     from prokop.subagents.config import SubagentsConfig
 
 CONFIG_FILENAME = "config.yaml"
+
+
+class ConfigError(ValueError):
+    """Секция конфигурации задана неверной формы.
+
+    Это ошибка пользователя (кода ``1`` на уровне CLI), а не сбой исполнения:
+    конфигурация обязана быть исправлена, а не «доисправлена» умолчаниями.
+    """
 
 #: Задачи вспомогательных моделей.
 AUXILIARY_TASKS = (
@@ -51,6 +64,24 @@ def _parse_subagents(data: Any) -> "SubagentsConfig":
     from prokop.subagents.config import SubagentsConfig
 
     return SubagentsConfig.from_dict(data)
+
+
+def _parse_backends(data: Any) -> dict[str, Any]:
+    """Разобрать секцию терминальных бэкендов.
+
+    Отсутствие секции — локальный бэкенд по умолчанию (пустой словарь). Любая
+    другая форма, кроме словаря, — ошибка конфигурации: ``backends: docker``
+    скаляром раньше превращалось в пустую секцию и исполняло команды на хосте,
+    хотя профиль явно просил контейнер.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция backends должна быть словарём, получено "
+            f"{type(data).__name__}: задайте backends: {{type: local|docker}}"
+        )
+    return dict(data)
 
 
 @dataclass
@@ -307,7 +338,7 @@ class Config:
         gates = GatesConfig.from_dict(data.get("gates"))
         runs = RunsConfig.from_dict(data.get("runs"))
         subagents = _parse_subagents(data.get("subagents"))
-        backends = data.get("backends")
+        backends = _parse_backends(data.get("backends"))
         return cls(
             model=model,
             memory=memory,
@@ -322,7 +353,7 @@ class Config:
             gates=gates,
             runs=runs,
             subagents=subagents,
-            backends=backends if isinstance(backends, dict) else {},
+            backends=backends,
         )
 
 

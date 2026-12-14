@@ -22,7 +22,7 @@ from prokop.backends.config import (
 from prokop.backends.docker import DockerBackend, DockerMount, DockerOptions
 from prokop.backends.errors import InfrastructureError
 from prokop.backends.local import LocalBackend
-from prokop.config import Config, load_config, save_config
+from prokop.config import Config, CONFIG_FILENAME, ConfigError, load_config, save_config
 
 # --- выбор бэкенда ---------------------------------------------------------
 
@@ -324,3 +324,88 @@ def test_valid_mounts_are_rendered_in_argv(tmp_path):
     assert mounts[0].endswith(",target=/workspace")
     assert mounts[1] == f"type=bind,source={source},target=/data,readonly"
     assert mounts[2] == f"type=bind,source={source},target=/write"
+
+
+# --- форма секции и состав ключей -----------------------------------------
+
+
+def test_scalar_backends_section_is_config_error():
+    """`backends: docker` скаляром — ошибка, а не тихое локальное исполнение."""
+    with pytest.raises(ConfigError) as exc:
+        Config.from_dict({"backends": "docker"})
+
+    message = str(exc.value)
+    assert "backends" in message
+    assert "словар" in message
+
+
+def test_list_backends_section_is_config_error():
+    with pytest.raises(ConfigError) as exc:
+        Config.from_dict({"backends": ["docker"]})
+
+    assert "backends" in str(exc.value)
+
+
+def test_absent_backends_section_is_empty_not_error():
+    assert Config.from_dict({}).backends == {}
+    assert Config.from_dict({"backends": None}).backends == {}
+
+
+def test_profile_file_with_scalar_backends_is_config_error(tmp_path):
+    """Файл профиля с `backends: docker` не становится локальным режимом."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / CONFIG_FILENAME).write_text("backends: docker\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(home)
+
+    assert "backends" in str(exc.value)
+
+
+def test_hand_built_scalar_backends_is_not_local(tmp_path):
+    """Даже собранный вручную Config со скаляром не даёт локального запуска."""
+    config = Config()
+    config.backends = "docker"  # type: ignore[assignment]
+
+    with pytest.raises(InfrastructureError) as exc:
+        backend_from_profile(workdir=str(tmp_path / "work"), config=config)
+
+    assert "словар" in str(exc.value)
+
+
+def test_unknown_docker_key_is_infra_error():
+    """Опечатка `levle` не оставляет уровень по умолчанию молча."""
+    with pytest.raises(InfrastructureError) as exc:
+        DockerOptions.from_dict({"levle": "restricted"})
+
+    message = str(exc.value)
+    assert "неизвестный ключ" in message
+    assert "levle" in message
+
+
+def test_unknown_docker_key_through_section_is_infra_error():
+    with pytest.raises(InfrastructureError) as exc:
+        backend_config_from_dict({"type": "docker", "docker": {"mount": []}})
+
+    assert "mount" in str(exc.value)
+
+
+# --- приоритет рабочих значений -------------------------------------------
+
+
+def test_section_workdir_and_timeout_apply_when_not_given(tmp_path):
+    """Значения секции действуют, если вызывающий не передал свои."""
+    config = Config.from_dict(
+        {"backends": {"workdir": str(tmp_path / "from-section"), "timeout": 9}}
+    )
+
+    backend = backend_from_profile(config=config)
+    assert backend.workdir == str(tmp_path / "from-section")
+    assert backend.timeout == 9
+
+    explicit = backend_from_profile(
+        config=config, workdir=str(tmp_path / "from-call"), timeout=3
+    )
+    assert explicit.workdir == str(tmp_path / "from-call")
+    assert explicit.timeout == 3

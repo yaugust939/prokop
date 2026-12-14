@@ -397,6 +397,28 @@ def test_doctor_reports_ready_docker(tmp_path):
     assert "уровень workspace" in text
 
 
+def test_doctor_warns_about_scalar_backends_section(tmp_path):
+    """Скаляр вместо секции не считается локальным режимом."""
+    config = Config()
+    config.backends = "docker"  # type: ignore[assignment]
+    ctx = make_ctx(tmp_path, config_loader=lambda home: config, env={"PATH": ""})
+
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "-- docker: предупреждение: секция backends должна быть словарём" in out(ctx)
+
+
+def test_config_error_is_reported_as_usage_error(tmp_path):
+    """Кривая секция конфигурации — код 1 с сообщением, а не сбой исполнения."""
+
+    def loader(home: Path) -> Config:
+        return Config.from_dict({"backends": "docker"})
+
+    ctx = make_ctx(tmp_path, config_loader=loader)
+
+    assert main(["config", "show"], context=ctx) == EXIT_USAGE
+    assert "ошибка конфигурации" in err(ctx).lower()
+
+
 def test_memory_forget_all_clears_profile(tmp_path):
     """`memory forget --all`: JSONL и индекс пусты, отчёт с числами в --json."""
     import asyncio

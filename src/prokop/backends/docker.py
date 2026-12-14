@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import secrets
 import shlex
 import subprocess
@@ -73,6 +74,27 @@ CLEANUP_TIMEOUT = 10.0
 
 #: Код docker, означающий сбой самого CLI/демона, а не команды в контейнере.
 DOCKER_CLI_FAILURE = 125
+
+#: Ключи секции ``backends.docker``; неизвестный ключ — ошибка конфигурации.
+KNOWN_OPTION_KEYS = frozenset(
+    {
+        "image",
+        "level",
+        "docker_bin",
+        "network",
+        "user",
+        "read_only",
+        "tmpfs",
+        "pids_limit",
+        "cpus",
+        "memory",
+        "mounts",
+    }
+)
+
+#: Допустимое имя переменной окружения: docker получает только имена, а имя с
+#: ``=`` протащило бы значение прямо в argv.
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 #: Переменные, нужные самому docker CLI (значения остаются в окружении, не в argv).
 _CLI_ENV_KEYS = (
@@ -247,29 +269,26 @@ class DockerOptions:
 
         Разбор секции строже конструктора: это граница конфигурации, где
         ошибка обязана всплыть сразу и с точным текстом. Проверяются уровень,
-        сеть, обязательность ``user`` на уровне ``restricted`` и пути
-        дополнительных монтирований (``source`` должен существовать).
-        Неизвестные ключи игнорируются: секция расширяется соседними
-        задачами, и посторонний ключ не должен ломать запуск.
+        сеть, обязательность ``user`` на уровне ``restricted``, пути
+        дополнительных монтирований (``source`` должен существовать) и состав
+        ключей: неизвестный ключ — ошибка с его именем, а не тихое умолчание.
+        Опечатка вроде ``levle`` иначе оставила бы уровень ``workspace`` и
+        ослабила бы изоляцию без единого сообщения.
         """
         if not data:
             options = cls()
         else:
-            known = {
-                "image",
-                "level",
-                "docker_bin",
-                "network",
-                "user",
-                "read_only",
-                "tmpfs",
-                "pids_limit",
-                "cpus",
-                "memory",
-                "mounts",
-            }
+            unknown = sorted(set(data) - KNOWN_OPTION_KEYS)
+            if unknown:
+                raise InfrastructureError(
+                    "неизвестный ключ backends.docker: "
+                    + ", ".join(unknown)
+                    + " (допустимо: "
+                    + ", ".join(sorted(KNOWN_OPTION_KEYS))
+                    + ")"
+                )
             values = {
-                key: value for key, value in data.items() if key in known and value is not None
+                key: value for key, value in data.items() if value is not None
             }
             options = cls(**values)
         _validate_config_section(options)
@@ -350,7 +369,13 @@ def build_docker_argv(
     Порядок флагов фиксирован: сначала одноразовость и сеть, затем усиление
     изоляции, окружение, лимиты ресурсов, монтирование и рабочий каталог,
     в конце — образ и команда.
+
+    Путь рабочей копии проверяется тем же правилом, что и прочие монтирования
+    (запятая, кавычка, UNC): иначе docker вернул бы невнятный код `125` уже
+    после старта. Окружение передаётся только именами переменных.
     """
+    workspace = validate_mount_path(workspace, what="путь рабочей копии")
+
     level = options.level
     if level not in LEVELS:
         raise InfrastructureError(f"неизвестный уровень изоляции: {level!r}")
@@ -379,11 +404,16 @@ def build_docker_argv(
     if level != "privileged":
         command += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
 
-    # Окружение — только по именам: значения не попадают в argv.
+    # Окружение — только по именам: значения не попадают в argv. Имя с `=`
+    # или недопустимыми символами не форвардится: оно протащило бы значение.
     command += ["-e", "PYTHONUTF8"]
     for env_name in env_names:
-        if env_name and env_name != "PYTHONUTF8":
-            command += ["-e", str(env_name)]
+        name = str(env_name or "")
+        if not name or name == "PYTHONUTF8":
+            continue
+        if not _ENV_NAME_RE.match(name):
+            continue
+        command += ["-e", name]
 
     tmpfs = options.tmpfs if options.tmpfs is not None else (DEFAULT_TMPFS if read_only else ())
     for mount in tmpfs:
@@ -429,7 +459,11 @@ class DockerBackend(TerminalBackend):
         options = options or DockerOptions()
         super().__init__(workdir=workspace, timeout=timeout)
         self.options = options
-        self.workspace = Path(workspace).resolve() if workspace else Path.cwd().resolve()
+        raw_workspace = str(workspace) if workspace else str(Path.cwd())
+        # Путь рабочей копии уходит в `--mount`: проверяем до создания каталога,
+        # чтобы запятая/кавычка/UNC дали внятную ошибку, а не код 125 от docker.
+        validate_mount_path(raw_workspace, what="путь рабочей копии")
+        self.workspace = Path(raw_workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
         self._cwd = self.workspace
         self.dump_dir = Path(dump_dir) if dump_dir else (self.workspace / ".prokop_dumps")
@@ -605,7 +639,14 @@ class DockerBackend(TerminalBackend):
         оказаться в контейнере.
         """
         ambient = {key: os.environ[key] for key in _CLI_ENV_KEYS if key in os.environ}
-        return child_env(ambient, env)
+        # Явные значения фильтруются по форме имени: имя с `=` протащило бы
+        # значение в дочернее окружение как отдельную переменную.
+        explicit = {
+            str(key): str(value)
+            for key, value in (env or {}).items()
+            if _ENV_NAME_RE.match(str(key))
+        }
+        return child_env(ambient, explicit)
 
     def _resolve_cwd(self, cwd: Optional[str]) -> Path:
         """Каталог запуска: путь на хосте внутри рабочей копии."""
