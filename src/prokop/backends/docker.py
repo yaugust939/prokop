@@ -98,6 +98,71 @@ def container_name() -> str:
     return f"prokop-{secrets.token_hex(6)}"
 
 
+#: Символы, ломающие синтаксис ``--mount type=bind,source=…,target=…``.
+_MOUNT_FORBIDDEN = (",", '"')
+
+
+def validate_mount_path(value: str, *, what: str) -> str:
+    """Проверить путь монтирования: без запятой, кавычки и UNC.
+
+    Docker разбирает ``--mount`` как список ``ключ=значение`` через запятую,
+    поэтому такой путь нельзя передать без экранирования, которого у флага
+    нет; молчаливая подмена пути недопустима.
+    """
+    text = str(value or "").strip()
+    if not text:
+        raise InfrastructureError(f"{what} не задан")
+    for symbol in _MOUNT_FORBIDDEN:
+        if symbol in text:
+            name = "запятую" if symbol == "," else "кавычку"
+            raise InfrastructureError(
+                f"{what} не может содержать {name}: {text}"
+            )
+    if text.startswith("\\\\") or text.startswith("//"):
+        raise InfrastructureError(
+            f"UNC-путь не поддерживается docker --mount: {text}"
+        )
+    return text
+
+
+@dataclass(frozen=True)
+class DockerMount:
+    """Дополнительное bind-монтирование внутрь контейнера.
+
+    ``target`` — абсолютный POSIX-путь внутри контейнера; ``/workspace``
+    занят рабочей копией и потому запрещён. По умолчанию монтирование
+    только на чтение: писать в чужие каталоги контейнер не должен без
+    явного ``read_only: false``.
+    """
+
+    source: str
+    target: str
+    read_only: bool = True
+
+    def __post_init__(self) -> None:
+        source = validate_mount_path(self.source, what="источник монтирования")
+        target = validate_mount_path(self.target, what="целевой путь монтирования")
+        if not target.startswith("/"):
+            raise InfrastructureError(
+                f"целевой путь монтирования должен быть абсолютным: {target}"
+            )
+        normalized = posixpath.normpath(target)
+        if normalized in ("/", WORKSPACE) or normalized.startswith(WORKSPACE + "/"):
+            raise InfrastructureError(
+                f"целевой путь монтирования не может быть {normalized}: "
+                f"{WORKSPACE} занят рабочей копией"
+            )
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "target", normalized)
+
+    def argv_spec(self) -> str:
+        """Строка для ``--mount`` в формате docker."""
+        spec = f"type=bind,source={self.source},target={self.target}"
+        if self.read_only:
+            spec += ",readonly"
+        return spec
+
+
 @dataclass(frozen=True)
 class DockerOptions:
     """Настройки контейнерного бэкенда.
@@ -118,6 +183,8 @@ class DockerOptions:
     pids_limit: Optional[int] = None
     cpus: Optional[str] = None
     memory: Optional[str] = None
+    #: Дополнительные bind-монтирования (кроме рабочей копии в ``/workspace``).
+    mounts: tuple[DockerMount, ...] = ()
 
     def __post_init__(self) -> None:
         image = str(self.image or "").strip()
@@ -172,29 +239,101 @@ class DockerOptions:
                 raise InfrastructureError("пустое значение памяти контейнера")
             object.__setattr__(self, "memory", memory)
 
+        object.__setattr__(self, "mounts", _normalize_mounts(self.mounts))
+
     @classmethod
     def from_dict(cls, data: Optional[Mapping[str, Any]]) -> "DockerOptions":
         """Собрать настройки из секции конфигурации.
 
+        Разбор секции строже конструктора: это граница конфигурации, где
+        ошибка обязана всплыть сразу и с точным текстом. Проверяются уровень,
+        сеть, обязательность ``user`` на уровне ``restricted`` и пути
+        дополнительных монтирований (``source`` должен существовать).
         Неизвестные ключи игнорируются: секция расширяется соседними
         задачами, и посторонний ключ не должен ломать запуск.
         """
         if not data:
-            return cls()
-        known = {
-            "image",
-            "level",
-            "docker_bin",
-            "network",
-            "user",
-            "read_only",
-            "tmpfs",
-            "pids_limit",
-            "cpus",
-            "memory",
-        }
-        values = {key: value for key, value in data.items() if key in known and value is not None}
-        return cls(**values)
+            options = cls()
+        else:
+            known = {
+                "image",
+                "level",
+                "docker_bin",
+                "network",
+                "user",
+                "read_only",
+                "tmpfs",
+                "pids_limit",
+                "cpus",
+                "memory",
+                "mounts",
+            }
+            values = {
+                key: value for key, value in data.items() if key in known and value is not None
+            }
+            options = cls(**values)
+        _validate_config_section(options)
+        return options
+
+
+def _normalize_mounts(value: Any) -> tuple[DockerMount, ...]:
+    """Привести ``mounts`` к кортежу :class:`DockerMount`."""
+    if value is None:
+        return ()
+    if isinstance(value, DockerMount):
+        return (value,)
+    items = (value,) if isinstance(value, Mapping) else value
+    mounts: list[DockerMount] = []
+    for item in items:
+        if isinstance(item, DockerMount):
+            mounts.append(item)
+        elif isinstance(item, Mapping):
+            unknown = set(item) - {"source", "target", "read_only"}
+            if unknown:
+                raise InfrastructureError(
+                    "неизвестные ключи монтирования: " + ", ".join(sorted(unknown))
+                )
+            read_only = item.get("read_only", True)
+            mounts.append(
+                DockerMount(
+                    source=str(item.get("source") or ""),
+                    target=str(item.get("target") or ""),
+                    read_only=True if read_only is None else bool(read_only),
+                )
+            )
+        elif isinstance(item, (list, tuple)) and len(item) in (2, 3):
+            read_only = item[2] if len(item) == 3 else True
+            mounts.append(
+                DockerMount(
+                    source=str(item[0]),
+                    target=str(item[1]),
+                    read_only=bool(read_only),
+                )
+            )
+        else:
+            raise InfrastructureError(
+                f"монтирование должно быть словарём с source/target: {item!r}"
+            )
+    return tuple(mounts)
+
+
+def _validate_config_section(options: "DockerOptions") -> None:
+    """Проверить секцию конфигурации: то, что нельзя проверить в конструкторе.
+
+    Конструктор остаётся чистым (без обращения к файловой системе), поэтому
+    существование источников монтирования и обязательный ``user`` на уровне
+    ``restricted`` проверяются здесь — на границе разбора конфигурации.
+    """
+    if options.level == "restricted" and not str(options.user or "").strip():
+        raise InfrastructureError(
+            "уровень restricted требует явного user (U:G) в backends.docker.user"
+        )
+    for mount in options.mounts:
+        source = Path(mount.source).expanduser()
+        if not source.exists():
+            raise InfrastructureError(
+                f"источник монтирования не найден: {mount.source}"
+            )
 
 
 def build_docker_argv(
@@ -263,6 +402,8 @@ def build_docker_argv(
     if not writable_mount:
         mount_spec += ",readonly"
     command += ["--mount", mount_spec]
+    for extra_mount in options.mounts:
+        command += ["--mount", extra_mount.argv_spec()]
 
     rel = (workdir or "").strip("/")
     command += ["-w", f"{WORKSPACE}/{rel}" if rel else WORKSPACE]

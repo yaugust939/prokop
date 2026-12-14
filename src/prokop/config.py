@@ -273,6 +273,11 @@ class Config:
     gates: GatesConfig = field(default_factory=GatesConfig)
     #: Секция прогонов (``runs``): журнал ``log.jsonl`` и срез событий.
     runs: RunsConfig = field(default_factory=RunsConfig)
+    #: Секция терминальных бэкендов (``backends``): тип, признак включённости и
+    #: настройки контейнера. Хранится сырым словарём из YAML; строгий разбор —
+    #: в :mod:`prokop.backends.config`, чтобы схема не тянула зависимость на
+    #: docker-бэкенд.
+    backends: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -302,6 +307,7 @@ class Config:
         gates = GatesConfig.from_dict(data.get("gates"))
         runs = RunsConfig.from_dict(data.get("runs"))
         subagents = _parse_subagents(data.get("subagents"))
+        backends = data.get("backends")
         return cls(
             model=model,
             memory=memory,
@@ -316,6 +322,7 @@ class Config:
             gates=gates,
             runs=runs,
             subagents=subagents,
+            backends=backends if isinstance(backends, dict) else {},
         )
 
 

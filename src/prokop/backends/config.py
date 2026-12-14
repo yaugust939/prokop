@@ -1,16 +1,39 @@
-"""Выбор терминального бэкенда из конфигурации."""
+"""Выбор терминального бэкенда из конфигурации профиля.
+
+Секция ``backends`` профиля задаёт тип бэкенда (``local`` или ``docker``),
+признак включённости и настройки контейнера (``backends.docker``). Docker
+включается только явно: если он выбран, но выключен или недоступен, сборка
+бэкенда поднимает инфраструктурную ошибку — тихий откат на локальное
+исполнение запрещён, потому что он снимает заявленную изоляцию.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
 
 from prokop.backends.base import TerminalBackend
+from prokop.backends.docker import DockerBackend, DockerOptions
 from prokop.backends.errors import InfrastructureError
 from prokop.backends.local import LocalBackend
 
+if TYPE_CHECKING:  # конфигурация профиля импортируется лениво: без цикла пакетов
+    from prokop.config import Config
+
 #: Значение по умолчанию.
 DEFAULT_BACKEND_TYPE = "local"
+
+#: Строки, которые считаются «ложью» при разборе флага включённости.
+_FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n", "нет", "выкл", ""})
+
+
+def _enabled(value: Any, default: bool = True) -> bool:
+    """Разобрать флаг ``enabled`` из bool/строки/числа."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_STRINGS
+    return bool(value)
 
 
 @dataclass
@@ -18,12 +41,18 @@ class BackendConfig:
     """Конфигурация секции терминала."""
 
     type: str = DEFAULT_BACKEND_TYPE
+    #: Явное включение бэкенда: ``false`` у выбранного docker — ошибка.
+    enabled: bool = True
     workdir: Optional[str] = None
     timeout: Optional[float] = None
-    #: Специфичные для бэкендов настройки (образы, хосты и т.д.).
-    extra: dict = None  # type: ignore[assignment]
+    #: Специфичные для бэкендов настройки (хосты и т.д.).
+    extra: dict = field(default_factory=dict)
+    #: Настройки контейнера; ``None`` — секция ``backends.docker`` не задана.
+    docker: Optional[DockerOptions] = None
 
     def __post_init__(self) -> None:
+        self.type = str(self.type or DEFAULT_BACKEND_TYPE).strip().lower()
+        self.enabled = _enabled(self.enabled)
         if self.extra is None:
             self.extra = {}
 
@@ -36,25 +65,103 @@ def resolve_backend(
 ) -> TerminalBackend:
     """Построить бэкенд по конфигурации.
 
-    Неизвестный тип — инфраструктурный сбой (не путать со сбоем команды).
+    Неизвестный тип, выключенный или недоступный Docker — инфраструктурный
+    сбой (не путать со сбоем команды): подменять бэкенд молча запрещено.
     """
-    if config.type == "local":
+    backend_type = config.type or DEFAULT_BACKEND_TYPE
+    if backend_type == "local":
         return LocalBackend(
             workdir=config.workdir,
             timeout=config.timeout,
             snapshot_path=snapshot_path,
             dump_dir=dump_dir,
         )
+    if backend_type == "docker":
+        if not config.enabled:
+            raise InfrastructureError(
+                "Docker выбран, но выключен: backends.enabled=false "
+                "(тихий откат на local запрещён)"
+            )
+        return DockerBackend(
+            workspace=config.workdir,
+            options=config.docker or DockerOptions(),
+            timeout=config.timeout,
+            dump_dir=dump_dir,
+        )
     raise InfrastructureError(f"Неизвестный тип бэкенда: {config.type}")
 
 
 def backend_config_from_dict(data: dict | None) -> BackendConfig:
-    """Собрать конфигурацию бэкенда из словаря секции терминала."""
+    """Собрать конфигурацию бэкенда из секции ``backends`` профиля.
+
+    Секция ``backends.docker`` разбирается строго: ошибка конфигурации
+    поднимается здесь, до запуска команд.
+    """
     if not data:
         return BackendConfig()
+    if not isinstance(data, dict):
+        raise InfrastructureError("секция backends должна быть словарём")
+
+    backend_type = str(data.get("type") or DEFAULT_BACKEND_TYPE).strip().lower()
+    docker_raw = data.get("docker")
+    docker: Optional[DockerOptions]
+    if docker_raw is not None:
+        if not isinstance(docker_raw, dict):
+            raise InfrastructureError("секция backends.docker должна быть словарём")
+        docker = DockerOptions.from_dict(docker_raw)
+    elif backend_type == "docker":
+        docker = DockerOptions()
+    else:
+        docker = None
+
     return BackendConfig(
-        type=data.get("type") or DEFAULT_BACKEND_TYPE,
+        type=backend_type,
+        enabled=_enabled(data.get("enabled"), True),
         workdir=data.get("workdir"),
         timeout=data.get("timeout"),
-        extra={k: v for k, v in data.items() if k not in ("type", "workdir", "timeout")},
+        extra={
+            key: value
+            for key, value in data.items()
+            if key not in ("type", "enabled", "workdir", "timeout", "docker")
+        },
+        docker=docker,
+    )
+
+
+def profile_config() -> "Config":
+    """Конфигурация активного профиля (ленивый импорт против цикла пакетов)."""
+    from prokop.config import load_config
+    from prokop.home import home_dir
+
+    return load_config(home_dir())
+
+
+def backend_from_profile(
+    *,
+    workdir: Optional[str] = None,
+    timeout: Optional[float] = None,
+    config: Optional["Config"] = None,
+    snapshot_path: Optional[str] = None,
+    dump_dir: Optional[str] = None,
+) -> TerminalBackend:
+    """Собрать бэкенд по секции ``backends`` профиля.
+
+    Это единственная точка, через которую инструмент терминала и условие
+    графа узнают выбранный бэкенд: конфигурация профиля читается здесь, а не
+    в вызывающем коде, поэтому выбор нельзя обойти по недосмотру.
+    """
+    if config is None:
+        config = profile_config()
+    section = getattr(config, "backends", None) or {}
+    if not isinstance(section, dict):
+        raise InfrastructureError("секция backends должна быть словарём")
+    data: dict[str, Any] = dict(section)
+    if workdir is not None:
+        data["workdir"] = workdir
+    if timeout is not None:
+        data["timeout"] = timeout
+    return resolve_backend(
+        backend_config_from_dict(data),
+        snapshot_path=snapshot_path,
+        dump_dir=dump_dir,
     )
