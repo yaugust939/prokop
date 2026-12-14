@@ -1,0 +1,78 @@
+# Tasks: prokop-ssh-backend
+
+Волна 1 — контракт бэкенда и спека (T1, T2); волна 2 — выбор из
+конфигурации, CLI (`--backend`, `doctor`), версия и документация.
+
+## 1. Спека (T-00)
+
+- [x] 1.1 `.openspec.yaml`, `proposal.md`, `design.md`, `tasks.md` change'а
+- [x] 1.2 Дельта `specs/backends/spec.md`: ssh opt-in, argv клиента,
+  POSIX-цитирование, рабочий каталог без синхронизации, запрет окружения,
+  категории `255`, проверка ключа хоста, белый список опций, строгая секция,
+  таймаут, диагностика без сети
+- [x] 1.3 `openspec validate prokop-ssh-backend --strict` — valid
+- [x] 1.4 `openspec validate --all --strict` — 0 failed
+
+## 2. Бэкенд (T1)
+
+- [x] 2.1 `backends/ssh.py`: `SSHOptions` (frozen, `__post_init__`,
+  `from_dict`, `KNOWN_OPTION_KEYS`, `_validate_config_section`)
+- [x] 2.2 Чистые `build_ssh_argv(options, remote_workdir=…, argv=…)` и
+  `build_remote_command(remote_workdir, argv)`; ровно один элемент после хоста
+- [x] 2.3 POSIX-цитирование каждого элемента argv, `cd … && exec …`
+- [x] 2.4 `SSHBackend.run`/`run_argv`: env запрещён, `cd` без соединения,
+  локальный cwd → `remote_workdir`, выход за корень — ошибка
+- [x] 2.5 Классификация `255` по stderr (`network`, `auth`, `host_key`,
+  `identity`, `config`), провал `cd`-префикса, нераспознанный `255` — результат
+- [x] 2.6 Таймаут с `kill_tree`, `timed_out=True`, код `-1`; обрезка вывода и
+  файл-свалка `0600`
+- [x] 2.7 Белый список `ssh_options`; `ProxyCommand`/`LocalCommand`/
+  `PermitLocalCommand`/`KnownHostsCommand`/`Match`/`Hostname` — ошибка с
+  именем ключа
+- [x] 2.8 `_cli_env` — только белый список клиентских переменных,
+  `os.environ` не форвардится
+- [x] 2.9 `pytest tests -q` — без регрессий (2245 passed, 2 skipped)
+
+## 3. Тесты бэкенда (T1.5, тестировщик)
+
+- [ ] 3.1 `tests/test_ssh_backend.py`: фейковый клиент в `tmp_path`
+  (`ssh_bin = [python, fake.py]`), без сети и бинарных ассетов
+- [ ] 3.2 Golden argv: порядок флагов, один элемент после хоста, keepalive,
+  `IdentitiesOnly` только с ключом
+- [ ] 3.3 Инъекции: `;`, `&&`, `$(…)`, кавычки, пробел — остаются одним
+  словом после `shlex.split`
+- [ ] 3.4 Коды: 0, 126, 254 — результат; 255 с каждой категорией — ошибка;
+  255 без признака — результат; `OSError` — ошибка
+- [ ] 3.5 Таймаут: `timed_out`, код `-1`, процесс не остаётся
+- [ ] 3.6 `from_dict`: неизвестный ключ, битый хост/порт/user/workdir,
+  отсутствующий ключ, отсутствующий каталог known_hosts
+
+## 4. Выбор из конфигурации (T3, волна 2)
+
+- [ ] 4.1 `backends/config.py`: тип `ssh` строит `SSHBackend` из секции
+  `backends.ssh`; `SSHOptions.from_dict` — единственная точка разбора
+- [ ] 4.2 Тихий откат запрещён: `enabled: false` при выбранном ssh —
+  `InfrastructureError`, локальное исполнение не подставляется
+- [ ] 4.3 `enabled: true` без `host`/`remote_workdir` — ошибка конфигурации
+  на разборе, а не при первой команде
+
+## 5. CLI (T4, волна 2)
+
+- [ ] 5.1 `doctor`: наличие клиента (`<ssh_bin…> -V`) без подключения к хосту,
+  без чтения ключей и записи known_hosts
+- [ ] 5.2 Вывод: бэкенд, хост, порт, пользователь, режим проверки ключа;
+  недоступный клиент — предупреждение, а не сбой
+- [ ] 5.3 `--backend`/секция профиля: ssh выбирается только явно
+
+## 6. Версия и документация (T7, волна 2)
+
+- [ ] 6.1 Версия `0.12.0` (`pyproject.toml`, `prokop.__version__`), раздел
+  `[0.12.0]` в `CHANGELOG.md` с известными ограничениями (нет
+  синхронизации, нет `ControlMaster`, POSIX-оболочка)
+- [ ] 6.2 Доки: `PRODUCT_SPEC`, `README`, `GUIDE` (раздел «Удалённый бэкенд
+  SSH»), `PARITY`, `EVOLUTION`/`ROADMAP`/`BACKLOG` — SSH закрыт
+
+## 7. После приёмки (вне задач волны)
+
+- [ ] 7.1 `openspec archive prokop-ssh-backend` — только после G4 и мержа
+  интегратором; в этом прогоне change остаётся открытым
