@@ -17,6 +17,14 @@ from typing import Any, Mapping, Optional
 
 from prokop.backends.base import TerminalBackend
 from prokop.backends.errors import InfrastructureError
+from prokop.backends.execution import (
+    CD_RE,
+    OUTPUT_ENCODING,
+    UTF8_ENV,
+    child_env,
+    detect_cd,
+    kill_tree,
+)
 from prokop.backends.result import (
     DEFAULT_MAX_OUTPUT_CHARS,
     CommandResult,
@@ -27,40 +35,24 @@ from prokop.backends.snapshot import SessionSnapshot, DEFAULT_EXCLUDED_VARS
 
 DEFAULT_TIMEOUT = 120.0
 
-#: Переменные, включающие UTF-8-режим вывода у дочернего процесса.
-UTF8_ENV: dict[str, str] = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+#: Имена примитивов сохранены как атрибуты модуля: их импортирует внешний код.
+_child_env = child_env
+_CD_RE = CD_RE
+_kill_tree = kill_tree
 
-#: Кодировка вывода команд: не зависит от локали платформы.
-OUTPUT_ENCODING = "utf-8"
-
-
-def _child_env(
-    ambient: Optional[Mapping[str, str]] = None,
-    *overrides: Optional[Mapping[str, str]],
-) -> dict[str, str]:
-    """Собрать окружение дочернего процесса.
-
-    Порядок приоритетов:
-
-    1. окружение процесса (``ambient``);
-    2. UTF-8-режим вывода — перекрывает окружение процесса, чтобы результат
-       не зависел от локали и переменных машины;
-    3. явные слои вызывающего кода (аргумент команды, снимок сессии) — их
-       значения важнее, они не перезаписываются.
-    """
-    merged: dict[str, str] = dict(ambient or {})
-    merged.update(UTF8_ENV)
-    for layer in overrides:
-        if layer:
-            merged.update(layer)
-    return merged
+__all__ = [
+    "LocalBackend",
+    "DEFAULT_TIMEOUT",
+    "OUTPUT_ENCODING",
+    "UTF8_ENV",
+    "_child_env",
+    "_CD_RE",
+    "_kill_tree",
+]
 
 #: Разбор присваиваний переменных окружения для персистентности.
 _EXPORT_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 _SET_RE = re.compile(r"^\s*set\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$", re.IGNORECASE)
-
-#: Последний ``cd <путь>`` в цепочке команд определяет итоговую директорию.
-_CD_RE = re.compile(r"(?:^|[&|;])\s*cd(?:\s+|\s*/\S+\s+)([^&|;\r\n]+)", re.IGNORECASE)
 
 
 class LocalBackend(TerminalBackend):
@@ -212,16 +204,7 @@ class LocalBackend(TerminalBackend):
 
     def _detect_cd(self, command: str) -> Optional[str]:
         """Извлечь итоговую директорию из последнего ``cd`` в команде."""
-        matches = list(_CD_RE.finditer(command))
-        if not matches:
-            return None
-        target = matches[-1].group(1).strip().strip('"').strip("'")
-        if not target:
-            return str(Path.home())
-        path = Path(target).expanduser()
-        if not path.is_absolute():
-            path = self._cwd / path
-        return str(path.resolve())
+        return detect_cd(command, str(self._cwd))
 
     def _persist_exports(self, command: str) -> None:
         """Best-effort: сохранить `export NAME=value`/`set NAME=value` в снимок."""
@@ -235,22 +218,4 @@ class LocalBackend(TerminalBackend):
     @staticmethod
     def _kill_tree(proc: subprocess.Popen) -> None:
         """Принудительно убить процесс (и по возможности его детей)."""
-        try:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            else:
-                import signal
-
-                sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-                os.killpg(os.getpgid(proc.pid), sig)
-        except (OSError, ProcessLookupError):
-            pass
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        kill_tree(proc)
