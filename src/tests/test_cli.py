@@ -214,6 +214,7 @@ def test_text_mode_is_default(tmp_path):
         ["providers", "list"],
         ["cron", "list"],
         ["cron", "tick"],
+        ["gateway", "status"],
     ],
 )
 def test_local_commands_work_without_key(tmp_path, argv):

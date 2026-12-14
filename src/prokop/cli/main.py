@@ -303,6 +303,27 @@ def build_parser() -> argparse.ArgumentParser:
     graph_show_p.add_argument("run_id", help="идентификатор прогона")
     _add_json_flag(graph_show_p)
 
+    # gateway
+    gateway_p = sub.add_parser("gateway", help="гейтвей: опрос платформ и состояние")
+    gateway_sub = gateway_p.add_subparsers(
+        dest="gateway_command", metavar="<подкоманда>"
+    )
+    gateway_run_p = gateway_sub.add_parser(
+        "run", help="запустить гейтвей (опрос платформ до остановки)"
+    )
+    gateway_run_p.add_argument(
+        "--once", action="store_true", help="один проход опроса и дренаж"
+    )
+    gateway_run_p.add_argument(
+        "--drain-seconds",
+        type=float,
+        default=None,
+        help="окно дренажа активных ходов, секунд (иначе из конфигурации)",
+    )
+    _add_json_flag(gateway_run_p)
+    gateway_status_p = gateway_sub.add_parser("status", help="состояние гейтвея")
+    _add_json_flag(gateway_status_p)
+
     # chat
     chat_p = sub.add_parser("chat", help="интерактивный цикл ходов")
     chat_p.add_argument("--model", help="модель (иначе из конфигурации)")
@@ -515,6 +536,18 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "show":
             return commands.graph_show(ctx, args.run_id)
         raise CliError(f"неизвестная подкоманда graph {sub!r}", EXIT_USAGE)
+
+    if command == "gateway":
+        sub = _require_subcommand(args.gateway_command, "gateway", "run|status")
+        if sub == "run":
+            return commands.gateway_run(
+                ctx,
+                once=bool(args.once),
+                drain_seconds=args.drain_seconds,
+            )
+        if sub == "status":
+            return commands.gateway_status(ctx)
+        raise CliError(f"неизвестная подкоманда gateway {sub!r}", EXIT_USAGE)
 
     if command == "chat":
         return commands.chat(ctx, provider=args.provider, model=args.model)

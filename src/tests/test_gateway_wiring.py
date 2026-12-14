@@ -1,0 +1,272 @@
+"""Тесты связки CLI ↔ гейтвей: подкоманда `gateway` без сети.
+
+Проверяется то, что видит человек и скрипт: `status` работает без ключа модели
+и без сети, `run` без токена платформы — ошибка конфигурации, `run --once` с
+подменённым рантаймом проходит, `--json` валиден, занятая блокировка профиля
+даёт код ошибки исполнения, значения токенов не печатаются.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+
+from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, Context
+from prokop.cli.main import EXIT_OK, main
+from prokop.config import Config
+from prokop.gateway.state import GatewayState
+from prokop.lockfile import FileLock
+
+#: Ключ модели: нужен только команде `run`, `status` работает без него.
+ENV = {
+    "DEEPSEEK_API_KEY": "test-model-key",
+    "PROKOP_TELEGRAM_TOKEN": "123456:SECRET-TELEGRAM-TOKEN",
+}
+
+#: Включённая секция гейтвея с одной платформой.
+GATEWAY = {
+    "enabled": True,
+    "platforms": {"telegram": {"enabled": True, "allow_all": True}},
+}
+
+
+def gateway_config_loader(section: Optional[dict[str, Any]]):
+    """Загрузчик конфигурации профиля с заданной секцией гейтвея."""
+
+    def loader(home: Path) -> Config:
+        config = Config()
+        config.model.provider = "deepseek"
+        config.model.model = "deepseek-chat"
+        config.gateway = dict(section or {})
+        return config
+
+    return loader
+
+
+def make_ctx(
+    tmp_path: Path,
+    *,
+    gateway: Optional[dict[str, Any]] = None,
+    env: Optional[dict[str, str]] = None,
+    **overrides: Any,
+) -> Context:
+    ctx = Context(
+        home=tmp_path / "home",
+        profile="test",
+        env=env if env is not None else {},
+        stdin=io.StringIO(),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        config_loader=gateway_config_loader(gateway),
+    )
+    for name, value in overrides.items():
+        setattr(ctx, name, value)
+    return ctx
+
+
+def out(ctx: Context) -> str:
+    return ctx.stdout.getvalue()
+
+
+def err(ctx: Context) -> str:
+    return ctx.stderr.getvalue()
+
+
+class FakeRuntime:
+    """Рантайм-заглушка: записывает режим запуска и отдаёт состояние."""
+
+    def __init__(self) -> None:
+        self.calls: list[bool] = []
+        self.state = GatewayState(profile="test")
+        self.state.bump("delivered", 3)
+        self.adapters = [SimpleNamespace(platform="telegram")]
+
+    async def run(self, once: bool = False) -> None:
+        self.calls.append(once)
+
+
+# --- status ----------------------------------------------------------------
+
+
+def test_status_on_empty_profile(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["gateway", "status"], context=ctx) == EXIT_OK
+
+    text = out(ctx)
+    assert "гейтвей: выключен" in text
+    assert "процесс: не запущен" in text
+    assert "платформы: не настроены" in text
+
+
+def test_status_json_is_valid_and_tells_about_disabled_gateway(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["--json", "gateway", "status"], context=ctx) == EXIT_OK
+
+    payload = json.loads(out(ctx))
+    assert payload["enabled"] is False
+    assert payload["running"] is False
+    assert payload["profile"] == "test"
+    assert payload["platforms"] == []
+    assert payload["pending"] == []
+    assert payload["state_path"].endswith("state.json")
+
+
+def test_status_shows_platforms_and_token_presence(tmp_path):
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    assert main(["--json", "gateway", "status"], context=ctx) == EXIT_OK
+
+    payload = json.loads(out(ctx))
+    assert payload["enabled"] is True
+    telegram = payload["platforms"][0]
+    assert telegram["platform"] == "telegram"
+    assert telegram["enabled"] is True
+    assert telegram["token_present"] is True
+    assert telegram["token_env"] == "PROKOP_TELEGRAM_TOKEN"
+
+
+def test_status_reports_pending_sessions_from_state(tmp_path):
+    state = GatewayState(profile="test")
+    state.mark_pending("telegram:dm:100", "дренаж")
+    state.save(tmp_path / "home" / "gateway" / "state.json")
+
+    ctx = make_ctx(tmp_path)
+    assert main(["gateway", "status"], context=ctx) == EXIT_OK
+    assert "ожидают возобновления: 1" in out(ctx)
+    assert "telegram:dm:100" in out(ctx)
+
+
+def test_status_does_not_print_token_value(tmp_path):
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    assert main(["gateway", "status"], context=ctx) == EXIT_OK
+    assert "SECRET-TELEGRAM-TOKEN" not in out(ctx)
+    assert "PROKOP_TELEGRAM_TOKEN" in out(ctx)
+
+
+def test_status_works_without_model_key(tmp_path):
+    """Локальная команда: ни ключа модели, ни сети."""
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env={"PROKOP_TELEGRAM_TOKEN": "t"})
+    assert main(["gateway", "status"], context=ctx) == EXIT_OK
+
+
+# --- run -------------------------------------------------------------------
+
+
+def test_run_without_token_is_usage_error(tmp_path):
+    env = {"DEEPSEEK_API_KEY": "test-model-key"}
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=env)
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_USAGE
+
+    text = err(ctx)
+    assert "PROKOP_TELEGRAM_TOKEN" in text
+    assert "SECRET-TELEGRAM-TOKEN" not in text
+
+
+def test_run_with_disabled_gateway_is_usage_error(tmp_path):
+    ctx = make_ctx(tmp_path, gateway={}, env=ENV)
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_USAGE
+    assert "gateway.enabled" in err(ctx)
+
+
+def test_run_without_enabled_platforms_is_usage_error(tmp_path):
+    gateway = {"enabled": True, "platforms": {"telegram": {"enabled": False}}}
+    ctx = make_ctx(tmp_path, gateway=gateway, env=ENV)
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_USAGE
+    assert "ни одна платформа" in err(ctx)
+
+
+def test_run_once_with_fake_runtime(tmp_path):
+    runtime = FakeRuntime()
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    ctx.gateway_runtime_factory = lambda: runtime
+
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_OK
+    assert runtime.calls == [True]
+    assert "остановлен" in out(ctx)
+
+
+def test_run_json_payload(tmp_path):
+    runtime = FakeRuntime()
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    ctx.gateway_runtime_factory = lambda: runtime
+
+    assert main(["--json", "gateway", "run", "--once"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+
+    assert payload["once"] is True
+    assert payload["profile"] == "test"
+    assert payload["platforms"] == ["telegram"]
+    assert payload["stats"]["delivered"] == 3
+    assert payload["pending"] == []
+    assert payload["model"] == "deepseek-chat"
+
+
+def test_run_passes_drain_seconds_flag_and_runs_until_stop(tmp_path):
+    """Без `--once` рантайм запускается в долгом режиме."""
+    runtime = FakeRuntime()
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    ctx.gateway_runtime_factory = lambda: runtime
+
+    assert main(["gateway", "run", "--drain-seconds", "5"], context=ctx) == EXIT_OK
+    assert runtime.calls == [False]
+
+
+def test_run_with_busy_lock_is_runtime_error(tmp_path):
+    """Занятая блокировка профиля — ошибка исполнения, а не «второй гейтвей»."""
+    holder = FileLock(tmp_path / "home" / "gateway" / "gateway.lock", timeout=1.0)
+    assert holder.acquire() is True
+    try:
+        ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+        assert main(["gateway", "run", "--once"], context=ctx) == EXIT_RUNTIME
+        assert "уже запущен" in err(ctx)
+    finally:
+        holder.release()
+
+
+def test_run_releases_lock_after_once(tmp_path):
+    """Успешный проход не оставляет профиль залоченным."""
+    holder = FileLock(tmp_path / "home" / "gateway" / "gateway.lock", timeout=0.2)
+
+    runtime = FakeRuntime()
+
+    async def run_with_lock(once: bool = False) -> None:
+        assert holder.acquire() is True
+        holder.release()
+
+    runtime.run = run_with_lock  # type: ignore[method-assign]
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    ctx.gateway_runtime_factory = lambda: runtime
+
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_OK
+    assert holder.acquire() is True
+    holder.release()
+
+
+def test_missing_subcommand_is_usage_error(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["gateway"], context=ctx) == EXIT_USAGE
+    assert "укажите подкоманду" in err(ctx)
+
+
+# --- экспорт пакета --------------------------------------------------------
+
+
+def test_gateway_package_exports_public_api():
+    import prokop.gateway as gateway
+
+    for name in (
+        "AddressingPolicy",
+        "VkAdapter",
+        "GatewayState",
+        "GatewayRuntime",
+        "gateway_config_from_dict",
+        "build_adapters",
+    ):
+        assert hasattr(gateway, name), name
+        assert name in gateway.__all__, name
+
+    # Прежние экспорты не сломаны.
+    for name in ("Gateway", "SenderGate", "AgentCache", "InboundEvent"):
+        assert hasattr(gateway, name), name

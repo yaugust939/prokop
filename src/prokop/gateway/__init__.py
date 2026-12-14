@@ -2,20 +2,31 @@
 
 Подсистемы: ключ сессии, нормализованное событие, контракт адаптера,
 авторизация отправителя, защита от параллельных ходов, кэш агентов по
-сессиям, подготовка ответа, оркестратор гейтвея. Реализовано по
-``specs/gateway`` и ``specs/messaging`` без обращения к эталону.
+сессиям, подготовка ответа, оркестратор гейтвея, адаптеры платформ
+(Telegram, MAX, VK), политика адресации, состояние профиля и рантайм
+опроса. Реализовано по ``specs/gateway`` и ``specs/messaging`` без
+обращения к эталону.
 """
 
 from prokop.gateway.adapters import (
     ChatInfo,
     ErrorCategory,
     PlatformAdapter,
+    PollingAdapter,
     SendError,
     SendResult,
     is_retryable,
 )
+from prokop.gateway.addressing import AddressDecision, AddressingPolicy, is_addressed
 from prokop.gateway.auth import AuthDecision, SenderGate, UnauthorizedPolicy
 from prokop.gateway.cache import AgentCache, ResponseCache
+from prokop.gateway.config import (
+    GatewayConfig,
+    PlatformConfig,
+    build_adapters,
+    build_authorizer,
+    gateway_config_from_dict,
+)
 from prokop.gateway.engine import Gateway, HandleOutcome, HandleResult
 from prokop.gateway.events import (
     CONTROL_NEW,
@@ -30,6 +41,7 @@ from prokop.gateway.events import (
 from prokop.gateway.guard import Admit, SessionGuard, TurnMode
 from prokop.gateway.hooks import TurnContext, TurnHooks, TurnVerdict
 from prokop.gateway.keys import CHANNEL, DM, GROUP, session_key
+from prokop.gateway.max import MaxAdapter
 from prokop.gateway.response import (
     mask_secrets,
     prepare_response,
@@ -37,6 +49,10 @@ from prokop.gateway.response import (
     sanitize_surrogates,
     truncate,
 )
+from prokop.gateway.runtime import GatewayRuntime
+from prokop.gateway.state import GatewayState
+from prokop.gateway.telegram import TelegramAdapter
+from prokop.gateway.vk import VkAdapter
 
 __all__ = [
     # keys
@@ -55,11 +71,29 @@ __all__ = [
     "CONTROL_RESET",
     # adapters
     "PlatformAdapter",
+    "PollingAdapter",
     "SendResult",
     "SendError",
     "ErrorCategory",
     "ChatInfo",
     "is_retryable",
+    # адаптеры платформ
+    "TelegramAdapter",
+    "MaxAdapter",
+    "VkAdapter",
+    # адресация
+    "AddressingPolicy",
+    "AddressDecision",
+    "is_addressed",
+    # config
+    "GatewayConfig",
+    "PlatformConfig",
+    "gateway_config_from_dict",
+    "build_adapters",
+    "build_authorizer",
+    # state / runtime
+    "GatewayState",
+    "GatewayRuntime",
     # auth
     "SenderGate",
     "AuthDecision",

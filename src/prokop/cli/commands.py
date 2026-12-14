@@ -31,6 +31,15 @@ from prokop.cron.store import JobStore
 from prokop.cron.ticker import Ticker, add_job
 from prokop.gates.decide import GateRuntime
 from prokop.gates.store import GateStore
+from prokop.gateway.cache import AgentCache
+from prokop.gateway.config import (
+    GatewayConfig,
+    build_adapters,
+    build_authorizer,
+    gateway_config_from_dict,
+)
+from prokop.gateway.runtime import GatewayRuntime
+from prokop.gateway.state import LOCK_FILENAME, STATE_FILENAME, GatewayState
 from prokop.graph.model import Graph
 from prokop.graph.runner import (
     RUN_DENIED,
@@ -54,6 +63,7 @@ from prokop.learning.candidate import (
 )
 from prokop.learning.nudge import NudgeHook
 from prokop.learning.practices import import_practices
+from prokop.lockfile import FileLock, LockError
 from prokop.logging_setup import get_logger
 from prokop.loop.turn import AgentTurn
 from prokop.mcp.client import McpClient
@@ -69,7 +79,7 @@ from prokop.memory.factory import (
 from prokop.memory.file_provider import FileMemoryProvider
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
-from prokop.paths import database_path
+from prokop.paths import GATEWAY_DIR, database_path
 from prokop.providers.registry import ProviderRegistry
 from prokop.runs import export as run_export
 from prokop.runs import state as turn_state
@@ -165,6 +175,9 @@ class Context:
     #: Фабрика runtime графа ``() -> runtime`` (тесты подменяют); ``None`` —
     #: собрать по конфигурации делегирования на первом шаге графа.
     graph_runtime_factory: Optional[Callable[[], Any]] = None
+    #: Фабрика рантайма гейтвея ``() -> runtime`` (тесты подменяют); ``None`` —
+    #: собрать адаптеры и рантайм по секции ``gateway`` профиля.
+    gateway_runtime_factory: Optional[Callable[..., Any]] = None
 
 
 def make_context(
@@ -2613,3 +2626,242 @@ async def _deliver_pending_turns(
         history,
         getattr(runtime.subagents, "delivery_max_turns", 0),
     )
+
+# --- гейтвей -------------------------------------------------------------
+
+
+class _GatewaySession:
+    """История одной сессии гейтвея (агент в смысле ``AgentCache``).
+
+    Гейтвей держит по объекту на сессию: история хода переиспользуется между
+    сообщениями, поэтому префикс промпта остаётся в кэше провайдера. Выгрузка
+    кэша просто отпускает историю — освобождать нечего.
+    """
+
+    def __init__(self) -> None:
+        self.history: Optional[list[Any]] = None
+
+
+def _gateway_dir(ctx: Context) -> Path:
+    """Каталог состояния гейтвея профиля (по ``ctx.home``, не по окружению)."""
+    return ctx.home / GATEWAY_DIR
+
+
+def _gateway_state_file(ctx: Context) -> Path:
+    return _gateway_dir(ctx) / STATE_FILENAME
+
+
+def _gateway_lock_file(ctx: Context) -> Path:
+    return _gateway_dir(ctx) / LOCK_FILENAME
+
+
+def _gateway_config(ctx: Context) -> tuple[Config, GatewayConfig]:
+    """Конфигурация профиля и разобранная секция гейтвея."""
+    config = ctx.config_loader(ctx.home)
+    return config, gateway_config_from_dict(getattr(config, "gateway", None))
+
+
+def _gateway_locked(ctx: Context) -> bool:
+    """Держит ли блокировку профиля живой процесс гейтвея.
+
+    Проба честная: пытаемся взять блокировку без ожидания. Взяли — свободно
+    (и сразу отпускаем); не взяли — гейтвей запущен. Никаких значений токенов
+    и содержимого состояния здесь не читается.
+    """
+    probe = FileLock(_gateway_lock_file(ctx), timeout=0.0)
+    if probe.acquire():
+        probe.release()
+        return False
+    return True
+
+
+def _gateway_platforms(
+    gw: GatewayConfig, state: GatewayState, env: Mapping[str, str]
+) -> list[dict[str, Any]]:
+    """Состояние платформ: включена ли, задан ли токен (только имя), курсор."""
+    rows: list[dict[str, Any]] = []
+    for name in sorted(gw.platforms):
+        platform = gw.platforms[name]
+        token_present = bool((env.get(platform.token_env) or "").strip())
+        rows.append(
+            {
+                "platform": name,
+                "enabled": platform.enabled,
+                "token_env": platform.token_env,
+                "token_present": token_present,
+                "group_id": platform.group_id,
+                "cursor": state.cursor_for(name),
+            }
+        )
+    return rows
+
+
+def _gateway_text(
+    ctx: Context,
+    gw: GatewayConfig,
+    state: GatewayState,
+    platforms: list[dict[str, Any]],
+    running: bool,
+) -> str:
+    """Человеческий отчёт о состоянии гейтвея (без секретов)."""
+    lines = [
+        f"гейтвей: {'включён' if gw.enabled else 'выключен (gateway.enabled)'}",
+        f"профиль: {ctx.profile}",
+        f"режим хода: {gw.turn_mode}, упоминание {'требуется' if gw.require_mention else 'не требуется'}",
+    ]
+    if running:
+        pid = f", pid {state.pid}" if state.pid else ""
+        lines.append(f"процесс: запущен{pid}")
+    else:
+        lines.append("процесс: не запущен")
+    if platforms:
+        lines.append("платформы:")
+        for row in platforms:
+            mark = "+" if row["token_present"] else "-"
+            flag = "вкл" if row["enabled"] else "выкл"
+            cursor = row["cursor"] if row["cursor"] is not None else "—"
+            lines.append(
+                f"  {flag} {row['platform']}: токен {mark} {row['token_env']}, "
+                f"курсор {cursor}"
+            )
+    else:
+        lines.append("платформы: не настроены")
+    pending = state.list_pending()
+    lines.append(f"ожидают возобновления: {len(pending)}")
+    for session in pending:
+        lines.append(f"  {session}")
+    if state.pid and not running:
+        lines.append("состояние: прошлый процесс не остановился штатно (дренаж не выполнен)")
+    return "\n".join(lines)
+
+
+def gateway_status(ctx: Context) -> Result:
+    """Состояние гейтвея профиля: без ключа модели и без сети."""
+    _, gw = _gateway_config(ctx)
+    state = GatewayState.load(_gateway_state_file(ctx))
+    running = _gateway_locked(ctx)
+    platforms = _gateway_platforms(gw, state, ctx.env)
+
+    data = {
+        "profile": ctx.profile,
+        "enabled": gw.enabled,
+        "running": running,
+        "pid": state.pid,
+        "started_at": state.started_at,
+        "turn_mode": gw.turn_mode,
+        "require_mention": gw.require_mention,
+        "platforms": platforms,
+        "pending": state.list_pending(),
+        "seen": len(state.seen),
+        "stats": dict(state.stats),
+        "state_path": str(_gateway_state_file(ctx)),
+        "lock_path": str(_gateway_lock_file(ctx)),
+    }
+    return Result(data=data, text=_gateway_text(ctx, gw, state, platforms, running))
+
+
+def _gateway_run_turn(
+    ctx: Context,
+    cache: AgentCache,
+    profile: Any,
+    api_key: str,
+    model_name: str,
+) -> Callable[[str, str], Any]:
+    """Ход гейтвея: история сессии из кэша агентов, текст — байт-в-байт.
+
+    Возвращается объект хода целиком: движок гейтвея сам различает успех и
+    сбой (``failed``/``final_response``) и решает, что отправить в чат.
+    """
+
+    async def run_turn(session: str, text: str) -> Any:
+        holder = cache.get(session)
+        if holder is None:
+            holder = _GatewaySession()
+            cache.put(session, holder)
+        result = await run_turn_once(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            text,
+            history=holder.history,
+        )
+        holder.history = list(getattr(result, "messages", None) or [])
+        return result
+
+    return run_turn
+
+
+def _build_gateway_runtime(
+    ctx: Context,
+    gw: GatewayConfig,
+    *,
+    drain_seconds: Optional[float] = None,
+) -> GatewayRuntime:
+    """Собрать рантайм гейтвея по секции профиля.
+
+    Порядок проверок — от дешёвых к дорогим: выключенная секция и пустой набор
+    платформ отсекаются до чтения ключа модели, чтобы `gateway run` без
+    настроек не выглядел как сбой провайдера.
+    """
+    if not gw.enabled:
+        raise CliError(
+            "гейтвей выключен: задайте gateway.enabled: true и платформы в конфигурации",
+            EXIT_USAGE,
+        )
+    adapters = build_adapters(gw, ctx.env)  # без токена — ConfigError с именем переменной
+    if not adapters:
+        raise CliError(
+            "гейтвей включён, но ни одна платформа не включена "
+            "(gateway.platforms.<платформа>.enabled)",
+            EXIT_USAGE,
+        )
+    profile, api_key, model_name = resolve_credentials(ctx)
+    cache = AgentCache()
+    return GatewayRuntime(
+        adapters,
+        run_turn=_gateway_run_turn(ctx, cache, profile, api_key, model_name),
+        state=GatewayState.load(_gateway_state_file(ctx)),
+        authorizer=build_authorizer(gw),
+        guard=gw.session_guard(),
+        addressing=gw.addressing_policy(),
+        poll_timeout=gw.poll_timeout,
+        drain_seconds=gw.drain_seconds if drain_seconds is None else drain_seconds,
+        max_concurrent_turns=gw.max_concurrent_turns,
+        resume_prompt=gw.resume_prompt,
+        lock=FileLock(_gateway_lock_file(ctx), timeout=0.0),
+    )
+
+
+def gateway_run(
+    ctx: Context,
+    *,
+    once: bool = False,
+    drain_seconds: Optional[float] = None,
+) -> Result:
+    """Запустить гейтвей: опрос платформ до остановки (``once`` — один проход)."""
+    config, gw = _gateway_config(ctx)
+    if ctx.gateway_runtime_factory is not None:
+        runtime = ctx.gateway_runtime_factory()
+    else:
+        runtime = _build_gateway_runtime(ctx, gw, drain_seconds=drain_seconds)
+
+    try:
+        asyncio.run(runtime.run(once=once))
+    except LockError as exc:
+        raise CliError(f"гейтвей уже запущен: {exc}", EXIT_RUNTIME) from exc
+
+    state = getattr(runtime, "state", None)
+    platforms = [adapter.platform for adapter in getattr(runtime, "adapters", [])]
+    data = {
+        "profile": ctx.profile,
+        "once": bool(once),
+        "platforms": platforms,
+        "stats": dict(getattr(state, "stats", {}) or {}),
+        "pending": state.list_pending() if state is not None else [],
+        "model": getattr(config.model, "model", None),
+    }
+    text = "гейтвей остановлен" if once else "гейтвей остановлен"
+    if state is not None and state.pending_count():
+        text += f": сессий ожидает возобновления — {state.pending_count()}"
+    return Result(data=data, text=text)
