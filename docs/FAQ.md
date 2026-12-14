@@ -104,6 +104,6 @@ cd src && python -m pytest tests -q
 Через issues / pull requests репозитория `github.com/yaugust939/prokop`.
 
 **Дорожная карта?**
-`docs/PRODUCT_SPEC.md`, раздел «Роадмап»: Docker-бэкенд уже есть (**opt-in**,
-уровни изоляции), впереди — SSH/серверлесс, адаптер гейтвея, внешняя память,
-TUI/CLI, стабильный 1.0.
+`docs/PRODUCT_SPEC.md`, раздел «Роадмап»: Docker- и SSH-бэкенды уже есть
+(**opt-in**: уровни изоляции у Docker, удалённый хост у SSH), впереди —
+серверлесс, внешняя память, TUI/CLI, стабильный 1.0.

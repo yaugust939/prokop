@@ -66,14 +66,18 @@
 | **9. Контейнерный бэкенд (P2, Docker)** | `backends.type: docker` (**opt-in**, секция `backends.docker`): одноразовый контейнер на команду (`docker run --rm --init`), образ `python:3.12-slim` (дайджест допускается), уровни `restricted`/`workspace`/`privileged`, сеть/`user`/`tmpfs`/лимиты, дополнительные `mounts`; рабочая копия в `/workspace`, окружение по именам, коды 125/126/127, таймаут с `rm -f`; выбор профилем в `run_command` и `until_bash`; чек `doctor`. Тихий откат на local запрещён; SSH — позже | 4–5 | 0.9.0 |
 | **10. Гейтвей RU в рантайме (E5)** | контракт опроса `PollingAdapter` (`platform`, `cursor`, `get_updates`, `normalize`); адаптер **VK** (Bots Long Poll, `groups.getLongPollServer` + `act=a_check`, курсор `ts`, `random_id` на часть и вызов, конверт `{"error": …}` → категории, медиа `UNSUPPORTED`); `event_id`/`mentions_bot`/`reply_to_bot` в событии; адресация (ЛС всегда, группа/канал — упоминание или ответ, границы слова); `GatewayState` (`gateway/state.json`: версия, pid, курсоры, кольцо событий ≤200, статусы сессий) под `FileLock`; `GatewayRuntime` (дедуп, сериализация по сессии `interrupt`/`queue`, ретраи доставки только у `retry_safe`, дренаж с `mark_pending`, автопродолжение `resume_prompt`); секция `gateway` (opt-in `enabled: false`, токены только из `token_env`, `allowed`/`allow_all`, VK требует `group_id`); CLI `gateway run|status` (коды 0/1/2). Демонизации нет, Discord/Slack вне горизонта | 5–6 | 0.10.0 |
 | **11. Модельный роутер** | пакет `routing/` (**opt-in**, `router.enabled: false`): локальный эвристический классификатор (`text`/`code`/`long_context`/`tools`/`vision`/`subagent`, без сети и LLM), `Router.decide`/`RoutingSession` с маршрутами и причинами пропуска (`no_key`, `unsupported_api`, `no_vision`, `no_context_length`/`context_length`, `no_price`), `RoutedTransport` с fallback по `ErrorKind` (`transient`/`billing` по умолчанию; `local` запрещён), липким кандидатом и байт-стабильным промптом; стоимость по `usage` в единицах `*_per_1k` без валюты; `CostBudget` сессии/дня (`refuse` по умолчанию или `downgrade`) с ledger `<профиль>/usage/cost.json` под `FileLock`; роутинг субагентов по маршруту `subagent` (явный `child_model`/`verify_model` важнее); CLI `models list|route`, `usage`, чек `router` в `doctor`, аддитивные `usage`/`route` в `turn --json`, события `model.route`/`model.fallback`. TUI и явные `--model`/`--provider` без роутера | 5–6 | 0.11.0 |
+| **12. Удалённый бэкенд (P2, SSH)** | `backends.type: ssh` (**opt-in**, секция `backends.ssh`): системный клиент `ssh` через `subprocess` (без paramiko), один процесс на команду (`-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes` по умолчанию), `remote_workdir` с отображением `cwd` и POSIX-цитированием `cd … && exec …`, env не форвардится; `255` классифицируется по stderr (`network`/`auth`/`host_key`/`identity`/`config`, `host_key` — с `ssh-keyscan`), белый список `-o`, строгая секция `backends.ssh`, чек `doctor` без сети (`ssh -G`); выбор профилем в `run_command` и `until_bash`. Синхронизации воркспейса и `ControlMaster` нет | 3–4 | 0.12.0 |
 
 **P2 (после контура):** Docker opt-in — **сделано в 0.9.0** (контейнерный бэкенд,
 уровни изоляции, `doctor`); gateway RU (VK/MAX/Telegram) — **сделано в 0.10.0**
 (адаптеры, адресация, рантайм, CLI `gateway run|status`; медиа VK и демонизация —
 вне волны); модельный роутер — **сделано в 0.11.0** (классификатор, маршруты,
 fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг субагентов; LLM-
-классификатор и автообновление прайса вне волны). Остаются SSH, Task Engine,
-голосовые пакеты (форк `prokop-voice`, MVP voice-заметки Vosk→Silero).
+классификатор и автообновление прайса вне волны); SSH-бэкенд — **сделано в
+0.12.0** (opt-in, системный клиент, `remote_workdir`, категории `255`, `doctor`
+без сети; синхронизации воркспейса и `ControlMaster` нет) — бэкенды
+`local`/`docker`/`ssh` закрыты. Остаются Task Engine и голосовые пакеты
+(форк `prokop-voice`, MVP voice-заметки Vosk→Silero).
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
 
@@ -147,7 +151,21 @@ fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг 
   отката на `local` нет: `run_command` и `until_bash` идут выбранным бэкендом,
   `doctor` показывает чек `docker`. Ограничения: ≈0.3–1 с на команду, bind mount на
   Windows, изоляция ≠ песочница, `until_bash` на `restricted` с `:ro` может падать.
-  SSH остаётся в P2.
+- **Удалённый бэкенд (P2, SSH, сделано 14.12, 0.12.0).** Третий тип секции
+  `backends` (`type: ssh`, `backends.ssh`): системный клиент `ssh` через
+  `subprocess`, один процесс на команду (`-T`, `BatchMode=yes`,
+  `StrictHostKeyChecking=yes` по умолчанию — fail-closed с подсказкой
+  `ssh-keyscan`). Удалённая команда — `cd <remote_workdir>/<rel> && exec <argv…>`
+  с POSIX-цитированием каждого аргумента; `cwd` отображается относительным
+  путём, синхронизации воркспейса нет. Окружение не форвардится (непустой `env`
+  — ошибка, клиенту — только белый список переменных). Коды `0..254` — код
+  команды, `255` классифицируется по stderr (`network`/`auth`/`host_key`/
+  `identity`/`config`), нераспознанный `255` возвращается как результат;
+  `ssh_options` — белый список `-o` (`ProxyCommand` и родственные запрещены);
+  секция разбирается строго; `doctor` проверяет клиента через `ssh -G` без сети.
+  Ограничения: нет `ControlMaster`, нужна POSIX-оболочка (`sh`/`bash`/`dash`),
+  нет `level`/`command_timeout`, нет пароля и agent-форвардинга, флага
+  `--backend` в CLI нет.
 
 ## 6. Память — доработки
 
@@ -212,7 +230,8 @@ fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг 
 ## 10. P2 — вне контура (не начинать до 0.5.0)
 
 - Docker opt-in — **сделано в 0.9.0**: контейнерный бэкенд, уровни изоляции,
-  выбор профилем, `doctor`. SSH backends — очередь.
+  выбор профилем, `doctor`. SSH-бэкенд — **сделано в 0.12.0**: opt-in, системный
+  клиент, `remote_workdir`, категории `255`, `doctor` без сети.
 - Gateway RU: VK-адаптер, группы/@mentions для MAX и Telegram, запуск гейтвея в рантайме.
 - Model router + учёт стоимости; Task Engine.
 - Голосовые пакеты: форк `prokop-voice`, MVP голосовые заметки (Vosk STT → ход → Silero TTS),

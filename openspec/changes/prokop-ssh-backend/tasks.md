@@ -86,13 +86,23 @@
 - [x] 5.5 `tests/test_cli_doctor_ssh.py`: не выбран, нет клиента, выключен,
   битая секция, готовая проба, отказ разбора и потолок времени
 
-## 6. Версия и документация (T7, волна 2)
+## 6. Версия и документация (T7)
 
-- [ ] 6.1 Версия `0.12.0` (`pyproject.toml`, `prokop.__version__`), раздел
-  `[0.12.0]` в `CHANGELOG.md` с известными ограничениями (нет
-  синхронизации, нет `ControlMaster`, POSIX-оболочка)
-- [ ] 6.2 Доки: `PRODUCT_SPEC`, `README`, `GUIDE` (раздел «Удалённый бэкенд
-  SSH»), `PARITY`, `EVOLUTION`/`ROADMAP`/`BACKLOG` — SSH закрыт
+- [x] 6.1 Версия `0.12.0` (`src/pyproject.toml`, `prokop.__version__`), раздел
+  `[0.12.0] - 2026-12-14` в `CHANGELOG.md`: SSH opt-in, argv/цитирование,
+  `remote_workdir`, env не форвардится, коды 255 → категории, `doctor` без
+  сети, строгая секция, allowlist `-o`; тесты (2378 passed, 3 skipped на
+  Windows; на Linux/macOS — 2 skipped) и известные ограничения
+- [x] 6.2 Доки: `docs/GUIDE.md` — раздел «Терминальный бэкенд (SSH, opt-in)»
+  (YAML, что делает `doctor`, коды/категории, первые шаги с `ssh-keyscan`,
+  ограничения); `docs/EVOLUTION.md` — строка 12 таблицы и абзац P2 (бэкенды
+  `local`/`docker`/`ssh` закрыты); `docs/PARITY.md` — SSH есть, гэпом
+  остаётся только серверлесс; `docs/FAQ.md`, `README.md` — три бэкенда
+- [ ] 6.3 Вне списка T7 остались устаревшие «SSH — впереди/позже»:
+  `docs/PRODUCT_SPEC.md` (версия в шапке, ограничения, роадмап 0.9),
+  `docs/ROADMAP.md` (примечание 0.9.0), `BACKLOG.md` (W6) и цифры тестов
+  1807 в `README.md`/`docs/FAQ.md`/`docs/GUIDE.md` — нужен отдельный шаг
+  документации релиза
 
 ## 7. После приёмки (вне задач волны)
 
