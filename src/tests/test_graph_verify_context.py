@@ -32,10 +32,12 @@ class VerifyEngine:
         verified: bool | None = None,
         issues: tuple[str, ...] = ("потерян пункт",),
         correction: str = "уточнено",
+        verify_mode: str = "reviewer",
     ) -> None:
         self.verified = verified
         self.issues = issues
         self.correction = correction
+        self.verify_mode = verify_mode
         self.calls: list[dict[str, str]] = []
         self.queue: asyncio.Queue[SubagentResult] = asyncio.Queue()
         self._counter = 0
@@ -60,7 +62,7 @@ class VerifyEngine:
                 summary=f"готово: {goal}",
                 subagent_id=subagent_id,
                 verified=verify,
-                verify_mode="reviewer" if verify is not None else "",
+                verify_mode=self.verify_mode if verify is not None else "",
                 verify_issues=list(self.issues) if verify is not None else [],
                 verify_correction=(
                     self.correction if verify is not None and not verify else ""
@@ -146,6 +148,18 @@ def test_accepted_verification_goes_to_dependent_context():
     context = engine.calls[1]["context"]
     assert "Проверка: пройдена" in context
     assert "не пройдена" not in context
+
+
+def test_empty_verify_mode_draws_no_block():
+    """Граф не выдумывает режим: без ``verify_mode`` блок не рисуется."""
+    result, engine = run_graph(VerifyEngine(verified=False, verify_mode=""))
+
+    assert result.status == RUN_DONE
+    assert node_of(result, "work").status == DONE
+    context = engine.calls[1]["context"]
+    assert "[plan] готово: Собрать план" in context
+    assert "Проверка" not in context
+    assert node_of(result, "plan").verified is False
 
 
 # --- 2. off: снимок узла как в 0.7.0 -----------------------------------------

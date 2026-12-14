@@ -12,6 +12,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+from prokop.subagents.config import SubagentsConfig
 from prokop.subagents.model import ChildSpec, SubagentResult, SubagentStatus
 from prokop.subagents.roles import Role
 from prokop.subagents.verify import (
@@ -215,6 +216,22 @@ def test_reviewer_spec_converts_to_child_spec():
     assert child.role == Role.LEAF.value
     assert child.depth == 2
     assert child.model is None
+    # Контракт проверяющего не теряется: без инструментов, без рекурсии.
+    assert child.purpose == "verify"
+    assert child.allow_tools is False
+    assert child.verify == VERIFY_OFF
+    assert isinstance(child.config, SubagentsConfig)
+
+
+def test_reviewer_spec_carries_config_to_child_spec():
+    config = SubagentsConfig(verify="reviewer", verify_model="prov/checker")
+    spec = build_reviewer_spec("t", "m", "s", config=config)
+    child = spec.to_child_spec()
+    assert child.config is config
+    assert child.config.verify == "reviewer"
+    assert child.purpose == "verify"
+    assert child.allow_tools is False
+    assert child.verify == VERIFY_OFF
 
 
 def test_prompt_constants_ask_for_json():

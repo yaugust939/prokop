@@ -36,7 +36,9 @@
       `tests/test_subagents_verify_engine.py`, `tests/test_subagents_verify_usage.py`.
 - [x] 2.4 Пропуск при исчерпании бюджета дерева и по `deterministic_precheck`
       с причиной в журнале; отсутствие блокировки доставки — факт:
-      `verify_stats()["skipped"]`, `usage.subagents.verify.skipped`.
+      `log_verify_skip` (логгер `prokop.subagents.verify`, оба режима),
+      `verify.skipped_reasons` в `verify_stats()` и
+      `usage.subagents.verify`, `tests/test_subagents_verify_{child,engine,usage}.py`.
 - [x] 2.5 Тесты доставки: `off` байт-в-байт, `self`/`reviewer` reject,
       бюджет/предфильтр, отсутствие смены `status` — факт: 18 тестов в
       `test_subagents_verify_{off,usage}.py` и `test_graph_verify_context.py`.

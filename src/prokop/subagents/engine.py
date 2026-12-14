@@ -43,6 +43,7 @@ from prokop.subagents.verify import (
     VERIFY_REVIEWER,
     build_reviewer_spec,
     deterministic_precheck,
+    log_verify_skip,
     normalize_verify_mode,
     parse_verdict,
 )
@@ -95,6 +96,7 @@ class DelegationEngine:
             "ok": 0,
             "rejected": 0,
             "skipped": 0,
+            "skipped_reasons": {},
         }
 
     # --- публичное API ------------------------------------------------------
@@ -173,11 +175,13 @@ class DelegationEngine:
 
         ``mode`` — режим из секции; ``spawned``/``api_calls``/``tokens_*``/
         ``cost`` — расход проверяющих; ``ok``/``rejected`` — исходы вердиктов;
-        ``skipped`` — проверка не запускалась (предфильтр, бюджет, нет
-        вердикта). Токены и стоимость берутся из результата проверяющего,
-        если транспорт их отдал.
+        ``skipped`` и ``skipped_reasons`` — сколько проверок не запускалось и
+        почему (предфильтр, бюджет, нет вердикта). Токены и стоимость берутся
+        из результата проверяющего, если транспорт их отдал.
         """
-        return dict(self._verify_stats)
+        stats = dict(self._verify_stats)
+        stats["skipped_reasons"] = dict(self._verify_stats["skipped_reasons"])
+        return stats
 
     # --- порождение ------------------------------------------------------------
 
@@ -331,6 +335,13 @@ class DelegationEngine:
         # меняет статус, не блокирует доставку и лишь дополняет результат.
         return await self._verify_result(goal, context, result)
 
+    def _skip_verify(self, reason: str) -> None:
+        """Учесть и залогировать пропуск проверки (причина — без данных сводки)."""
+        self._verify_stats["skipped"] += 1
+        reasons = self._verify_stats["skipped_reasons"]
+        reasons[reason] = reasons.get(reason, 0) + 1
+        log_verify_skip(getattr(self.config, "verify", VERIFY_OFF), reason)
+
     async def _verify_result(
         self, goal: str, context: str, result: SubagentResult
     ) -> SubagentResult:
@@ -346,17 +357,18 @@ class DelegationEngine:
         mode = normalize_verify_mode(getattr(self.config, "verify", VERIFY_OFF))
         if mode != VERIFY_REVIEWER or result.verified is not None:
             return result
-        if deterministic_precheck(result) is not None:
-            self._verify_stats["skipped"] += 1
+        precheck = deterministic_precheck(result)
+        if precheck is not None:
+            self._skip_verify(precheck)
             return result
         if self.spawn_child is None:
-            self._verify_stats["skipped"] += 1
+            self._skip_verify("нет колбэка spawn_child")
             return result
         budget = self.tree.reserve_child(
             child_limit=self.config.child_iteration_budget
         )
         if budget is None:
-            self._verify_stats["skipped"] += 1
+            self._skip_verify("бюджет дерева исчерпан")
             return result
         reviewer = build_reviewer_spec(
             goal,
@@ -381,8 +393,8 @@ class DelegationEngine:
         self._verify_stats["spawned"] += 1
         try:
             verifier = await self.spawn_child(spec)
-        except Exception:  # noqa: BLE001 — сбой проверки не роняет доставку
-            self._verify_stats["skipped"] += 1
+        except Exception as exc:  # noqa: BLE001 — сбой проверки не роняет доставку
+            self._skip_verify(f"сбой проверяющего ({type(exc).__name__})")
             return result
         self._verify_stats["api_calls"] += max(
             0, int(getattr(verifier, "api_calls", 0) or 0)
@@ -401,11 +413,11 @@ class DelegationEngine:
             pass
         status = str(getattr(verifier, "status", "") or "")
         if status != SubagentStatus.DONE.value:
-            self._verify_stats["skipped"] += 1
+            self._skip_verify(f"проверяющий в статусе {status or 'unknown'}")
             return result
         verdict = parse_verdict(str(getattr(verifier, "summary", "") or ""))
         if verdict is None:
-            self._verify_stats["skipped"] += 1
+            self._skip_verify("вердикт не разобран")
             return result
         result.verified = bool(verdict.ok)
         result.verify_mode = VERIFY_REVIEWER

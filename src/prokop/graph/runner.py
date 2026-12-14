@@ -618,15 +618,13 @@ class GraphRunner:
                 continue
             if source_result.summary:
                 parts.append(f"[{source}] {source_result.summary}")
-            if source_result.verified is not None:
+            if source_result.verified is not None and source_result.verify_mode:
                 verdict = VerifyVerdict(
                     ok=bool(source_result.verified),
                     issues=tuple(source_result.verify_issues),
                     corrected=(source_result.verify_correction or None),
                 )
-                block = format_verify_block(
-                    source_result.verify_mode or "reviewer", verdict
-                )
+                block = format_verify_block(source_result.verify_mode, verdict)
                 if block:
                     parts.append(f"[{source}] {block}")
         return "\n\n".join(parts)

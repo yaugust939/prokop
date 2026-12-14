@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -186,6 +187,9 @@ def test_budget_exhausted_skips_without_failure():
     assert result.verified is None
     assert verifier_calls == []
     assert engine.verify_stats()["skipped"] == 1
+    assert engine.verify_stats()["skipped_reasons"] == {
+        "бюджет дерева исчерпан": 1
+    }
     assert engine.verify_stats()["spawned"] == 0
 
 
@@ -196,6 +200,10 @@ def test_precheck_skips_short_summary():
     assert result.verified is None
     assert spawner.verify_specs == []
     assert engine.verify_stats()["skipped"] == 1
+    assert any(
+        "короче порога" in reason
+        for reason in engine.verify_stats()["skipped_reasons"]
+    )
 
 
 def test_unparsed_verdict_is_none_not_failure():
@@ -208,6 +216,7 @@ def test_unparsed_verdict_is_none_not_failure():
     stats = engine.verify_stats()
     assert stats["spawned"] == 1
     assert stats["skipped"] == 1
+    assert stats["skipped_reasons"] == {"вердикт не разобран": 1}
 
 
 def test_verifier_spawn_error_does_not_break_delivery():
@@ -217,6 +226,9 @@ def test_verifier_spawn_error_does_not_break_delivery():
     assert result.status == SubagentStatus.DONE.value
     assert result.verified is None
     assert engine.verify_stats()["skipped"] == 1
+    assert engine.verify_stats()["skipped_reasons"] == {
+        "сбой проверяющего (RuntimeError)": 1
+    }
 
 
 def test_verifier_failed_status_gives_none():
@@ -224,7 +236,9 @@ def test_verifier_failed_status_gives_none():
     engine = DelegationEngine(spawn_child=spawner, config=make_config())
     _receipt, result = scenario(engine)
     assert result.verified is None
-    assert engine.verify_stats()["skipped"] == 1
+    stats = engine.verify_stats()
+    assert stats["skipped"] == 1
+    assert stats["skipped_reasons"] == {"проверяющий в статусе failed": 1}
 
 
 def test_legacy_spawn_fn_skips_verification():
@@ -239,6 +253,9 @@ def test_legacy_spawn_fn_skips_verification():
     engine, result = asyncio.run(run())
     assert result.verified is None
     assert engine.verify_stats()["skipped"] == 1
+    assert engine.verify_stats()["skipped_reasons"] == {
+        "нет колбэка spawn_child": 1
+    }
 
 
 def test_off_mode_never_spawns_verifier():
@@ -380,3 +397,16 @@ def test_consolidate_all_verified_true():
         SubagentResult(goal="b", summary="r:b", subagent_id="sa2", verified=True),
     ]
     assert consolidate_batch_results("dlg-3", children).verified is True
+
+
+# --- 7. журнал причин пропуска -------------------------------------------------
+
+
+def test_skip_reason_is_logged_for_reviewer(caplog):
+    spawner = Spawner(work_summary="ok")  # предфильтр: короче порога
+    engine = DelegationEngine(spawn_child=spawner, config=make_config())
+    with caplog.at_level(logging.INFO, logger="prokop.subagents.verify"):
+        scenario(engine)
+    assert "верификация пропущена (reviewer)" in caplog.text
+    assert "короче порога" in caplog.text
+

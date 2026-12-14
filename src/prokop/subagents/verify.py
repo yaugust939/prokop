@@ -26,9 +26,13 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from prokop.subagents.config import clamp_max_depth
+from prokop.logging_setup import get_logger
+from prokop.subagents.config import SubagentsConfig, clamp_max_depth
 from prokop.subagents.model import ChildSpec, SubagentResult, SubagentStatus
 from prokop.subagents.roles import Role
+
+#: Логгер подсистемы проверки: причины пропуска фиксируются в журнале.
+log = get_logger("subagents.verify")
 
 #: Верификация выключена: поведение 0.7.0 без изменений.
 VERIFY_OFF = "off"
@@ -73,6 +77,25 @@ _TRAILING_COMMA = re.compile(r",\s*([}\]])")
 #: Слова, которые считаются «истиной»/«ложью» при терпимом разборе ``ok``.
 _TRUE_WORDS = frozenset({"true", "1", "yes", "ok", "да", "верно"})
 _FALSE_WORDS = frozenset({"false", "0", "no", "нет", "неверно"})
+
+
+def log_verify_skip(
+    mode: Any, reason: str, *, subagent_id: Optional[str] = None
+) -> str:
+    """Зафиксировать причину пропуска проверки и вернуть её.
+
+    Причина — короткий текст без содержимого сводки (статус, порог, бюджет),
+    поэтому в журнал не попадают ПДн и секреты. Пишется в обоих режимах
+    (``self`` и ``reviewer``), чтобы пропуск не был молчаливым.
+    """
+    suffix = f" субагент {subagent_id}" if subagent_id else ""
+    log.info(
+        "верификация пропущена (%s%s): %s",
+        normalize_verify_mode(mode),
+        suffix,
+        reason,
+    )
+    return reason
 
 
 def normalize_verify_mode(value: Any) -> str:
@@ -218,18 +241,30 @@ class ReviewerSpec:
     verify: str = VERIFY_OFF
     tools: tuple[dict[str, Any], ...] = ()
     model: Optional[str] = None
+    #: Снимок секции ``subagents``: уходит в описание ребёнка-проверяющего.
+    config: Optional[SubagentsConfig] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "depth", clamp_max_depth(self.depth))
 
     def to_child_spec(self) -> ChildSpec:
-        """Описание как обычный ``ChildSpec`` (проверяющий — лист)."""
+        """Описание проверяющего как ``ChildSpec`` без потери контракта.
+
+        Проверяющий остаётся ``leaf`` без инструментов, с ``purpose="verify"``
+        и ``verify="off"`` — иначе он получил бы инструменты родителя и мог бы
+        проверяться повторно (риск рекурсии). Глубина — как у проверяемого,
+        ``config`` — снимок секции (если задан).
+        """
         return ChildSpec(
             goal=self.goal,
             context=self.context,
             role=self.role,
             depth=self.depth,
+            config=self.config,
             model=self.model,
+            verify=VERIFY_OFF,
+            purpose=VERIFY_PURPOSE,
+            allow_tools=False,
         )
 
 
@@ -247,12 +282,14 @@ def build_reviewer_spec(
     *,
     depth: int = 1,
     model: Optional[str] = None,
+    config: Optional[SubagentsConfig] = None,
 ) -> ReviewerSpec:
     """Собрать описание проверяющего ребёнка.
 
     Цель — инструкция проверяющего, контекст — три раздела ЗАДАЧА/МАТЕРИАЛ/
     СВОДКА. Инструментов нет (``tools = ()``), глубина — как у проверяемого
-    ребёнка, модель может быть задана отдельно (``verify_model``).
+    ребёнка, модель может быть задана отдельно (``verify_model``), ``config`` —
+    снимок секции ``subagents`` для ``to_child_spec``.
     """
     context = "\n\n".join(
         (
@@ -266,6 +303,7 @@ def build_reviewer_spec(
         context=context,
         depth=depth,
         model=model,
+        config=config,
     )
 
 

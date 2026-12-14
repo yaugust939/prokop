@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from prokop.providers.profile import ProviderProfile
@@ -196,6 +197,24 @@ def test_self_skipped_on_short_summary():
     assert len(transport.calls) == 1
     assert result.summary == "ok"
     assert result.verified is None
+
+
+def test_self_skip_reason_logged_for_precheck(caplog):
+    spec = ChildSpec(goal="g", config=make_config(verify="self"))
+    with caplog.at_level(logging.INFO, logger="prokop.subagents.verify"):
+        run(spec, ScriptedTransport(ModelResponse(content="ok")))
+    assert "верификация пропущена (self)" in caplog.text
+    assert "короче порога" in caplog.text
+
+
+def test_self_skip_reason_logged_for_budget(caplog):
+    spec = ChildSpec(
+        goal="g", config=make_config(verify="self", child_iteration_budget=1)
+    )
+    with caplog.at_level(logging.INFO, logger="prokop.subagents.verify"):
+        run(spec, ScriptedTransport(ModelResponse(content="исходная сводка работы")))
+    assert "верификация пропущена (self)" in caplog.text
+    assert "лимит итераций ребёнка исчерпан" in caplog.text
 
 
 def test_self_not_run_for_truncated_or_failed():

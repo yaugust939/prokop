@@ -379,6 +379,7 @@ class SessionRuntime:
                 "ok": int(stats.get("ok", 0)) + self._verify_ok,
                 "rejected": int(stats.get("rejected", 0)) + self._verify_rejected,
                 "skipped": int(stats.get("skipped", 0)),
+                "skipped_reasons": dict(stats.get("skipped_reasons", {})),
             }
         return data
 

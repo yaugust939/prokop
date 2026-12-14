@@ -116,7 +116,9 @@ subagents:
 
 `subagents.verify` включает проверку результата ребёнка. По умолчанию `off` —
 поведение не меняется. `self` — второй ход того же ребёнка (`SELF_CHECK_PROMPT`):
-сводка остаётся от первого хода, `api_calls` суммируются. `reviewer` — отдельный
+сводка остаётся от первого хода, `api_calls` суммируются. Расход проверки идёт
+в общие счётчики ребёнка (`api_calls`/`tokens`/`cost`), а `usage.verify`
+показывает `spawned=0` — проверка не бесплатна. `reviewer` — отдельный
 `leaf`-ребёнок без инструментов (`max_iterations=1`, глубина как у проверяемого):
 получает ЗАДАЧУ, МАТЕРИАЛ и СВОДКУ и возвращает JSON `{"ok", "issues",
 "corrected"}`. Рекурсии нет, проверка идёт в границах бюджета дерева.
@@ -125,7 +127,9 @@ subagents:
 «Проверка: не пройдена (N замечаний)» с пунктами и «Предлагаемая правка: …»; в
 графе тот же блок попадает в контекст зависимого шага. В `--json` при
 включённой проверке появляется `usage.subagents.verify` (`mode`, `spawned`,
-`api_calls`, `tokens_*`, `cost`, `ok`, `rejected`, `skipped`).
+`api_calls`, `tokens_*`, `cost`, `ok`, `rejected`, `skipped`,
+`skipped_reasons`). Пропуск проверки (предфильтр, бюджет, неразобранный
+вердикт) пишется в журнал `prokop.subagents.verify` с причиной.
 
 ```yaml
 subagents:
@@ -664,7 +668,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 1712 passed, 1 skipped
+python -m pytest tests -q        # 1718 passed, 1 skipped
 ```
 
 ## 7. Устранение неполадок

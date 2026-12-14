@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Optional
 
 import pytest
@@ -228,6 +229,7 @@ def test_runtime_counts_verifier_separately():
         "ok",
         "rejected",
         "skipped",
+        "skipped_reasons",
     }
     assert verify["mode"] == "reviewer"
     assert verify["spawned"] == 1
@@ -238,6 +240,7 @@ def test_runtime_counts_verifier_separately():
     assert verify["ok"] == 0
     assert verify["rejected"] == 1
     assert verify["skipped"] == 0
+    assert verify["skipped_reasons"] == {}
     assert set(usage) == set(USAGE_KEYS) | {"verify"}
 
 
@@ -299,3 +302,31 @@ def test_self_check_does_not_turn_child_truncated():
     assert tree.exhausted is True  # стоимость проверки исчерпала дерево
     assert result.status == SubagentStatus.DONE.value  # но статус не сброшен
     assert usage["statuses"] == {SubagentStatus.DONE.value: 1}
+
+
+def test_runtime_skip_reason_reaches_snapshot_and_log(caplog):
+    """Пропуск предфильтра в reviewer: причина в usage.verify и в журнале."""
+    responses = [ModelResponse(content="ok", tokens_in=1, tokens_out=1)]
+
+    async def scenario():
+        runtime = SessionRuntime(
+            subagent_config(verify="reviewer"),
+            profile=PROFILE,
+            parent_model="m",
+            transport_factory=queue_factory(responses),
+        )
+        await runtime.engine.delegate(goal="задача")
+        result = await runtime.wait_completion(timeout=5)
+        return result, runtime.snapshot()
+
+    with caplog.at_level(logging.INFO, logger="prokop.subagents.verify"):
+        result, usage = asyncio.run(scenario())
+
+    assert result.verified is None
+    verify = usage["verify"]
+    assert verify["spawned"] == 0
+    assert verify["skipped"] == 1
+    assert any("короче порога" in reason for reason in verify["skipped_reasons"])
+    assert "верификация пропущена (reviewer)" in caplog.text
+    assert "короче порога" in caplog.text
+

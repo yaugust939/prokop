@@ -33,6 +33,7 @@ from prokop.subagents.verify import (
     VERIFY_PURPOSE,
     VERIFY_SELF,
     deterministic_precheck,
+    log_verify_skip,
     normalize_verify_mode,
     parse_verdict,
 )
@@ -332,17 +333,20 @@ def effective_verify_mode(spec: ChildSpec) -> str:
     return normalize_verify_mode(raw)
 
 
-def _verify_has_room(spec: ChildSpec, budgets: Budgets) -> bool:
-    """Хватает ли бюджета на второй ход самопроверки.
+def _verify_skip_reason(spec: ChildSpec, budgets: Budgets) -> Optional[str]:
+    """Причина пропуска самопроверки или ``None``, если бюджет позволяет ход.
 
-    Исчерпанный бюджет дерева, настенный/стоимостный потолок или выбранный
-    лимит итераций означают пропуск верификации (``verified = None``).
+    Причина возвращается текстом (статус/лимит), чтобы её можно было записать
+    в журнал: исчерпанный бюджет дерева, настенный/стоимостный потолок или
+    выбранный лимит итераций означают пропуск верификации.
     """
     tree = spec.tree
     if tree is not None and getattr(tree, "exhausted", False):
-        return False
-    if budgets.wall_time_exceeded() or budgets.cost_exceeded():
-        return False
+        return "бюджет дерева исчерпан"
+    if budgets.wall_time_exceeded():
+        return "настенный бюджет ребёнка исчерпан"
+    if budgets.cost_exceeded():
+        return "стоимостный бюджет ребёнка исчерпан"
     limit = getattr(budgets, "iteration_budget", None)
     if limit is not None:
         try:
@@ -350,8 +354,10 @@ def _verify_has_room(spec: ChildSpec, budgets: Budgets) -> bool:
         except (TypeError, ValueError):
             ceiling = 0
         if budgets.iterations_used >= ceiling:
-            return False
-    return budgets.can_call_model()
+            return "лимит итераций ребёнка исчерпан"
+    if not budgets.can_call_model():
+        return "вызов модели запрещён бюджетом"
+    return None
 
 
 async def run_child(
@@ -429,10 +435,12 @@ async def run_child(
         and status == SubagentStatus.DONE.value
     ):
         candidate = SubagentResult(goal=spec.goal, status=status, summary=summary)
-        if (
-            deterministic_precheck(candidate) is None
-            and _verify_has_room(spec, turn.budgets)
-        ):
+        skip_reason = deterministic_precheck(candidate)
+        if skip_reason is None:
+            skip_reason = _verify_skip_reason(spec, turn.budgets)
+        if skip_reason is not None:
+            log_verify_skip(VERIFY_SELF, skip_reason, subagent_id=subagent_id)
+        else:
             try:
                 check = await turn.run(SELF_CHECK_PROMPT)
             except asyncio.CancelledError:
@@ -456,6 +464,12 @@ async def run_child(
                 verify_mode = VERIFY_SELF
                 verify_issues = list(verdict.issues)
                 verify_correction = "" if verdict.ok else (verdict.corrected or "")
+            else:
+                log_verify_skip(
+                    VERIFY_SELF,
+                    "вердикт не разобран",
+                    subagent_id=subagent_id,
+                )
 
     return SubagentResult(
         goal=spec.goal,
