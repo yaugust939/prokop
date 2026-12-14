@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -604,6 +605,104 @@ def _memory_index_detail(provider: FileMemoryProvider) -> str:
     )
 
 
+#: Потолок пробы Docker в ``doctor`` (секунды): недоступный демон не должен
+#: вешать проверку окружения.
+DOCKER_PROBE_TIMEOUT = 3.0
+
+
+def _which_in(ctx: Context, name: str) -> Optional[str]:
+    """Путь к бинарю по ``PATH`` из окружения команды, а не процесса.
+
+    Проверка окружения обязана видеть то же окружение, в котором будет
+    работать агент; подстановка ``PATH`` процесса сделала бы результат
+    непроверяемым в тестах.
+    """
+    if os.sep in name or (os.altsep and os.altsep in name):
+        return name if Path(name).exists() else None
+    path = (ctx.env or {}).get("PATH", "")
+    if not path:
+        return None
+    import shutil
+
+    return shutil.which(name, path=path)
+
+
+def _docker_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``docker`` для ``doctor``: выбран ли бэкенд и отвечает ли демон.
+
+    Проверка не запускает команды агента: только поиск CLI и короткая проба
+    демона с потолком :data:`DOCKER_PROBE_TIMEOUT`. Недоступный Docker —
+    предупреждение, а не сбой команды.
+    """
+    from prokop.backends.config import backend_config_from_dict
+    from prokop.backends.docker import DockerOptions
+    from prokop.backends.errors import InfrastructureError
+
+    section = getattr(config, "backends", None) or {}
+    if not isinstance(section, dict):
+        return False, "предупреждение: секция backends должна быть словарём"
+    backend_type = "local"
+    if section.get("type"):
+        backend_type = str(section.get("type")).strip().lower()
+    if backend_type != "docker":
+        return True, f"не выбран (backends.type: {backend_type})"
+
+    try:
+        parsed = backend_config_from_dict(section)
+    except InfrastructureError as exc:
+        return False, f"предупреждение: секция backends некорректна: {exc}"
+    if not parsed.enabled:
+        return False, (
+            "предупреждение: Docker выбран, но выключен (backends.enabled: false)"
+        )
+
+    options = parsed.docker or DockerOptions()
+    binary = options.docker_bin[0]
+    resolved = _which_in(ctx, binary)
+    if resolved is None:
+        return False, (
+            f"предупреждение: Docker выбран, но CLI не найден ({binary}): "
+            "установите Docker или верните backends.type: local"
+        )
+
+    probe = [
+        resolved,
+        *options.docker_bin[1:],
+        "version",
+        "--format",
+        "{{.Server.Version}}",
+    ]
+    env = {**os.environ, **{str(k): str(v) for k, v in (ctx.env or {}).items()}}
+    try:
+        completed = subprocess.run(
+            probe,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=DOCKER_PROBE_TIMEOUT,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, (
+            f"предупреждение: Docker не ответил за {DOCKER_PROBE_TIMEOUT:g} с "
+            "(демон не запущен?)"
+        )
+    except OSError as exc:
+        return False, f"предупреждение: Docker не запускается: {exc}"
+
+    if completed.returncode != 0:
+        reason = (completed.stderr or completed.stdout or "").strip().splitlines()
+        tail = reason[-1] if reason else "причина не сообщена"
+        return False, f"предупреждение: Docker не отвечает: {tail[:200]}"
+    version = (completed.stdout or "").strip() or "версия неизвестна"
+    return True, (
+        f"{resolved} — демон {version}; уровень {options.level}, "
+        f"образ {options.image}"
+    )
+
+
 def doctor(ctx: Context) -> Result:
     """Проверить окружение профиля, не обращаясь к модели."""
     config = ctx.config_loader(ctx.home)
@@ -681,6 +780,7 @@ def doctor(ctx: Context) -> Result:
     )
 
     add("python", True, sys.version.split()[0])
+    add("docker", *_docker_check(ctx, config))
 
     for binary, hint in (("opencode", "оркестратор"), ("cua-driver", "GUI-автоматизация")):
         path_bin = _which(ctx, binary)

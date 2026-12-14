@@ -9,6 +9,8 @@ from __future__ import annotations
 import io
 import json
 import re
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -331,6 +333,68 @@ def test_doctor_reports_memory_index(tmp_path):
     assert "memory.db" in text
     assert f"schema_version={SCHEMA_VERSION}" in text
     assert "режим index" in text
+
+
+# --- doctor: выбранный бэкенд и Docker ------------------------------------
+
+
+def _docker_backends(**docker: Any) -> dict[str, Any]:
+    return {"type": "docker", "enabled": True, "docker": docker}
+
+
+def test_doctor_reports_local_backend(tmp_path):
+    ctx = make_ctx(tmp_path)
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "OK docker: не выбран (backends.type: local)" in out(ctx)
+
+
+def test_doctor_warns_when_docker_cli_missing(tmp_path):
+    config = Config()
+    config.backends = _docker_backends()
+    ctx = make_ctx(tmp_path, config_loader=lambda home: config, env={"PATH": ""})
+
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "-- docker: предупреждение: Docker выбран, но CLI не найден" in text
+
+
+def test_doctor_warns_when_docker_disabled(tmp_path):
+    config = Config()
+    config.backends = {"type": "docker", "enabled": False}
+    ctx = make_ctx(tmp_path, config_loader=lambda home: config, env={"PATH": ""})
+
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    assert "-- docker: предупреждение: Docker выбран, но выключен" in out(ctx)
+
+
+def test_doctor_probe_does_not_hang_on_silent_cli(tmp_path):
+    """Проба демона ограничена по времени: молчащий фейк не вешает doctor."""
+    sleeper = tmp_path / "docker_sleep.py"
+    sleeper.write_text("import time\n\ntime.sleep(60)\n", encoding="utf-8")
+    config = Config()
+    config.backends = _docker_backends(docker_bin=[sys.executable, str(sleeper)])
+    ctx = make_ctx(tmp_path, config_loader=lambda home: config, env={"PATH": ""})
+
+    started = time.monotonic()
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 15
+    assert "не ответил за 3 с" in out(ctx)
+
+
+def test_doctor_reports_ready_docker(tmp_path):
+    fake = tmp_path / "docker_ok.py"
+    fake.write_text("print('27.0.0')\n", encoding="utf-8")
+    config = Config()
+    config.backends = _docker_backends(docker_bin=[sys.executable, str(fake)])
+    ctx = make_ctx(tmp_path, config_loader=lambda home: config, env={"PATH": ""})
+
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = out(ctx)
+    assert "OK docker:" in text
+    assert "демон 27.0.0" in text
+    assert "уровень workspace" in text
 
 
 def test_memory_forget_all_clears_profile(tmp_path):
