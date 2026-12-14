@@ -12,7 +12,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import asyncio
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 import httpx
@@ -20,6 +21,7 @@ import httpx
 from prokop.gateway.adapters import (
     ChatInfo,
     ErrorCategory,
+    FetchedAttachment,
     PlatformAdapter,
     SendError,
     SendResult,
@@ -39,6 +41,9 @@ DEFAULT_BASE_URL = "https://api.telegram.org"
 
 #: Таймаут HTTP-клиента по умолчанию, секунд (больше длинного опроса).
 DEFAULT_TIMEOUT = 60.0
+
+#: Предел размера скачиваемого вложения — 20 MiB.
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 #: Виды чатов платформы → вид чата события.
 CHAT_KINDS: dict[str, str] = {
@@ -280,6 +285,94 @@ class TelegramAdapter(PlatformAdapter):
         except OSError as exc:
             return SendResult.failure(ErrorCategory.INVALID, detail=str(exc))
         return self._to_result(response)
+
+    # ── вложения ──────────────────────────────────────────────────
+
+    def _redact(self, text: str) -> str:
+        """Убрать токен из текста перед записью в лог или ошибку."""
+        if self.token and self.token in text:
+            return text.replace(self.token, "***")
+        return text
+
+    async def fetch_attachment(
+        self, attachment: str
+    ) -> Optional[FetchedAttachment]:
+        """Скачать вложение Telegram по ``file_id``.
+
+        Два шага Bot API: ``getFile`` даёт ``file_path``, затем файл
+        скачивается потоково с ``/file/bot<token>/<file_path>``. Любой сбой
+        (сеть, HTTP-ошибка, отсутствие ``file_path``, превышение
+        :data:`MAX_ATTACHMENT_BYTES`) даёт ``None`` и предупреждение без
+        токена: токен живёт только в URL запроса и в лог не попадает.
+        """
+        file_id = str(attachment or "").strip()
+        if not file_id:
+            log.warning("getFile: пустой идентификатор вложения")
+            return None
+
+        try:
+            status, body = await self._call("getFile", {"file_id": file_id})
+        except asyncio.CancelledError:
+            raise
+        except httpx.HTTPError as exc:
+            log.warning("getFile: сбой сети (%s)", type(exc).__name__)
+            return None
+        except Exception as exc:  # noqa: BLE001 — вложение не должно ронять ход
+            log.warning("getFile: сбой (%s)", type(exc).__name__)
+            return None
+
+        if status != 200 or not body.get("ok"):
+            description = str(body.get("description") or f"HTTP {status}")
+            log.warning("getFile: %s", self._redact(description))
+            return None
+
+        result = body.get("result")
+        file_path = result.get("file_path") if isinstance(result, dict) else None
+        if not isinstance(file_path, str) or not file_path.strip():
+            log.warning("getFile: ответ без file_path")
+            return None
+        file_path = file_path.strip()
+        filename = PurePosixPath(file_path).name or "attachment"
+        url = f"{self.base_url}/file/bot{self.token}/{file_path.lstrip('/')}"
+
+        try:
+            async with self._http().stream("GET", url) as response:
+                if response.status_code != 200:
+                    log.warning(
+                        "скачивание вложения: HTTP %s", response.status_code
+                    )
+                    return None
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > MAX_ATTACHMENT_BYTES:
+                    log.warning(
+                        "скачивание вложения: размер больше %s байт",
+                        MAX_ATTACHMENT_BYTES,
+                    )
+                    return None
+                chunks = bytearray()
+                async for chunk in response.aiter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_ATTACHMENT_BYTES:
+                        log.warning(
+                            "скачивание вложения: размер больше %s байт",
+                            MAX_ATTACHMENT_BYTES,
+                        )
+                        return None
+                content_type = response.headers.get("content-type")
+        except asyncio.CancelledError:
+            raise
+        except httpx.HTTPError as exc:
+            log.warning("скачивание вложения: сбой сети (%s)", type(exc).__name__)
+            return None
+        except Exception as exc:  # noqa: BLE001 — вложение не должно ронять ход
+            log.warning("скачивание вложения: сбой (%s)", type(exc).__name__)
+            return None
+
+        return FetchedAttachment(
+            data=bytes(chunks),
+            filename=filename,
+            content_type=content_type,
+        )
 
     # ── входящие ──────────────────────────────────────────────────
 

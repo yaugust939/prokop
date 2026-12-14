@@ -50,6 +50,7 @@ import asyncio
 import inspect
 import os
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -57,7 +58,7 @@ from prokop.gateway.adapters import PollingAdapter, SendResult
 from prokop.gateway.addressing import AddressingPolicy, is_addressed
 from prokop.gateway.auth import SenderGate
 from prokop.gateway.engine import Gateway, HandleResult
-from prokop.gateway.events import InboundEvent
+from prokop.gateway.events import InboundEvent, MessageType
 from prokop.gateway.guard import SessionGuard, TurnMode
 from prokop.gateway.state import GatewayState
 from prokop.lockfile import FileLock, LockError
@@ -77,6 +78,9 @@ SEND_BACKOFF: tuple[float, ...] = (0.5, 1.0, 2.0)
 
 #: Предел попыток отправки одного ответа.
 MAX_SEND_ATTEMPTS = 3
+
+#: Ответ в чат, если входящее голосовое не удалось распознать.
+VOICE_FAILURE_TEXT = "Не удалось распознать голосовое сообщение."
 
 
 class GatewayConnectionError(RuntimeError):
@@ -136,10 +140,13 @@ class GatewayRuntime:
         sleeper: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         logger: Any = log,
         lock: Optional[FileLock] = None,
+        voice_ingest: Any = None,
     ) -> None:
         self.adapters: list[PollingAdapter] = self._polling_adapters(adapters)
         self.run_turn = run_turn
         self.state = state
+        #: Приём входящего голоса (``VoiceIngest``); ``None`` — поведение 0.12.0.
+        self.voice_ingest = voice_ingest
         #: Куда писать состояние; ``None`` — путь профиля по умолчанию.
         self.state_path = Path(state_path) if state_path is not None else None
         self.guard = guard if guard is not None else SessionGuard()
@@ -412,6 +419,14 @@ class GatewayRuntime:
     async def _process(self, adapter: PollingAdapter, event: InboundEvent) -> None:
         async with self._sem():
             await self._typing(adapter, event)
+            if (
+                self.voice_ingest is not None
+                and event.message_type is MessageType.AUDIO
+                and event.attachments
+            ):
+                event = await self._ingest_voice(adapter, event)
+                if event is None:
+                    return
             try:
                 result = await self.gateway.handle(event)
             except asyncio.CancelledError:
@@ -431,6 +446,43 @@ class GatewayRuntime:
                 event_id=event.event_id,
                 thread_id=event.source.thread_id,
             )
+
+    async def _ingest_voice(
+        self, adapter: PollingAdapter, event: InboundEvent
+    ) -> Optional[InboundEvent]:
+        """Распознать входящее голосовое; при сбое — ответить и не запускать ход.
+
+        Возвращает событие с текстом-транскриптом либо ``None``, если ход
+        запускать нельзя: сбой уже отражён счётчиком ``voice_failures`` и
+        сообщением в чат.
+        """
+        try:
+            transcript = await self.voice_ingest.ingest(adapter, event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — сбой распознавания не рушит цикл
+            category = getattr(exc, "category", None)
+            category_name = getattr(category, "value", category)
+            suffix = f" ({category_name})" if category_name else ""
+            self.log.warning(
+                "распознавание голоса в сессии %s не удалось: %s%s",
+                event.session_key,
+                type(exc).__name__,
+                suffix,
+            )
+            self.state.bump("voice_failures")
+            await self._deliver(
+                adapter,
+                session=event.session_key,
+                chat_id=event.source.chat_id,
+                text=VOICE_FAILURE_TEXT,
+                event_id=event.event_id,
+                thread_id=event.source.thread_id,
+            )
+            return None
+        if transcript:
+            return replace(event, text=str(transcript))
+        return event
 
     async def _typing(self, adapter: PollingAdapter, event: InboundEvent) -> None:
         """Показать индикатор набора; сбой или неумение платформы — не беда."""

@@ -80,6 +80,15 @@ class ChatInfo:
     member_count: Optional[int] = None
 
 
+@dataclass
+class FetchedAttachment:
+    """Скачанное вложение платформы (для голосового приёма и не только)."""
+
+    data: bytes
+    filename: str
+    content_type: Optional[str] = None
+
+
 class SendError(Exception):
     """Исключение, пробрасываемое адаптером при критическом сбое отправки."""
 
@@ -176,6 +185,15 @@ class PlatformAdapter(ABC):
     ) -> SendResult:
         """Отредактировать отправленное сообщение; по умолчанию не поддерживается."""
         return SendResult.failure(ErrorCategory.UNSUPPORTED)
+
+    async def fetch_attachment(self, attachment: str) -> Optional[FetchedAttachment]:
+        """Скачать вложение по идентификатору платформы.
+
+        Необязательная операция: по умолчанию не поддерживается (``None``).
+        Реализация обязана вернуть ``None`` при любом сбое и не раскрывать
+        токен платформы в ошибках и логах.
+        """
+        return None
 
 
 @runtime_checkable
