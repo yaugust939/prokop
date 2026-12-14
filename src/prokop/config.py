@@ -103,6 +103,24 @@ def _parse_gateway(data: Any) -> dict[str, Any]:
     return dict(data)
 
 
+def _parse_router(data: Any) -> dict[str, Any]:
+    """Разобрать секцию модельного роутера (``router``).
+
+    Отсутствие секции — выключенный роутер (пустой словарь): поведение 0.10.0
+    и baseline гейта сохраняются. Любая другая форма, кроме словаря, — ошибка
+    конфигурации: скаляр молча оставил бы роутер выключенным или, наоборот,
+    включил бы его. Строгий разбор ключей — в :mod:`prokop.routing.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция router должна быть словарём, получено "
+            f"{type(data).__name__}: задайте router: {{enabled: true, models: ..., routes: ...}}"
+        )
+    return dict(data)
+
+
 @dataclass
 class ModelConfig:
     """Конфигурация основной модели."""
@@ -332,6 +350,10 @@ class Config:
     #: режим хода. Хранится сырым словарём из YAML; строгий разбор — в
     #: :mod:`prokop.gateway.config`, чтобы схема не тянула адаптеры платформ.
     gateway: dict[str, Any] = field(default_factory=dict)
+    #: Секция модельного роутера (``router``): выбор модели, fallback, бюджет.
+    #: Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.routing.config`, чтобы схема не тянула транспорт.
+    router: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -363,6 +385,7 @@ class Config:
         subagents = _parse_subagents(data.get("subagents"))
         backends = _parse_backends(data.get("backends"))
         gateway = _parse_gateway(data.get("gateway"))
+        router = _parse_router(data.get("router"))
         return cls(
             model=model,
             memory=memory,
@@ -379,6 +402,7 @@ class Config:
             subagents=subagents,
             backends=backends,
             gateway=gateway,
+            router=router,
         )
 
 
