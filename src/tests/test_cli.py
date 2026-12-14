@@ -212,6 +212,8 @@ def test_text_mode_is_default(tmp_path):
         ["sessions", "list"],
         ["skills", "list"],
         ["providers", "list"],
+        ["models", "list"],
+        ["usage"],
         ["cron", "list"],
         ["cron", "tick"],
         ["gateway", "status"],

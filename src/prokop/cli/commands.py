@@ -18,13 +18,13 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, TextIO
 from uuid import uuid4
 
 from prokop.checkpoints.store import CheckpointError, CheckpointStore
-from prokop.config import Config, config_path, load_config
+from prokop.config import Config, ConfigError, config_path, load_config
 from prokop.cron.model import Job, new_job_id, validate_job
 from prokop.cron.schedule import parse_schedule
 from prokop.cron.store import JobStore
@@ -81,6 +81,21 @@ from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
 from prokop.paths import GATEWAY_DIR, database_path
 from prokop.providers.registry import ProviderRegistry
+from prokop.routing.budget import (
+    BudgetExhaustedError,
+    CostBudget,
+    cost_ledger_path,
+    read_ledger,
+)
+from prokop.routing.classifier import TaskRequest
+from prokop.routing.config import router_config_from_dict
+from prokop.routing.pricing import price_of
+from prokop.routing.router import (
+    Router,
+    RoutingError,
+    build_routing_session,
+    resolve_api_key,
+)
 from prokop.runs import export as run_export
 from prokop.runs import state as turn_state
 from prokop.runs.store import RunStore
@@ -258,6 +273,96 @@ def resolve_credentials(
     return profile, api_key, model_name
 
 
+@dataclass
+class TurnTarget:
+    """Цель хода: профиль/ключ/модель и (при роутере) транспорт и маршрут."""
+
+    profile: Any
+    api_key: str
+    model_name: str
+    #: Готовый транспорт хода (``RoutedTransport`` при включённом роутере).
+    transport: Any = None
+    #: Краткое решение роутера для ``--json``: task_kind/model/provider/reason.
+    route_info: Optional[dict[str, Any]] = None
+    #: Сессия модельного роутера (``None`` — роутер выключен или явный выбор).
+    routing: Any = None
+
+
+def _route_info(decision: Any) -> dict[str, Any]:
+    """Верхний блок ``route`` для ``turn --json`` из решения роутера."""
+    return {
+        "task_kind": decision.task_kind,
+        "model": decision.model,
+        "provider": decision.provider,
+        "reason": decision.reason,
+    }
+
+
+def _target_from_routing(routing: Any, request: TaskRequest) -> TurnTarget:
+    """Собрать цель хода по решению сессии роутера (транспорт — свежий)."""
+    try:
+        decision = routing.decide(request)
+    except RoutingError as exc:
+        raise CliError(str(exc), EXIT_USAGE) from exc
+    except BudgetExhaustedError as exc:
+        raise CliError(str(exc), EXIT_RUNTIME) from exc
+    getter = getattr(getattr(routing, "registry", None), "get", None)
+    profile = getter(decision.provider) if getter is not None else None
+    if profile is None:
+        raise CliError(
+            f"провайдер {decision.provider!r} не найден в реестре", EXIT_USAGE
+        )
+    api_key = resolve_api_key(
+        profile, getattr(routing, "env", None), getattr(routing, "api_key_env", None)
+    ) or ""
+    return TurnTarget(
+        profile=profile,
+        api_key=api_key,
+        model_name=decision.model,
+        transport=routing.build_transport(decision),
+        route_info=_route_info(decision),
+        routing=routing,
+    )
+
+
+def resolve_turn_target(
+    ctx: Context,
+    config: Config,
+    *,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    request: Optional[TaskRequest] = None,
+) -> TurnTarget:
+    """Определить модель, ключ и транспорт хода.
+
+    Явные ``--provider/--model`` и выключенный роутер идут прежним путём
+    (:func:`resolve_credentials`). При включённом роутере решение принимает
+    ``Router.decide``, транспорт — ``RoutedTransport``, бюджет — сессия.
+    """
+    if provider or model:
+        profile, api_key, model_name = resolve_credentials(
+            ctx, provider=provider, model=model
+        )
+        return TurnTarget(profile=profile, api_key=api_key, model_name=model_name)
+
+    registry = ctx.registry_factory()
+    registry.discover()
+    routing = build_routing_session(
+        config,
+        registry,
+        ctx.env,
+        ctx.home,
+        transport_factory=ctx.transport_factory,
+        config_tz=getattr(config, "timezone", None),
+    )
+    if routing is None:
+        profile, api_key, model_name = resolve_credentials(ctx)
+        return TurnTarget(profile=profile, api_key=api_key, model_name=model_name)
+
+    req = request if request is not None else TaskRequest(text="")
+    return _target_from_routing(routing, req)
+
+
 def build_turn_memory(ctx: Context, config: Config) -> Optional[MemoryManager]:
     """Менеджер памяти хода; сбой сборки — предупреждение и ``None``."""
     try:
@@ -291,6 +396,7 @@ def build_session_runtime(
     *,
     cost_per_1k_in: float = 0.0,
     cost_per_1k_out: float = 0.0,
+    routing: Any = None,
 ) -> Optional[SessionRuntime]:
     """Сессионный runtime делегирования; ``None`` — делегирование выключено."""
     if not _subagents_enabled(config):
@@ -303,6 +409,7 @@ def build_session_runtime(
         cost_per_1k_in=cost_per_1k_in,
         cost_per_1k_out=cost_per_1k_out,
         transport_factory=ctx.subagents_transport_factory,
+        routing=routing,
     )
 
 
@@ -383,6 +490,19 @@ def collect_learning_candidates(
         return None
 
 
+def _emit_journal_event(journal: Any, event_type: str, **fields: Any) -> None:
+    """Записать событие журнала прогона; сбой журнала не роняет ход."""
+    if journal is None:
+        return
+    try:
+        if callable(journal):
+            journal(event_type, **fields)
+        else:
+            journal.append(event_type, **fields)
+    except Exception as exc:  # noqa: BLE001 — журнал не отменяет ход
+        log.warning("Журнал хода недоступен (%s): %s", event_type, exc)
+
+
 async def run_turn_once(
     ctx: Context,
     profile: Any,
@@ -400,6 +520,9 @@ async def run_turn_once(
     turn_id: Optional[str] = None,
     session_id: Optional[str] = None,
     resume: Optional[dict[str, Any]] = None,
+    transport: Any = None,
+    route_info: Optional[dict[str, Any]] = None,
+    routing: Any = None,
 ) -> Any:
     """Один ход через транспорт ядра с памятью и инструментами профиля.
 
@@ -419,7 +542,6 @@ async def run_turn_once(
     # инструментов в схемы.
     skills_token = _bind_skills_root(ctx.home)
     manager: Optional[MemoryManager] = None
-    transport: Any = None
     try:
         manager = build_turn_memory(ctx, config)
         registry, schemas = build_turn_tools(config)
@@ -438,7 +560,10 @@ async def run_turn_once(
             except Exception as exc:  # noqa: BLE001 — сбой схем не отменяет ход
                 log.warning("Схемы инструментов памяти недоступны: %s", exc)
 
-        transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
+        if transport is None:
+            transport = ctx.transport_factory(profile, api_key=api_key, timeout=180.0)
+        if route_info is not None:
+            _emit_journal_event(journal, "model.route", **dict(route_info))
         # Обвязка доступа передаёт тарифы и бюджеты фабриками контекста:
         # явные аргументы важнее, фабрики — следующий слой.
         if pricing is None and ctx.pricing_provider is not None:
@@ -467,6 +592,7 @@ async def run_turn_once(
                 model_name,
                 cost_per_1k_in=cost_per_1k_in,
                 cost_per_1k_out=cost_per_1k_out,
+                routing=routing,
             )
         else:
             runtime.update_credentials(
@@ -521,6 +647,23 @@ async def run_turn_once(
                 result.subagents_usage = runtime.snapshot()
             except AttributeError:  # результат-заглушка без __dict__
                 pass
+        if route_info is not None:
+            try:
+                result.route_info = dict(route_info)
+            except AttributeError:
+                pass
+            snapshot_fn = getattr(transport, "usage_snapshot", None)
+            if callable(snapshot_fn):
+                try:
+                    snapshot = snapshot_fn()
+                except Exception:  # noqa: BLE001 — снимок не отменяет ход
+                    snapshot = None
+                for fallback in (snapshot or {}).get("fallbacks") or []:
+                    _emit_journal_event(
+                        journal,
+                        "model.fallback",
+                        **dict(fallback),
+                    )
         collect_learning_candidates(ctx, config, result)
         return result
     finally:
@@ -716,6 +859,37 @@ def _docker_check(ctx: Context, config: Config) -> tuple[bool, str]:
     )
 
 
+def _router_check(
+    ctx: Context, config: Config, registry: ProviderRegistry
+) -> tuple[bool, str]:
+    """Чек ``router`` для ``doctor``: выключен/валиден/предупреждение."""
+    try:
+        router_config = router_config_from_dict(
+            getattr(config, "router", None), registry=registry
+        )
+    except ConfigError as exc:
+        return False, f"предупреждение: ошибка конфигурации router: {exc}"
+    if not router_config.enabled:
+        return True, "выключен (router.enabled: false)"
+    unpriced = sorted(
+        name
+        for name, spec in router_config.models.items()
+        if spec.input_per_1k is None or spec.output_per_1k is None
+    )
+    routes = ", ".join(
+        f"{kind}:{'→'.join(chain)}"
+        for kind, chain in sorted(router_config.routes.items())
+    )
+    detail = (
+        f"включён: моделей {len(router_config.models)} "
+        f"(без цены: {len(unpriced)}); маршруты: {routes or '—'}; "
+        f"бюджет: {router_config.budget.on_exhausted}"
+    )
+    if unpriced:
+        detail += f"; без цены: {', '.join(unpriced)}"
+    return True, detail
+
+
 def doctor(ctx: Context) -> Result:
     """Проверить окружение профиля, не обращаясь к модели."""
     config = ctx.config_loader(ctx.home)
@@ -779,6 +953,7 @@ def doctor(ctx: Context) -> Result:
     registry = ctx.registry_factory()
     registry.discover()
     add("провайдеры", bool(registry.names()), ", ".join(registry.names()) or "не найдены")
+    add("router", *_router_check(ctx, config, registry))
 
     key_vars: list[str] = []
     for profile in registry.list():
@@ -1060,6 +1235,156 @@ def providers_list(ctx: Context) -> Result:
     else:
         text = "Провайдеров не найдено."
     return Result(data={"providers": rows, "count": len(rows)}, text=text)
+
+
+def models_list(ctx: Context) -> Result:
+    """Каталог моделей и маршрутов секции ``router`` (без сети и ключа)."""
+    config = ctx.config_loader(ctx.home)
+    registry = ctx.registry_factory()
+    registry.discover()
+    router_config = router_config_from_dict(
+        getattr(config, "router", None), registry=registry
+    )
+    rows: list[dict[str, Any]] = []
+    for name in sorted(router_config.models):
+        spec = router_config.models[name]
+        rows.append(
+            {
+                "name": name,
+                "provider": spec.provider,
+                "context_length": spec.context_length,
+                "vision": spec.vision,
+                "input_per_1k": spec.input_per_1k,
+                "output_per_1k": spec.output_per_1k,
+                "priced": price_of(spec) is not None,
+                "max_tokens": spec.max_tokens,
+                "temperature": spec.temperature,
+                "reasoning_effort": spec.reasoning_effort,
+            }
+        )
+    routes = {
+        kind: list(chain) for kind, chain in sorted(router_config.routes.items())
+    }
+    data = {
+        "enabled": router_config.enabled,
+        "long_context_tokens": router_config.long_context_tokens,
+        "fallback_on": list(router_config.fallback_on),
+        "models": rows,
+        "routes": routes,
+        "budget": {
+            "session_limit": router_config.budget.session_limit,
+            "daily_limit": router_config.budget.daily_limit,
+            "on_exhausted": router_config.budget.on_exhausted,
+        },
+    }
+    lines = [
+        f"router: {'включён' if router_config.enabled else 'выключен'} "
+        f"(моделей {len(rows)})"
+    ]
+    if not rows:
+        lines.append("модели не заданы")
+    for row in rows:
+        if row["priced"]:
+            price_text = (
+                f"{row['input_per_1k']:g}/{row['output_per_1k']:g} за 1k"
+            )
+        else:
+            price_text = "цена не задана"
+        lines.append(
+            f"  {row['name']} — {row['provider']}; {price_text}; "
+            f"vision={'да' if row['vision'] else 'нет'}"
+        )
+    for kind, chain in routes.items():
+        lines.append(f"  маршрут {kind}: {' -> '.join(chain)}")
+    return Result(data=data, text="\n".join(lines))
+
+
+def models_route(
+    ctx: Context,
+    prompt: str,
+    *,
+    tools: bool = False,
+    vision: bool = False,
+    subagent: bool = False,
+    tokens: Optional[int] = None,
+) -> Result:
+    """Показать решение роутера для промпта (без сети и ключа)."""
+    config = ctx.config_loader(ctx.home)
+    registry = ctx.registry_factory()
+    registry.discover()
+    router_config = router_config_from_dict(
+        getattr(config, "router", None), registry=registry
+    )
+    if not router_config.enabled:
+        # Предпросмотр маршрута полезен и до включения: секция уже настроена.
+        router_config = replace(router_config, enabled=True)
+    budget = CostBudget(
+        session_limit=router_config.budget.session_limit,
+        daily_limit=router_config.budget.daily_limit,
+        on_exhausted=router_config.budget.on_exhausted,
+        home=ctx.home,
+        timezone=getattr(config, "timezone", None),
+    )
+    router = Router(
+        router_config,
+        registry,
+        ctx.env,
+        api_key_env=getattr(getattr(config, "model", None), "api_key_env", None),
+        budget=budget,
+    )
+    request = TaskRequest(
+        text=prompt,
+        has_tools=bool(tools),
+        has_vision=bool(vision),
+        is_subagent=bool(subagent),
+        context_chars=(max(0, int(tokens)) * 3 if tokens is not None else None),
+    )
+    try:
+        decision = router.decide(request, require_keys=False)
+    except RoutingError as exc:
+        raise CliError(str(exc), EXIT_USAGE) from exc
+    except BudgetExhaustedError as exc:
+        raise CliError(str(exc), EXIT_RUNTIME) from exc
+    data = decision.to_dict()
+    chain_text = (
+        " -> ".join(f"{item['model']}({item['provider']})" for item in data["chain"])
+        or "—"
+    )
+    text = (
+        f"вид: {data['task_kind']}\n"
+        f"модель: {data['model']}\n"
+        f"провайдер: {data['provider']}\n"
+        f"причина: {data['reason']}\n"
+        f"цепочка: {chain_text}"
+    )
+    if data["skipped"]:
+        text += "\nпропущены: " + ", ".join(
+            f"{item['model']} ({item['reason']})" for item in data["skipped"]
+        )
+    return Result(data=data, text=text)
+
+
+def usage_report(ctx: Context) -> Result:
+    """Дневной расход стоимости из ledger профиля (без сети и ключа)."""
+    from prokop.timeutil import now as timeutil_now
+
+    config = ctx.config_loader(ctx.home)
+    today = timeutil_now(getattr(config, "timezone", None)).date().isoformat()
+    path = cost_ledger_path(ctx.home)
+    state = read_ledger(path)
+    spent = float(state["spent"]) if state.get("date") == today else 0.0
+    data: dict[str, Any] = {
+        "date": today,
+        "spent": spent,
+        "ledger_path": str(path),
+    }
+    if state.get("date") and state.get("date") != today:
+        data["ledger_date"] = state["date"]
+    if path.exists():
+        text = f"расход за {today}: {spent:g} ({path})"
+    else:
+        text = f"расход за {today}: 0 (ledger ещё не создан)"
+    return Result(data=data, text=text)
 
 
 def cron_list(ctx: Context) -> Result:
@@ -1538,22 +1863,54 @@ def tui_command(
     return Result(data={"tui": True}, text="")
 
 
-def _record_turn_usage(ctx: Context, model_name: str, result: Any) -> None:
+def _transport_usage(transport: Any) -> Optional[dict[str, Any]]:
+    """Снимок ``usage`` транспорта хода (``None``, если транспорт его не даёт)."""
+    snapshot_fn = getattr(transport, "usage_snapshot", None)
+    if not callable(snapshot_fn):
+        return None
+    try:
+        snapshot = snapshot_fn()
+    except Exception:  # noqa: BLE001 — снимок не отменяет ход
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+def _record_turn_usage(
+    ctx: Context,
+    model_name: str,
+    result: Any,
+    *,
+    usage_snapshot: Optional[dict[str, Any]] = None,
+    task_kind: Optional[str] = None,
+) -> None:
     """Записать usage хода в хранилище сессий.
 
     Недоступность store (например, в урезанном контексте) не должна
-    ронять команду: молча пропускаем запись.
+    ронять команду: молча пропускаем запись. При ``usage.models`` роутера
+    пишется строка на модель с ``task=task_kind``; без роутера — прежняя
+    одна строка по модели хода.
     """
     store = None
     try:
         store = ctx.session_store_factory(ctx.home)
         session_id = store.create_session(source="cli", model=model_name)
-        store.record_usage(
-            session_id,
-            model_name,
-            tokens_in=int(getattr(result, "tokens_in", 0) or 0),
-            tokens_out=int(getattr(result, "tokens_out", 0) or 0),
-        )
+        models_usage = (usage_snapshot or {}).get("models") or {}
+        if models_usage:
+            for name, stats in models_usage.items():
+                store.record_usage(
+                    session_id,
+                    name,
+                    tokens_in=int(stats.get("tokens_in", 0) or 0),
+                    tokens_out=int(stats.get("tokens_out", 0) or 0),
+                    task=task_kind,
+                )
+        else:
+            store.record_usage(
+                session_id,
+                model_name,
+                tokens_in=int(getattr(result, "tokens_in", 0) or 0),
+                tokens_out=int(getattr(result, "tokens_out", 0) or 0),
+            )
         store.end_session(session_id)
     except Exception:  # noqa: BLE001 — учёт usage не роняет ход
         pass
@@ -1655,8 +2012,15 @@ async def _turn_async(
     gate: Optional[bool] = None,
 ) -> Result:
     """Тело одноразового хода: ход, доставка дерева, отчёт."""
-    profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
     config = ctx.config_loader(ctx.home)
+    target = resolve_turn_target(
+        ctx,
+        config,
+        provider=provider,
+        model=model,
+        request=TaskRequest(text=prompt),
+    )
+    profile, api_key, model_name = target.profile, target.api_key, target.model_name
     gated = _gates_effective(config, gate)
     store: Optional[SessionStore] = None
     run_store: Optional[RunStore] = None
@@ -1691,6 +2055,12 @@ async def _turn_async(
             journal=journal,
             turn_id=turn_id,
             session_id=session_id,
+            transport=target.transport,
+            route_info=target.route_info,
+            routing=target.routing,
+        )
+        usage_snapshot = (
+            _transport_usage(target.transport) if target.route_info is not None else None
         )
         runtime = getattr(result, "session_runtime", None)
         delivered: list[Any] = []
@@ -1699,11 +2069,17 @@ async def _turn_async(
             try:
                 if not getattr(result, "paused", False):
                     delivered = await _deliver_tree(
-                        ctx, runtime, profile, api_key, model_name, history
+                        ctx, runtime, profile, api_key, model_name, history, target=target
                     )
             finally:
                 await runtime.aclose()
-        _record_turn_usage(ctx, model_name, result)
+        _record_turn_usage(
+            ctx,
+            model_name,
+            result,
+            usage_snapshot=usage_snapshot,
+            task_kind=(target.route_info or {}).get("task_kind"),
+        )
 
         if getattr(result, "paused", False):
             gate_row = gate_store.get(result.gate_id) if gate_store and result.gate_id else None
@@ -1733,6 +2109,8 @@ async def _turn_async(
                 "provider": profile.name,
                 "api_calls": result.api_calls,
             }
+            if target.route_info is not None:
+                data["route"] = dict(target.route_info)
             return Result(data=data, text=f"{question}\nПродолжить: {command}", code=EXIT_PAUSED)
 
         if result.failed:
@@ -1770,6 +2148,17 @@ async def _turn_async(
                 "candidates_today": candidates_today(ctx.home) if learning_enabled else 0,
             },
         }
+        if usage_snapshot is not None and target.route_info is not None:
+            usage["cost"] = usage_snapshot.get("cost")
+            usage["cost_known"] = bool(usage_snapshot.get("cost_known"))
+            usage["models"] = usage_snapshot.get("models") or {}
+            usage["fallbacks"] = usage_snapshot.get("fallbacks") or []
+            # Сумма по всем моделям хода остаётся в базовых полях usage.
+            usage["tokens_in"] = int(usage_snapshot.get("tokens_in", usage["tokens_in"]))
+            usage["tokens_out"] = int(
+                usage_snapshot.get("tokens_out", usage["tokens_out"])
+            )
+            data["route"] = dict(target.route_info)
         if runtime is not None:
             data["delivered"] = len(delivered)
         if turn_id is not None:
@@ -1845,7 +2234,6 @@ async def run_turn_resume(
     ``gate.approve``/``gate.deny`` не пишется. Переход ``paused → resuming``
     условный: два процесса не продолжат один ход дважды.
     """
-    profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
     config = ctx.config_loader(ctx.home)
     store = ctx.session_store_factory(ctx.home)
     run_store: Optional[RunStore] = None
@@ -1853,6 +2241,26 @@ async def run_turn_resume(
         state = turn_state.load(store, turn_id)
         if state is None:
             raise CliError(f"ход не найден: {turn_id}", EXIT_USAGE)
+        last_user = next(
+            (
+                str(getattr(message, "content", "") or "")
+                for message in reversed(list(state.messages or []))
+                if getattr(message, "role", "") == "user"
+            ),
+            "",
+        )
+        target = resolve_turn_target(
+            ctx,
+            config,
+            provider=provider,
+            model=model,
+            request=TaskRequest(text=last_user),
+        )
+        profile, api_key, model_name = (
+            target.profile,
+            target.api_key,
+            target.model_name,
+        )
         if state.status != "paused":
             raise CliError(
                 f"ход не на паузе (статус {state.status}); продолжать нечего",
@@ -1889,6 +2297,12 @@ async def run_turn_resume(
             turn_id=turn_id,
             session_id=state.session_id,
             resume={"approved": approved, "note": note, "gates": gate_decision},
+            transport=target.transport,
+            route_info=target.route_info,
+            routing=target.routing,
+        )
+        usage_snapshot = (
+            _transport_usage(target.transport) if target.route_info is not None else None
         )
         tree_runtime = getattr(result, "session_runtime", None)
         if tree_runtime is not None:
@@ -1896,7 +2310,13 @@ async def run_turn_resume(
                 await tree_runtime.aclose()
             except Exception:  # noqa: BLE001 — закрытие не роняет продолжение
                 pass
-        _record_turn_usage(ctx, model_name, result)
+        _record_turn_usage(
+            ctx,
+            model_name,
+            result,
+            usage_snapshot=usage_snapshot,
+            task_kind=(target.route_info or {}).get("task_kind"),
+        )
 
         paused_again = bool(getattr(result, "paused", False))
         failed = bool(getattr(result, "failed", False))
@@ -1937,12 +2357,21 @@ async def run_turn_resume(
                 "provider": profile.name,
                 "api_calls": result.api_calls,
             }
+            if target.route_info is not None:
+                data["route"] = dict(target.route_info)
             return Result(data=data, text=f"{question}\nПродолжить: {command}", code=EXIT_PAUSED)
 
         if failed:
             raise CliError(result.error or "продолжение не завершено", EXIT_RUNTIME)
 
         text = result.final_response or ""
+        usage: dict[str, Any] = {
+            "iterations": result.api_calls,
+            "tokens_in": getattr(result, "tokens_in", 0),
+            "tokens_out": getattr(result, "tokens_out", 0),
+            "tool_calls": getattr(result, "tool_calls", 0),
+            "wall_s": getattr(result, "wall_s", 0.0),
+        }
         data = {
             "status": final_status,
             "turn_id": turn_id,
@@ -1952,14 +2381,18 @@ async def run_turn_resume(
             "model": model_name,
             "provider": profile.name,
             "api_calls": result.api_calls,
-            "usage": {
-                "iterations": result.api_calls,
-                "tokens_in": getattr(result, "tokens_in", 0),
-                "tokens_out": getattr(result, "tokens_out", 0),
-                "tool_calls": getattr(result, "tool_calls", 0),
-                "wall_s": getattr(result, "wall_s", 0.0),
-            },
+            "usage": usage,
         }
+        if usage_snapshot is not None and target.route_info is not None:
+            usage["cost"] = usage_snapshot.get("cost")
+            usage["cost_known"] = bool(usage_snapshot.get("cost_known"))
+            usage["models"] = usage_snapshot.get("models") or {}
+            usage["fallbacks"] = usage_snapshot.get("fallbacks") or []
+            usage["tokens_in"] = int(usage_snapshot.get("tokens_in", usage["tokens_in"]))
+            usage["tokens_out"] = int(
+                usage_snapshot.get("tokens_out", usage["tokens_out"])
+            )
+            data["route"] = dict(target.route_info)
         return Result(data=data, text=text)
     finally:
         try:
@@ -2241,10 +2674,17 @@ def _graph_runtime_factory(ctx: Context, config: Config) -> Callable[[], Any]:
 
     def factory() -> Any:
         try:
-            profile, api_key, model_name = resolve_credentials(ctx)
+            target = resolve_turn_target(ctx, config)
         except CliError as exc:
             raise GraphRunError(f"runtime недоступен: {exc}") from exc
-        runtime = build_session_runtime(ctx, config, profile, api_key, model_name)
+        runtime = build_session_runtime(
+            ctx,
+            config,
+            target.profile,
+            target.api_key,
+            target.model_name,
+            routing=target.routing,
+        )
         if runtime is None:
             raise GraphRunError(
                 "runtime недоступен: делегирование выключено (subagents.enabled)"
@@ -2478,18 +2918,32 @@ async def _deliver_tree(
     api_key: str,
     model_name: str,
     history: list[Any],
+    *,
+    target: Optional[TurnTarget] = None,
 ) -> list[Any]:
     """Дождаться дерева в рамках бюджетов сессии и доставить сводки."""
 
     async def run_turn(prompt: str, hist: list[Any]) -> Any:
+        turn_target = target
+        if (
+            turn_target is not None
+            and turn_target.routing is not None
+            and turn_target.route_info is not None
+        ):
+            turn_target = _target_from_routing(
+                turn_target.routing, TaskRequest(text=prompt)
+            )
         return await run_turn_once(
             ctx,
-            profile,
-            api_key,
-            model_name,
+            turn_target.profile if turn_target is not None else profile,
+            turn_target.api_key if turn_target is not None else api_key,
+            turn_target.model_name if turn_target is not None else model_name,
             prompt,
             history=hist,
             runtime=runtime,
+            transport=turn_target.transport if turn_target is not None else None,
+            route_info=turn_target.route_info if turn_target is not None else None,
+            routing=turn_target.routing if turn_target is not None else None,
         )
 
     section = runtime.subagents
@@ -2529,8 +2983,19 @@ def chat(
     model: Optional[str] = None,
 ) -> Result:
     """Линейный цикл «запрос → ход → ответ» в рамках одной сессии."""
-    profile, api_key, model_name = resolve_credentials(ctx, provider=provider, model=model)
-    return asyncio.run(_chat_async(ctx, profile, api_key, model_name))
+    config = ctx.config_loader(ctx.home)
+    target = resolve_turn_target(ctx, config, provider=provider, model=model)
+    return asyncio.run(
+        _chat_async(
+            ctx,
+            target.profile,
+            target.api_key,
+            target.model_name,
+            target=target,
+            provider=provider,
+            model=model,
+        )
+    )
 
 
 async def _chat_async(
@@ -2538,6 +3003,10 @@ async def _chat_async(
     profile: Any,
     api_key: str,
     model_name: str,
+    *,
+    target: Optional[TurnTarget] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Result:
     """Сессия чата: один событийный цикл на всю сессию.
 
@@ -2547,10 +3016,15 @@ async def _chat_async(
     чтобы цикл не блокировался.
     """
     config = ctx.config_loader(ctx.home)
-    runtime = build_session_runtime(ctx, config, profile, api_key, model_name)
+    if target is None:
+        target = TurnTarget(profile=profile, api_key=api_key, model_name=model_name)
+    runtime = build_session_runtime(
+        ctx, config, profile, api_key, model_name, routing=target.routing
+    )
     history: Optional[list[Any]] = None
     turns = 0
     delivered_total = 0
+    last_model = model_name
     try:
         while True:
             line = await asyncio.to_thread(_read_line, ctx)
@@ -2561,14 +3035,27 @@ async def _chat_async(
                 continue
             if text.lower() in _EXIT_WORDS:
                 break
+            turn_target = target
+            if (
+                target.routing is not None
+                and target.route_info is not None
+                and not (provider or model)
+            ):
+                turn_target = _target_from_routing(
+                    target.routing, TaskRequest(text=text)
+                )
+            last_model = turn_target.model_name
             result = await run_turn_once(
                 ctx,
-                profile,
-                api_key,
-                model_name,
+                turn_target.profile,
+                turn_target.api_key,
+                turn_target.model_name,
                 text,
                 history=history,
                 runtime=runtime,
+                transport=turn_target.transport,
+                route_info=turn_target.route_info,
+                routing=turn_target.routing,
             )
             if result.failed:
                 raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
@@ -2577,7 +3064,13 @@ async def _chat_async(
             print(result.final_response or "", file=ctx.stdout, flush=True)
             if runtime is not None:
                 delivered = await _deliver_pending_turns(
-                    ctx, runtime, profile, api_key, model_name, history
+                    ctx,
+                    runtime,
+                    turn_target.profile,
+                    turn_target.api_key,
+                    turn_target.model_name,
+                    history,
+                    target=target,
                 )
                 delivered_total += len(delivered)
                 for item in delivered:
@@ -2594,7 +3087,7 @@ async def _chat_async(
             await runtime.aclose()
 
     return Result(
-        data={"turns": turns, "delivered": delivered_total, "model": model_name},
+        data={"turns": turns, "delivered": delivered_total, "model": last_model},
         text="",
     )
 
@@ -2606,18 +3099,32 @@ async def _deliver_pending_turns(
     api_key: str,
     model_name: str,
     history: list[Any],
+    *,
+    target: Optional[TurnTarget] = None,
 ) -> list[Any]:
     """Доставить готовые сводки ходами, пока сессия свободна."""
 
     async def run_turn(prompt: str, hist: list[Any]) -> Any:
+        turn_target = target
+        if (
+            turn_target is not None
+            and turn_target.routing is not None
+            and turn_target.route_info is not None
+        ):
+            turn_target = _target_from_routing(
+                turn_target.routing, TaskRequest(text=prompt)
+            )
         return await run_turn_once(
             ctx,
-            profile,
-            api_key,
-            model_name,
+            turn_target.profile if turn_target is not None else profile,
+            turn_target.api_key if turn_target is not None else api_key,
+            turn_target.model_name if turn_target is not None else model_name,
             prompt,
             history=hist,
             runtime=runtime,
+            transport=turn_target.transport if turn_target is not None else None,
+            route_info=turn_target.route_info if turn_target is not None else None,
+            routing=turn_target.routing if turn_target is not None else None,
         )
 
     return await deliver_pending(
@@ -2769,27 +3276,47 @@ def _gateway_run_turn(
     ctx: Context,
     cache: AgentCache,
     profile: Any,
-    api_key: str,
-    model_name: str,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+    *,
+    target: Optional[TurnTarget] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Callable[[str, str], Any]:
     """Ход гейтвея: история сессии из кэша агентов, текст — байт-в-байт.
 
     Возвращается объект хода целиком: движок гейтвея сам различает успех и
     сбой (``failed``/``final_response``) и решает, что отправить в чат.
     """
+    if target is None:
+        target = TurnTarget(
+            profile=profile, api_key=api_key or "", model_name=model_name or ""
+        )
 
     async def run_turn(session: str, text: str) -> Any:
         holder = cache.get(session)
         if holder is None:
             holder = _GatewaySession()
             cache.put(session, holder)
+        turn_target = target
+        if (
+            target.routing is not None
+            and target.route_info is not None
+            and not (provider or model)
+        ):
+            turn_target = _target_from_routing(
+                target.routing, TaskRequest(text=text)
+            )
         result = await run_turn_once(
             ctx,
-            profile,
-            api_key,
-            model_name,
+            turn_target.profile,
+            turn_target.api_key,
+            turn_target.model_name,
             text,
             history=holder.history,
+            transport=turn_target.transport,
+            route_info=turn_target.route_info,
+            routing=turn_target.routing,
         )
         holder.history = list(getattr(result, "messages", None) or [])
         return result
@@ -2821,11 +3348,19 @@ def _build_gateway_runtime(
             "(gateway.platforms.<платформа>.enabled)",
             EXIT_USAGE,
         )
-    profile, api_key, model_name = resolve_credentials(ctx)
+    config = ctx.config_loader(ctx.home)
+    target = resolve_turn_target(ctx, config)
     cache = AgentCache()
     return GatewayRuntime(
         adapters,
-        run_turn=_gateway_run_turn(ctx, cache, profile, api_key, model_name),
+        run_turn=_gateway_run_turn(
+            ctx,
+            cache,
+            target.profile,
+            target.api_key,
+            target.model_name,
+            target=target,
+        ),
         state=GatewayState.load(_gateway_state_file(ctx)),
         # Пишем туда же, откуда читает `gateway status`.
         state_path=_gateway_state_file(ctx),

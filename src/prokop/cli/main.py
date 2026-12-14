@@ -118,6 +118,33 @@ def build_parser() -> argparse.ArgumentParser:
     providers_list_p = providers_sub.add_parser("list", help="перечислить провайдеры")
     _add_json_flag(providers_list_p)
 
+    # models: каталог и предпросмотр маршрута (без сети и ключа)
+    models_p = sub.add_parser("models", help="модельный роутер: модели и маршруты")
+    models_sub = models_p.add_subparsers(dest="models_command", metavar="<подкоманда>")
+    models_list_p = models_sub.add_parser("list", help="каталог моделей и маршрутов")
+    _add_json_flag(models_list_p)
+    models_route_p = models_sub.add_parser(
+        "route", help="решение роутера для промпта"
+    )
+    models_route_p.add_argument("prompt", help="текст задачи")
+    models_route_p.add_argument(
+        "--tools", action="store_true", help="задача с инструментами"
+    )
+    models_route_p.add_argument(
+        "--vision", action="store_true", help="задача со зрением"
+    )
+    models_route_p.add_argument(
+        "--subagent", action="store_true", help="задача субагента"
+    )
+    models_route_p.add_argument(
+        "--tokens", type=int, default=None, help="оценка контекста в токенах"
+    )
+    _add_json_flag(models_route_p)
+
+    # usage: дневной ledger стоимости
+    usage_p = sub.add_parser("usage", help="дневной расход стоимости (ledger)")
+    _add_json_flag(usage_p)
+
     # cron
     cron_p = sub.add_parser("cron", help="планировщик")
     cron_sub = cron_p.add_subparsers(dest="cron_command", metavar="<подкоманда>")
@@ -395,6 +422,26 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "list":
             return commands.providers_list(ctx)
         raise CliError(f"неизвестная подкоманда providers {sub!r}", EXIT_USAGE)
+
+    if command == "models":
+        sub = _require_subcommand(
+            args.models_command, "models", "list|route <промпт>"
+        )
+        if sub == "list":
+            return commands.models_list(ctx)
+        if sub == "route":
+            return commands.models_route(
+                ctx,
+                args.prompt,
+                tools=bool(args.tools),
+                vision=bool(args.vision),
+                subagent=bool(args.subagent),
+                tokens=args.tokens,
+            )
+        raise CliError(f"неизвестная подкоманда models {sub!r}", EXIT_USAGE)
+
+    if command == "usage":
+        return commands.usage_report(ctx)
 
     if command == "cron":
         sub = _require_subcommand(args.cron_command, "cron", "list|add|tick")
