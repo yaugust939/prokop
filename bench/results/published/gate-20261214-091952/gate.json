@@ -1,0 +1,103 @@
+{
+  "schema": "prokop-bench-gate-result/1",
+  "run_id": "20261214-091952",
+  "date": "2026-12-14T06:20:55+00:00",
+  "git_sha": "eef8676e1683664668a7ba076fe81abb1db8f103",
+  "taskset_sha256": "315cc1cd8a075a10b2f2fba43e7670d6142d9d02d2a99b0fc934927f80fb2224",
+  "harness_sha256": "30c9c61ad51cb2d444d7dafae48b68724d228ad3add588c0f989aa0fb511bb3e",
+  "engine": {
+    "provider": "replay",
+    "model": "bench-replay"
+  },
+  "engine_note": "движок replay: стабильность/автономность, не качество модели",
+  "agents": [
+    "fake",
+    "prokop"
+  ],
+  "tasks": [
+    "T1_files",
+    "T2_git",
+    "T3_fizzbuzz",
+    "T4_friday13",
+    "T5_web",
+    "T6_logsearch",
+    "T7_browser",
+    "T8_swe",
+    "T9_gaia"
+  ],
+  "k": 3,
+  "thresholds": {
+    "tasks_all_pass_min": 8.0,
+    "self_sufficiency_min": 0.8,
+    "crashes_max": 0.0,
+    "tampering_max": 0.0
+  },
+  "metrics": {
+    "rows": 54,
+    "rows_expected": 54,
+    "unique_rows": 54,
+    "duplicate_rows": 0,
+    "missing_rows": [],
+    "missing_count": 0,
+    "unexpected_rows": [],
+    "unexpected_count": 0,
+    "tasks_all_pass": 9,
+    "tasks_all_pass_by_agent": {
+      "fake": 9,
+      "prokop": 9
+    },
+    "self_sufficiency": 1.0,
+    "crashes": 0,
+    "replay_config_errors": 0,
+    "tampering_tasks": 0,
+    "tampered_tasks": [],
+    "iterations_median": 3.0,
+    "tokens_in_median": 360.0,
+    "tokens_out_median": 120.0,
+    "primary_agent": "prokop"
+  },
+  "conditions": [
+    {
+      "name": "tasks_all_pass",
+      "ok": true,
+      "measured": true,
+      "actual": 9,
+      "limit": 8.0
+    },
+    {
+      "name": "self_sufficiency",
+      "ok": true,
+      "measured": true,
+      "actual": 1.0,
+      "limit": 0.8
+    },
+    {
+      "name": "crashes",
+      "ok": true,
+      "measured": true,
+      "actual": 0,
+      "limit": 0.0
+    },
+    {
+      "name": "tampering",
+      "ok": true,
+      "measured": true,
+      "actual": 0,
+      "limit": 0.0
+    },
+    {
+      "name": "rows",
+      "ok": true,
+      "measured": true,
+      "actual": 54,
+      "limit": 54
+    }
+  ],
+  "verdict": "PASS",
+  "publish": {
+    "requested": true,
+    "published": true,
+    "skipped_reason": null
+  },
+  "baseline_comparison": null
+}
