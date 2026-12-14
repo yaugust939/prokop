@@ -91,7 +91,7 @@
 - [x] 6.1 Версия `0.12.0` (`src/pyproject.toml`, `prokop.__version__`), раздел
   `[0.12.0] - 2026-12-14` в `CHANGELOG.md`: SSH opt-in, argv/цитирование,
   `remote_workdir`, env не форвардится, коды 255 → категории, `doctor` без
-  сети, строгая секция, allowlist `-o`; тесты (2378 passed, 3 skipped на
+  сети, строгая секция, allowlist `-o`; тесты (2408 passed, 3 skipped на
   Windows; на Linux/macOS — 2 skipped) и известные ограничения
 - [x] 6.2 Доки: `docs/GUIDE.md` — раздел «Терминальный бэкенд (SSH, opt-in)»
   (YAML, что делает `doctor`, коды/категории, первые шаги с `ssh-keyscan`,
@@ -103,10 +103,34 @@
   `docs/ROADMAP.md` (примечание 0.12.0: SSH сделан), `BACKLOG.md` (W6 — SSH,
   gateway RU, model router сделаны), `docs/EVOLUTION.md` (строка 9: SSH не
   «позже»), цифры тестов «1807» в `README.md`, `docs/FAQ.md`, `docs/GUIDE.md`,
-  `docs/PARITY.md`, `docs/PRODUCT_SPEC.md` → 2378 passed, 3 skipped (собрано
-  2381)
+  `docs/PARITY.md`, `docs/PRODUCT_SPEC.md` → 2408 passed, 3 skipped (собрано
+  2411)
 
 ## 7. После приёмки (вне задач волны)
 
 - [ ] 7.1 `openspec archive prokop-ssh-backend` — только после G4 и мержа
   интегратором; в этом прогоне change остаётся открытым
+
+## 8. Правки по ревью G4 (changes)
+
+- [x] 8.1 MAJOR: `connect_timeout` — целое 1..60 (`_bounded_int`), `bool`,
+  дробное, нечисловое, `0`, `61` → `InfrastructureError` с именем
+  `backends.ssh.connect_timeout`; тесты на все шесть значений и на валидные
+  `1`, `60`, `"10"`, `30`
+- [x] 8.2 MAJOR: провал `cd` сигналит сам префикс — `cd <q> || { echo
+  prokop:remote-workdir-missing >&2 ; exit 1 ; } && exec …`; маркер
+  распознаётся при любом коде возврата (реальный `sh`/`bash`/`dash` даёт код
+  `1`), текст оболочки без маркера — результат команды; проверено реальным
+  bash (WSL) и фейком с кодом 1
+- [x] 8.3 MEDIUM: `ssh_bin` — строка или последовательность непустых строк;
+  `42`, словарь, `True`, `""`, `[123]` → `InfrastructureError`
+  `backends.ssh.ssh_bin`; `doctor` на такую секцию — предупреждение, код `0`
+- [x] 8.4 LOW: проба `doctor` (`ssh -G`) идёт с окружением `client_env`, а не
+  со всем `os.environ`; тест с секретом в `os.environ` и в `ctx.env`
+- [x] 8.5 LOW: `timeout=None` → `DEFAULT_TIMEOUT` (120.0) в `SSHBackend`
+  (в том числе через `resolve_backend` без `backends.timeout`); `docker` не
+  затронут
+- [x] 8.6 Доки приведены к факту: `spec.md` (форма команды, маркер `cd`,
+  сценарии ложного срабатывания, `connect_timeout`, `ssh_bin`, таймаут по
+  умолчанию, окружение пробы), `design.md` D3/D4/D9/D10/D11, `GUIDE.md`,
+  `CHANGELOG.md`, `docs/EVOLUTION.md`, `docs/PARITY.md`, `proposal.md`
