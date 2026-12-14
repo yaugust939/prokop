@@ -230,6 +230,37 @@ def test_run_connect_failure_is_runtime_error(tmp_path):
     assert "SECRET-TELEGRAM-TOKEN" not in text
 
 
+def test_run_real_connect_failure_is_runtime_error(tmp_path, monkeypatch):
+    """Сквозной путь спеки: адаптер не пустил по авторизации → код 2.
+
+    Рантайм собирается настоящий (не через шов), сеть подменена транспортом:
+    `getMe` отвечает 401, поэтому `connect()` падает, опрос не начинается.
+    """
+    import httpx
+
+    from prokop.cli import commands as commands_module
+    from prokop.gateway.telegram import TelegramAdapter
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"ok": False, "description": "Unauthorized"})
+
+    def build(cfg: Any, env: Any) -> list[Any]:
+        return [
+            TelegramAdapter(
+                "1:SECRET-TOKEN",
+                client=httpx.AsyncClient(transport=httpx.MockTransport(responder)),
+            )
+        ]
+
+    monkeypatch.setattr(commands_module, "build_adapters", build)
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_RUNTIME
+    text = err(ctx)
+    assert "telegram" in text
+    assert "SECRET-TOKEN" not in text
+
+
 def test_run_with_busy_lock_is_runtime_error(tmp_path):
     """Занятая блокировка профиля — ошибка исполнения, а не «второй гейтвей»."""
     holder = FileLock(tmp_path / "home" / "gateway" / "gateway.lock", timeout=1.0)
