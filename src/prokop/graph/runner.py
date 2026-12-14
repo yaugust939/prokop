@@ -944,8 +944,7 @@ class GraphRunner:
             )
 
         try:
-            from prokop.backends import resolve_backend
-            from prokop.backends.config import backend_config_from_dict
+            from prokop.backends.config import backend_from_profile
             from prokop.tools.command import parse_argv, resolve_cwd
 
             argv = parse_argv(command)
@@ -954,9 +953,9 @@ class GraphRunner:
             raise BashConditionError(f"условие не собирается: {exc}") from exc
 
         def execute() -> tuple[int, str]:
-            backend = resolve_backend(
-                backend_config_from_dict({"workdir": str(directory), "timeout": 60.0})
-            )
+            # Тот же выбор бэкенда, что у ``run_command``: условие цикла не
+            # должно исполняться в обход конфигурации профиля.
+            backend = backend_from_profile(workdir=str(directory), timeout=60.0)
             result = backend.run_argv(argv, cwd=str(directory), timeout=60.0)
             return int(result.exit_code), str(result.output or "")
 

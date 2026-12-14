@@ -7,8 +7,10 @@
 
 Каждый вызов создаёт новый бэкенд, поэтому ``cd`` из прошлого вызова не
 сохраняется: рабочий каталог передаётся аргументом ``cwd`` (внутри рабочего
-корня). Команда в виде строки разбирается ``shlex``; shell-метасимволы
-запрещены — строка не передаётся оболочке.
+корня). Бэкенд выбирается секцией ``backends`` профиля (``local`` или
+``docker``) через :func:`prokop.backends.config.backend_from_profile`: тихого
+отката на локальное исполнение нет. Команда в виде строки разбирается
+``shlex``; shell-метасимволы запрещены — строка не передаётся оболочке.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from prokop.backends.base import TerminalBackend
-from prokop.backends.config import backend_config_from_dict, resolve_backend
+from prokop.backends.config import backend_from_profile
+from prokop.backends.errors import InfrastructureError
 from prokop.backends.result import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
 from prokop.tools.registry import ToolRegistry, get_registry, register
 
@@ -43,6 +46,13 @@ WORKSPACE_ENV = "PROKOP_WORKSPACE"
 
 #: Shell-метасимволы: без оболочки они бессмысленны и опасны.
 _SHELL_META = re.compile(r"[;|&`<>]|\$\(|\n")
+
+#: Подсказка к инфраструктурному сбою бэкенда: что чинить в конфигурации.
+BACKEND_HINT = (
+    "проверьте секцию backends профиля: Docker должен быть включён "
+    "(backends.enabled: true) и доступен, либо верните локальный режим "
+    "(backends.type: local)"
+)
 
 SCHEMA: dict[str, Any] = {
     "description": (
@@ -83,6 +93,17 @@ class CommandRefused(ValueError):
 
 def _error(message: str) -> str:
     return json.dumps({"ok": False, "error": message}, ensure_ascii=False)
+
+
+def _backend_error(message: str) -> str:
+    """Инфраструктурный сбой бэкенда: причина и подсказка, без отката на local."""
+    if "docker" in message.lower():
+        hint = BACKEND_HINT
+    else:
+        hint = "проверьте окружение исполнения команд (терминал, права, PATH)"
+    return json.dumps(
+        {"ok": False, "error": message, "hint": hint}, ensure_ascii=False
+    )
 
 
 def _seconds(value: Optional[float]) -> float:
@@ -168,10 +189,13 @@ def handle_run_command(
         return _error(str(exc))
 
     seconds = _seconds(timeout)
-    backend: TerminalBackend = resolve_backend(
-        backend_config_from_dict({"workdir": str(directory), "timeout": seconds})
-    )
-    result = backend.run_argv(argv, cwd=str(directory), timeout=seconds)
+    try:
+        backend: TerminalBackend = backend_from_profile(
+            workdir=str(workspace_root()), timeout=seconds
+        )
+        result = backend.run_argv(argv, cwd=str(directory), timeout=seconds)
+    except InfrastructureError as exc:
+        return _backend_error(str(exc))
 
     output, output_cut = truncate_output(result.output, DEFAULT_MAX_OUTPUT_CHARS)
     stderr, stderr_cut = truncate_output(result.stderr, 2000)
@@ -183,6 +207,10 @@ def handle_run_command(
         "truncated": bool(result.truncated or output_cut or stderr_cut),
         "timed_out": bool(result.timed_out),
     }
+    # Поле backend появляется только для не-локального исполнения: старые
+    # потребители ответа инструмента не видят новых ключей.
+    if backend.name != "local":
+        payload["backend"] = backend.name
     if result.dump_path:
         payload["dump_path"] = result.dump_path
     return json.dumps(payload, ensure_ascii=False)
