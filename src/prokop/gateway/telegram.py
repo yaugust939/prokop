@@ -194,8 +194,13 @@ class TelegramAdapter(PlatformAdapter):
         text: str,
         *,
         reply_to: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> SendResult:
-        """Отправить текст, разбив его по лимиту платформы."""
+        """Отправить текст, разбив его по лимиту платформы.
+
+        ``thread_id`` — тема (тред) чата: каждая часть уходит в ту же тему,
+        иначе ответ из темы уехал бы в общий чат.
+        """
         parts = split_text(text, self.max_text_length)
         if not parts:
             return SendResult.failure(ErrorCategory.INVALID, detail="пустой текст")
@@ -205,11 +210,21 @@ class TelegramAdapter(PlatformAdapter):
             payload: dict[str, Any] = {"chat_id": chat_id, "text": part}
             if reply_to and index == 0:
                 payload["reply_to_message_id"] = _as_int(reply_to)
+            if thread_id is not None:
+                payload["message_thread_id"] = _as_int(thread_id)
             result = await self._post("sendMessage", payload)
             if not result.ok:
                 return result
             last_id = result.message_id or last_id
         return SendResult.success(last_id)
+
+    def set_cursor(self, cursor: Any) -> bool:
+        """Восстановить сохранённое смещение опроса; ``False`` — не число."""
+        try:
+            self.offset = int(cursor)
+        except (TypeError, ValueError):
+            return False
+        return True
 
     async def set_typing(self, chat_id: str, *, action: str = "typing") -> None:
         """Показать индикатор набора (сбой не поднимается наружу)."""

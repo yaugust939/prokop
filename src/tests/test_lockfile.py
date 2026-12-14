@@ -141,6 +141,31 @@ def test_fresh_marker_is_respected_windows(tmp_path):
     assert FileLock(path, timeout=0.2, stale_seconds=60.0).acquire() is False
 
 
+def test_live_holder_is_not_evicted_by_mtime(tmp_path):
+    """Живой держатель старше порога устаревания всё равно не вытесняется.
+
+    Механизм Windows опирается на NTFS: открытый файл не удаляется, пока его
+    держат, поэтому `unlink` падает и маркер остаётся за держателем.
+    """
+    if os.name != "nt":
+        pytest.skip("механизм маркера проверяется на Windows")
+
+    path = tmp_path / "x.lock"
+    holder = FileLock(path, timeout=1.0)
+    assert holder.acquire() is True
+    try:
+        # Состариваем маркер: по mtime он «просрочен», но файл открыт.
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+
+        rival = FileLock(path, timeout=0.2, stale_seconds=1.0)
+        assert rival.acquire() is False
+        assert rival.held is False
+        assert holder.held is True
+    finally:
+        holder.release()
+
+
 def test_marker_kept_on_posix(tmp_path):
     """На POSIX lock-файл не удаляем: иначе flock на удалённом inode."""
     if os.name == "nt":

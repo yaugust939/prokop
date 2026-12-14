@@ -37,6 +37,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 from typing import Any, Optional
 
@@ -107,8 +108,24 @@ INVALID_CODES = frozenset({14, 100, 113, 901})
 
 
 def generate_random_id() -> int:
-    """Идентификатор отправки для ``random_id`` (неотрицательный int32)."""
+    """Уникальный идентификатор отправки (неотрицательный int32)."""
     return random.randint(0, 2**31 - 1)
+
+
+def random_id_for(event_id: Optional[str], index: int = 0) -> int:
+    """``random_id``: производный от события и номера части либо уникальный.
+
+    Платформа склеивает сообщения с одинаковым ``random_id``. Поэтому:
+    известен ``event_id`` — значение детерминировано (повтор ответа на то же
+    событие идемпотентен), неизвестен — новый идентификатор на каждый вызов
+    (две разные отправки не склеиваются).
+    """
+    if not event_id:
+        return generate_random_id()
+    digest = hashlib.blake2s(
+        f"{event_id}:{int(index)}".encode("utf-8"), digest_size=4
+    ).digest()
+    return int.from_bytes(digest, "big") & 0x7FFFFFFF
 
 
 def error_category(status: int) -> ErrorCategory:
@@ -207,6 +224,9 @@ class VkAdapter(PlatformAdapter):
 
     platform = "vk"
     max_text_length = MAX_TEXT_LENGTH
+    #: Повтор отправки безопасен: ``random_id`` производен от ``event_id``,
+    #: поэтому платформа считает повтор тем же сообщением.
+    retry_safe = True
 
     def __init__(
         self,
@@ -339,13 +359,16 @@ class VkAdapter(PlatformAdapter):
         text: str,
         *,
         reply_to: Optional[str] = None,
+        event_id: Optional[str] = None,
     ) -> SendResult:
         """Отправить текст, разбив его по лимиту платформы.
 
-        ``random_id`` уникален для каждой части и каждого вызова: платформа
-        склеивает повторы с одинаковым идентификатором, поэтому переиспользовать
-        его между разными сообщениями нельзя. Контекст ответа передаётся только
-        в первой части.
+        ``random_id`` — параметр идемпотентности платформы: повтор с тем же
+        значением она считает тем же сообщением. Поэтому при известном
+        ``event_id`` он **производен** от события и номера части (повтор
+        ответа после сетевого сбоя не создаёт дубль), а без ``event_id`` —
+        уникален на вызов (две разные отправки не склеиваются). Контекст
+        ответа передаётся только в первой части.
         """
         parts = split_text(text, self.max_text_length)
         if not parts:
@@ -357,7 +380,7 @@ class VkAdapter(PlatformAdapter):
             params: dict[str, Any] = {
                 "peer_id": peer_id,
                 "message": part,
-                "random_id": generate_random_id(),
+                "random_id": random_id_for(event_id, index),
             }
             if reply_to and index == 0:
                 params["reply_to"] = _as_int(reply_to)
@@ -366,6 +389,27 @@ class VkAdapter(PlatformAdapter):
                 return result
             last_id = result.message_id or last_id
         return SendResult.success(last_id)
+
+    def set_cursor(self, cursor: Any) -> bool:
+        """Восстановить сохранённую позицию опроса.
+
+        В состоянии лежит ``ts`` (и адрес сервера); ключ сессии опроса в файл
+        не пишется и перезапрашивается при подключении. Пустое значение не
+        принимается.
+        """
+        if isinstance(cursor, dict):
+            ts = cursor.get("ts")
+            if ts is None:
+                return False
+            self.cursor["ts"] = ts
+            server = cursor.get("server")
+            if server:
+                self.cursor["server"] = str(server)
+            return True
+        if cursor is None:
+            return False
+        self.cursor["ts"] = cursor
+        return True
 
     async def set_typing(self, chat_id: str, *, action: str = "typing") -> None:
         """Показать индикатор набора в личном диалоге (сбой не поднимается).

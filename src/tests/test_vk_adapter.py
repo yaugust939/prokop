@@ -282,6 +282,52 @@ def test_send_text_random_id_differs_between_calls():
     assert ids[0] != ids[1]
 
 
+def test_random_id_is_stable_for_same_event():
+    """Повтор ответа на то же событие идемпотентен: платформа склеит повторы."""
+    adapter, recorder = make_adapter(router())
+    run(adapter.connect())
+    run(adapter.send_text("42", "ответ", event_id="42:7"))
+    run(adapter.send_text("42", "ответ", event_id="42:7"))
+
+    ids = [params["random_id"] for params in sent_params(recorder)]
+    assert len(ids) == 2
+    assert ids[0] == ids[1]
+
+
+def test_random_id_differs_for_different_events():
+    adapter, recorder = make_adapter(router())
+    run(adapter.connect())
+    run(adapter.send_text("42", "ответ", event_id="42:7"))
+    run(adapter.send_text("42", "ответ", event_id="42:8"))
+
+    ids = [params["random_id"] for params in sent_params(recorder)]
+    assert ids[0] != ids[1]
+
+
+def test_parts_of_same_event_have_different_random_ids():
+    adapter, recorder = make_adapter(router())
+    run(adapter.connect())
+    run(adapter.send_text("42", "а" * (MAX_TEXT_LENGTH + 10), event_id="42:7"))
+
+    sent = sent_params(recorder)
+    assert len(sent) == 2
+    assert sent[0]["random_id"] != sent[1]["random_id"]
+
+
+def test_vk_declares_retry_safe():
+    assert VkAdapter(TOKEN, GROUP_ID).retry_safe is True
+
+
+def test_set_cursor_restores_ts_without_touching_fresh_key():
+    adapter = VkAdapter(TOKEN, GROUP_ID)
+    adapter.cursor = {"ts": 10, "server": "https://lp.example/x", "key": "fresh"}
+
+    assert adapter.set_cursor({"ts": 77}) is True
+    assert adapter.cursor["ts"] == 77
+    assert adapter.cursor["key"] == "fresh"
+    assert adapter.set_cursor({}) is False
+
+
 def test_send_text_splits_and_replies_only_first_part():
     adapter, recorder = make_adapter(router())
     run(adapter.connect())

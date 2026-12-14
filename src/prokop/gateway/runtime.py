@@ -1,13 +1,25 @@
-"""Рантайм гейтвея: опрос платформ, обработка событий, доставка, дренаж.
+"""Рантайм гейтвея: подключение, опрос, обработка событий, доставка, дренаж.
 
 Собирает :class:`~prokop.gateway.engine.Gateway` с обёрткой хода, которая
 отмечает статус сессии в состоянии профиля, и ведёт цикл:
 
-опрос адаптера → нормализация → дедупликация по ``event_id`` → адресация →
-индикатор набора → ход гейтвея → отправка ответа → сохранение курсора.
+подключение адаптеров → восстановление курсоров → опрос → нормализация →
+дедупликация по ``event_id`` → адресация → индикатор набора → ход гейтвея →
+отправка ответа (с тредом и идентификатором события, если платформа умеет) →
+сохранение курсора.
 
-Три решения, которые здесь важны:
+Решения, которые здесь важны:
 
+- **Без подключения нет опроса.** ``connect()`` вызывается до первого запроса
+  обновлений: только он заполняет сведения о боте (``TelegramAdapter.bot``,
+  ``VkAdapter.group``), а от них зависит распознавание упоминаний и ответов в
+  группе. Если хотя бы один адаптер не подключился, гейтвей не стартует:
+  уже подключённые отключаются, наружу уходит
+  :class:`GatewayConnectionError` (CLI отображает его в код ``2``). Тихого
+  старта «наполовину» нет.
+- **Курсор переживает рестарт.** После подключения адаптер получает курсор из
+  состояния профиля, поэтому первый запрос уходит с той же позиции, а не с
+  начала истории.
 - **Сериализация по сессии.** На одну сессию одновременно идёт одна задача.
   Режим ``interrupt`` отменяет предыдущий ход сессии, режим ``queue`` ставит
   новый в хвост, поэтому порядок ответов детерминирован. Это закрывает
@@ -15,12 +27,18 @@
   сообщает его через защиту сессии).
 - **Ретрай доставки только там, где он безопасен.** Повтор отправки после
   неоднозначного сетевого сбоя может дать дубль сообщения, поэтому он
-  включается флагом адаптера ``retry_safe`` (VK — да: платформа склеивает
-  повторы по ``random_id``).
+  включается флагом адаптера ``retry_safe`` (VK — да: там ``random_id``
+  производен от ``event_id``, и повтор платформа считает тем же сообщением).
 - **Дренаж вместо обрыва.** ``stop`` перестаёт принимать события, ждёт
   активные ходы в пределах окна, не успевшие помечает «ожидает возобновления»,
-  отключает адаптеры, сохраняет состояние и освобождает блокировку. Следующий
-  запуск сам подхватывает ожидающие сессии синтетическим ходом продолжения.
+  отключает подключённые адаптеры, сохраняет состояние и освобождает
+  блокировку. Следующий запуск сам подхватывает ожидающие сессии синтетическим
+  ходом продолжения.
+
+Письмо состояния: рантайм пишет туда, откуда читает ``prokop gateway status``,
+— в ``state_path`` (в CLI это ``<дом профиля>/gateway/state.json``). Состояние
+сохраняется на старте (pid, время) и после дренажа, чтобы ``status`` не
+показывал данные прошлого запуска.
 
 Текст события уходит в ход байт-в-байт (``event.text``): упоминание бота не
 вырезается — контекст решает агент, а не транспорт.
@@ -29,11 +47,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 from collections.abc import Awaitable, Callable, Iterable
+from pathlib import Path
 from typing import Any, Optional
 
-from prokop.gateway.adapters import PlatformAdapter, SendResult
+from prokop.gateway.adapters import PollingAdapter, SendResult
 from prokop.gateway.addressing import AddressingPolicy, is_addressed
 from prokop.gateway.auth import SenderGate
 from prokop.gateway.engine import Gateway, HandleResult
@@ -59,6 +79,20 @@ SEND_BACKOFF: tuple[float, ...] = (0.5, 1.0, 2.0)
 MAX_SEND_ATTEMPTS = 3
 
 
+class GatewayConnectionError(RuntimeError):
+    """Адаптер платформы не подключился: гейтвей не стартует.
+
+    Это не сбой одного запроса, а отказ входа (токен, доступ к сообществу,
+    сеть). Молча продолжать нельзя: без ``connect()`` не заполнены сведения о
+    боте, поэтому упоминания и ответы в группе не распознаются.
+    """
+
+    def __init__(self, platform: str, detail: str) -> None:
+        super().__init__(f"платформа {platform} не подключилась: {detail}")
+        self.platform = platform
+        self.detail = detail
+
+
 def response_text(raw: Any) -> str:
     """Текст итога хода из возврата колбэка (строка или объект хода)."""
     if raw is None:
@@ -81,14 +115,15 @@ def parse_session_key(session: str) -> Optional[tuple[str, str]]:
 
 
 class GatewayRuntime:
-    """Долгоживущий процесс гейтвея поверх набора адаптеров."""
+    """Долгоживущий процесс гейтвея поверх набора адаптеров с опросом."""
 
     def __init__(
         self,
-        adapters: Iterable[PlatformAdapter],
+        adapters: Iterable[PollingAdapter],
         *,
         run_turn: Callable[[str, str], Awaitable[Any]],
         state: GatewayState,
+        state_path: Path | str | None = None,
         authorizer: Optional[SenderGate] = None,
         guard: Optional[SessionGuard] = None,
         agent_factory: Optional[Callable[[str], object]] = None,
@@ -102,9 +137,11 @@ class GatewayRuntime:
         logger: Any = log,
         lock: Optional[FileLock] = None,
     ) -> None:
-        self.adapters: list[PlatformAdapter] = list(adapters)
+        self.adapters: list[PollingAdapter] = self._polling_adapters(adapters)
         self.run_turn = run_turn
         self.state = state
+        #: Куда писать состояние; ``None`` — путь профиля по умолчанию.
+        self.state_path = Path(state_path) if state_path is not None else None
         self.guard = guard if guard is not None else SessionGuard()
         self.addressing = (
             addressing if addressing is not None else AddressingPolicy()
@@ -128,9 +165,29 @@ class GatewayRuntime:
         #: Хвост задач по сессии (сериализация и порядок ответов).
         self._tails: dict[str, asyncio.Task] = {}
         self._tasks: set[asyncio.Task] = set()
+        #: Поколение хода по сессии: отменённый ход не затирает статус нового.
+        self._generations: dict[str, int] = {}
+        self._connected: list[PollingAdapter] = []
+        #: Поддержка необязательных аргументов ``send_text`` по адаптеру.
+        self._send_caps: dict[int, frozenset[str]] = {}
+        self._drain_task: Optional[asyncio.Task] = None
         self._stopping = False
         self._drained = False
         self._lock_held = False
+
+    @staticmethod
+    def _polling_adapters(adapters: Iterable[Any]) -> list[PollingAdapter]:
+        """Проверить, что каждый адаптер умеет опрос, и не прятать это в лог."""
+        result: list[PollingAdapter] = []
+        for adapter in adapters:
+            if not isinstance(adapter, PollingAdapter):
+                platform = getattr(adapter, "platform", type(adapter).__name__)
+                raise TypeError(
+                    f"адаптер {platform} не поддерживает опрос: нужен контракт "
+                    "PollingAdapter (platform, cursor, get_updates, normalize)"
+                )
+            result.append(adapter)
+        return result
 
     # --- состояние процесса -------------------------------------------------
 
@@ -143,6 +200,11 @@ class GatewayRuntime:
     def stopping(self) -> bool:
         return self._stopping
 
+    @property
+    def connected(self) -> tuple[str, ...]:
+        """Платформы, которые подключены прямо сейчас."""
+        return tuple(getattr(item, "platform", "?") for item in self._connected)
+
     def _sem(self) -> asyncio.Semaphore:
         if self._semaphore is None:
             self._semaphore = asyncio.Semaphore(self.max_concurrent_turns)
@@ -151,12 +213,16 @@ class GatewayRuntime:
     # --- запуск цикла -------------------------------------------------------
 
     async def run(self, once: bool = False) -> None:
-        """Опрашивать платформы до остановки; ``once=True`` — один проход."""
+        """Подключиться, опрашивать платформы до остановки (``once`` — проход)."""
         self._acquire_lock()
         self._stopping = False
         self._drained = False
+        self._drain_task = None
         self._mark_started()
+        self._save_state()
         try:
+            await self._connect_all()
+            self._restore_cursors()
             await self.resume_pending()
             while not self._stopping:
                 await self._poll_round()
@@ -164,18 +230,23 @@ class GatewayRuntime:
                     break
                 await asyncio.sleep(0)
         finally:
-            # Дренаж отдельной задачей под shield: внешняя отмена (сигнал,
-            # отмена вызывающего) не должна оставить адаптеры подключёнными
-            # и блокировку профиля занятой.
-            drain = asyncio.ensure_future(self.stop())
+            # stop() создаёт задачу дренажа до первого await, поэтому внешняя
+            # отмена не оставит адаптеры подключёнными и профиль залоченным.
             try:
-                await asyncio.shield(drain)
+                await self.stop()
             except asyncio.CancelledError:
                 self.log.warning("рантайм отменён: дренаж продолжится отдельно")
 
     def _mark_started(self) -> None:
         self.state.pid = os.getpid()
         self.state.started_at = utcnow().isoformat()
+
+    def _save_state(self) -> None:
+        """Сохранить состояние туда, откуда его читает `gateway status`."""
+        try:
+            self.state.save(self.state_path)
+        except OSError as exc:  # noqa: BLE001 — не роняем цикл из-за диска
+            self.log.warning("состояние не сохранено: %s", exc)
 
     def _acquire_lock(self) -> None:
         """Взять блокировку профиля; занята — ``LockError`` наружу."""
@@ -194,6 +265,56 @@ class GatewayRuntime:
         self._lock_held = False
         self.lock.release()
 
+    # --- подключение и курсоры ---------------------------------------------
+
+    async def _connect_all(self) -> None:
+        """Подключить все адаптеры; сбой — отказ старта (без тихого отката)."""
+        connected: list[PollingAdapter] = []
+        try:
+            for adapter in self.adapters:
+                await adapter.connect()
+                connected.append(adapter)
+        except asyncio.CancelledError:
+            for adapter in connected:
+                await self._disconnect(adapter)
+            raise
+        except Exception as exc:  # noqa: BLE001 — платформа не пустила
+            failed = adapter
+            for connected_adapter in connected:
+                await self._disconnect(connected_adapter)
+            platform = getattr(failed, "platform", "?")
+            self.state.bump("connect_failures")
+            raise GatewayConnectionError(platform, str(exc) or type(exc).__name__) from exc
+        self._connected = connected
+        self.state.bump("connected", len(connected))
+
+    def _restore_cursors(self) -> None:
+        """Применить сохранённые курсоры платформ к адаптерам."""
+        for adapter in self.adapters:
+            cursor = self.state.cursor_for(adapter.platform)
+            if cursor is None:
+                continue
+            setter = getattr(adapter, "set_cursor", None)
+            if not callable(setter):
+                self.log.warning(
+                    "адаптер %s не умеет восстанавливать курсор", adapter.platform
+                )
+                continue
+            setter(cursor)
+
+    async def _disconnect(self, adapter: PollingAdapter) -> None:
+        try:
+            await adapter.disconnect()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — отключение не отменяем
+            self.log.warning("отключение %s не удалось: %s", adapter.platform, exc)
+
+    async def _disconnect_all(self) -> None:
+        connected, self._connected = self._connected, []
+        for adapter in connected:
+            await self._disconnect(adapter)
+
     # --- опрос --------------------------------------------------------------
 
     async def _poll_round(self) -> None:
@@ -203,7 +324,7 @@ class GatewayRuntime:
                 return
             await self._poll_adapter(adapter)
 
-    async def _poll_adapter(self, adapter: PlatformAdapter) -> None:
+    async def _poll_adapter(self, adapter: PollingAdapter) -> None:
         try:
             updates = await adapter.get_updates(timeout=self.poll_timeout)
         except asyncio.CancelledError:
@@ -218,7 +339,7 @@ class GatewayRuntime:
 
         self.state.set_cursor(adapter.platform, getattr(adapter, "cursor", None))
 
-    def _accept(self, adapter: PlatformAdapter, update: Any) -> None:
+    def _accept(self, adapter: PollingAdapter, update: Any) -> None:
         """Нормализовать обновление и, если оно адресовано, поставить в работу."""
         try:
             event = adapter.normalize(update)
@@ -242,7 +363,7 @@ class GatewayRuntime:
 
     # --- сериализация по сессии --------------------------------------------
 
-    def _schedule(self, adapter: PlatformAdapter, event: InboundEvent) -> None:
+    def _schedule(self, adapter: PollingAdapter, event: InboundEvent) -> None:
         """Поставить событие в работу с сохранением порядка по сессии."""
         if self._stopping:
             return
@@ -273,7 +394,7 @@ class GatewayRuntime:
     async def _queued(
         self,
         previous: Optional[asyncio.Task],
-        adapter: PlatformAdapter,
+        adapter: PollingAdapter,
         event: InboundEvent,
     ) -> None:
         """Режим «в очередь»: сначала дождаться предыдущего хода сессии."""
@@ -283,7 +404,7 @@ class GatewayRuntime:
 
     # --- обработка одного события ------------------------------------------
 
-    async def _process(self, adapter: PlatformAdapter, event: InboundEvent) -> None:
+    async def _process(self, adapter: PollingAdapter, event: InboundEvent) -> None:
         async with self._sem():
             await self._typing(adapter, event)
             try:
@@ -302,9 +423,11 @@ class GatewayRuntime:
                 session=event.session_key,
                 chat_id=event.source.chat_id,
                 text=text,
+                event_id=event.event_id,
+                thread_id=event.source.thread_id,
             )
 
-    async def _typing(self, adapter: PlatformAdapter, event: InboundEvent) -> None:
+    async def _typing(self, adapter: PollingAdapter, event: InboundEvent) -> None:
         """Показать индикатор набора; сбой или неумение платформы — не беда."""
         try:
             await adapter.set_typing(event.source.chat_id)
@@ -315,18 +438,40 @@ class GatewayRuntime:
 
     # --- доставка -----------------------------------------------------------
 
+    def _send_capabilities(self, adapter: PollingAdapter) -> frozenset[str]:
+        """Имена необязательных аргументов ``send_text`` конкретного адаптера."""
+        key = id(adapter)
+        names = self._send_caps.get(key)
+        if names is None:
+            try:
+                params = inspect.signature(adapter.send_text).parameters
+            except (TypeError, ValueError):  # pragma: no cover — странный callable
+                params = {}
+            names = frozenset(
+                name
+                for name, param in params.items()
+                if param.kind
+                in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY, param.VAR_KEYWORD)
+            )
+            self._send_caps[key] = names
+        return names
+
     async def _deliver(
         self,
-        adapter: PlatformAdapter,
+        adapter: PollingAdapter,
         *,
         session: str,
         chat_id: str,
         text: str,
+        event_id: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> bool:
         """Отправить текст; повтор — только если адаптер объявил ``retry_safe``."""
         attempts = MAX_SEND_ATTEMPTS if getattr(adapter, "retry_safe", False) else 1
         for attempt in range(attempts):
-            result = await self._send(adapter, chat_id, text)
+            result = await self._send(
+                adapter, chat_id, text, event_id=event_id, thread_id=thread_id
+            )
             if result is not None and result.ok:
                 self.state.bump("delivered")
                 return True
@@ -340,12 +485,36 @@ class GatewayRuntime:
         return False
 
     async def _send(
-        self, adapter: PlatformAdapter, chat_id: str, text: str
+        self,
+        adapter: PollingAdapter,
+        chat_id: str,
+        text: str,
+        *,
+        event_id: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> Optional[SendResult]:
+        """Отправка с теми необязательными аргументами, которые адаптер умеет."""
+        capabilities = self._send_capabilities(adapter)
+        kwargs: dict[str, Any] = {}
+        if event_id is not None and "event_id" in capabilities:
+            kwargs["event_id"] = str(event_id)
+        if thread_id is not None and "thread_id" in capabilities:
+            kwargs["thread_id"] = str(thread_id)
         try:
-            return await adapter.send_text(chat_id, text)
+            return await adapter.send_text(chat_id, text, **kwargs)
         except asyncio.CancelledError:
             raise
+        except TypeError as exc:
+            # Адаптер не принял необязательный аргумент — шлём без него, но
+            # не молчим: иначе тред или идемпотентность пропадут незаметно.
+            self.log.warning("отправка %s: аргументы не приняты (%s)", adapter.platform, exc)
+            try:
+                return await adapter.send_text(chat_id, text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as inner:  # noqa: BLE001 — сбой отправки не поднимаем
+                self.log.warning("отправка %s упала: %s", adapter.platform, inner)
+                return None
         except Exception as exc:  # noqa: BLE001 — сбой отправки не поднимаем
             self.log.warning("отправка %s упала: %s", adapter.platform, exc)
             return None
@@ -392,7 +561,7 @@ class GatewayRuntime:
             resumed += 1
         return resumed
 
-    def _adapter_for(self, platform: str) -> Optional[PlatformAdapter]:
+    def _adapter_for(self, platform: str) -> Optional[PollingAdapter]:
         for adapter in self.adapters:
             if getattr(adapter, "platform", None) == platform:
                 return adapter
@@ -400,14 +569,32 @@ class GatewayRuntime:
 
     # --- ход под учётом состояния ------------------------------------------
 
+    def _begin_turn(self, session: str) -> int:
+        """Отметить ход активным; вернуть его поколение."""
+        generation = self._generations.get(session, 0) + 1
+        self._generations[session] = generation
+        self.state.mark_running(session)
+        return generation
+
+    def _end_turn(self, session: str, generation: int) -> None:
+        """Снять статус только если поколение всё ещё актуально.
+
+        Отменённый ход завершается позже нового и не должен затирать его
+        ``running`` — иначе `gateway status` покажет свободную сессию, где идёт
+        работа.
+        """
+        if self._generations.get(session) != generation:
+            return
+        self.state.mark_idle(session)
+
     async def _tracked_turn(self, session: str, text: str, **kwargs: Any) -> Any:
         """Ход с отметкой статуса сессии (``running`` до, ``idle`` после)."""
-        self.state.mark_running(session)
+        generation = self._begin_turn(session)
         self.state.bump("turn_started")
         try:
             return await self.run_turn(session, text, **kwargs)
         finally:
-            self.state.mark_idle(session)
+            self._end_turn(session, generation)
 
     # --- остановка ----------------------------------------------------------
 
@@ -415,28 +602,21 @@ class GatewayRuntime:
         """Дренаж: не принимать события, дождаться ходов, отключить адаптеры."""
         if self._drained:
             return
-        self._stopping = True
-        self._drained = True
-        await self._drain()
+        if self._drain_task is None:
+            # Задача создаётся до первого await: отмена вызывающего не
+            # остановит дренаж на середине.
+            self._drain_task = asyncio.ensure_future(self._drain_once())
+        await asyncio.shield(self._drain_task)
 
-    async def _drain(self) -> None:
+    async def _drain_once(self) -> None:
+        self._stopping = True
         try:
             await self._wait_turns()
-            for adapter in self.adapters:
-                try:
-                    await adapter.disconnect()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 — дренаж не отменяем
-                    self.log.warning(
-                        "отключение %s не удалось: %s", adapter.platform, exc
-                    )
-            try:
-                self.state.save()
-            except OSError as exc:  # noqa: BLE001 — блокировку снимем всё равно
-                self.log.warning("состояние не сохранено: %s", exc)
+            await self._disconnect_all()
+            self._save_state()
         finally:
             self._release_lock()
+        self._drained = True
 
     async def _wait_turns(self) -> None:
         """Дождаться ходов в окне дренажа; не успевшие — прервать и пометить."""

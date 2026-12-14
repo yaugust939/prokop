@@ -176,6 +176,73 @@ def test_send_text_reply_only_on_first_part():
     assert all("reply_to_message_id" not in body for body in recorder.bodies[1:])
 
 
+def test_send_text_goes_to_thread():
+    """Ответ из темы остаётся в теме — иначе уедет в общий чат."""
+    adapter, recorder = make_adapter(ok({"message_id": 1}))
+
+    run(adapter.send_text("-100", "ответ", thread_id="99"))
+
+    assert recorder.bodies[0]["message_thread_id"] == 99
+
+
+def test_send_text_without_thread_has_no_thread_field():
+    adapter, recorder = make_adapter(ok({"message_id": 1}))
+
+    run(adapter.send_text("-100", "ответ"))
+
+    assert "message_thread_id" not in recorder.bodies[0]
+
+
+def test_set_cursor_restores_offset():
+    adapter = TelegramAdapter(TOKEN, client=httpx.AsyncClient(transport=httpx.MockTransport(ok({}))))
+    assert adapter.set_cursor(42) is True
+    assert adapter.offset == 42
+    assert adapter.cursor == 42
+    assert adapter.set_cursor("не число") is False
+    assert adapter.offset == 42
+
+
+def test_connect_fills_bot_so_group_mention_is_detected():
+    """Реальный путь: connect() заполняет бота, и только потом работает адресация.
+
+    Ручной инжект ``adapter.bot`` не используется: ответ ``getMe`` — то, что
+    рантайм получает при старте.
+    """
+    adapter, _ = make_adapter(ok({"id": 42, "username": "prokop_bot"}))
+    run(adapter.connect())
+    assert adapter.bot["username"] == "prokop_bot"
+
+    text = "@prokop_bot помоги"
+    mentioned = adapter.normalize(
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 1,
+                "text": text,
+                "from": {"id": 77},
+                "chat": {"id": -100, "type": "supergroup"},
+                "entities": [
+                    {"type": "mention", "offset": 0, "length": len("@prokop_bot")}
+                ],
+            },
+        }
+    )
+    plain = adapter.normalize(
+        {
+            "update_id": 2,
+            "message": {
+                "message_id": 2,
+                "text": "реплика",
+                "from": {"id": 77},
+                "chat": {"id": -100, "type": "supergroup"},
+            },
+        }
+    )
+
+    assert mentioned is not None and mentioned.mentions_bot is True
+    assert plain is not None and plain.mentions_bot is False
+
+
 def test_send_text_empty_is_invalid():
     adapter, recorder = make_adapter(ok({}))
     result = run(adapter.send_text("100", "   "))

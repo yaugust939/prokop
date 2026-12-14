@@ -299,7 +299,12 @@ class MaxAdapter(PlatformAdapter):
         *,
         reply_to: Optional[str] = None,
     ) -> SendResult:
-        """Отправить текст, разбив его по лимиту платформы."""
+        """Отправить текст, разбив его по лимиту платформы.
+
+        Треды (темы) платформа в отправке не поддерживает, поэтому аргумента
+        ``thread_id`` здесь нет: рантайм передаёт его только тем адаптерам,
+        которые его принимают.
+        """
         parts = split_text(text, self.max_text_length)
         if not parts:
             return SendResult.failure(ErrorCategory.INVALID, detail="пустой текст")
@@ -315,6 +320,14 @@ class MaxAdapter(PlatformAdapter):
                 return result
             last_id = result.message_id or last_id
         return SendResult.success(last_id)
+
+    def set_cursor(self, cursor: Any) -> bool:
+        """Восстановить сохранённый указатель опроса; ``False`` — не число."""
+        try:
+            self.marker = int(cursor)
+        except (TypeError, ValueError):
+            return False
+        return True
 
     async def set_typing(self, chat_id: str, *, action: str = "typing") -> None:
         """Показать действие бота (только групповые чаты; сбой не поднимается)."""

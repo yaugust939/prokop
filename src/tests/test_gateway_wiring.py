@@ -78,14 +78,17 @@ def err(ctx: Context) -> str:
 class FakeRuntime:
     """Рантайм-заглушка: записывает режим запуска и отдаёт состояние."""
 
-    def __init__(self) -> None:
+    def __init__(self, error: Optional[Exception] = None) -> None:
         self.calls: list[bool] = []
         self.state = GatewayState(profile="test")
         self.state.bump("delivered", 3)
         self.adapters = [SimpleNamespace(platform="telegram")]
+        self.error = error
 
     async def run(self, once: bool = False) -> None:
         self.calls.append(once)
+        if self.error is not None:
+            raise self.error
 
 
 # --- status ----------------------------------------------------------------
@@ -211,6 +214,20 @@ def test_run_passes_drain_seconds_flag_and_runs_until_stop(tmp_path):
 
     assert main(["gateway", "run", "--drain-seconds", "5"], context=ctx) == EXIT_OK
     assert runtime.calls == [False]
+
+
+def test_run_connect_failure_is_runtime_error(tmp_path):
+    """Отказ входа в платформу — код 2 (сбой исполнения), не конфигурации."""
+    from prokop.gateway.runtime import GatewayConnectionError
+
+    runtime = FakeRuntime(GatewayConnectionError("telegram", "401 Unauthorized"))
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV)
+    ctx.gateway_runtime_factory = lambda: runtime
+
+    assert main(["gateway", "run", "--once"], context=ctx) == EXIT_RUNTIME
+    text = err(ctx)
+    assert "telegram" in text
+    assert "SECRET-TELEGRAM-TOKEN" not in text
 
 
 def test_run_with_busy_lock_is_runtime_error(tmp_path):

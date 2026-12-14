@@ -38,7 +38,7 @@ from prokop.gateway.config import (
     build_authorizer,
     gateway_config_from_dict,
 )
-from prokop.gateway.runtime import GatewayRuntime
+from prokop.gateway.runtime import GatewayConnectionError, GatewayRuntime
 from prokop.gateway.state import LOCK_FILENAME, STATE_FILENAME, GatewayState
 from prokop.graph.model import Graph
 from prokop.graph.runner import (
@@ -2736,7 +2736,12 @@ def _gateway_text(
 
 
 def gateway_status(ctx: Context) -> Result:
-    """Состояние гейтвея профиля: без ключа модели и без сети."""
+    """Состояние гейтвея профиля: без ключа модели и без сети.
+
+    Проба блокировки честная (пытаемся взять и сразу отпускаем), поэтому
+    команда может создать каталог ``gateway`` и пустой lock-файл. Состояние
+    (``state.json``) она только читает.
+    """
     _, gw = _gateway_config(ctx)
     state = GatewayState.load(_gateway_state_file(ctx))
     running = _gateway_locked(ctx)
@@ -2822,6 +2827,8 @@ def _build_gateway_runtime(
         adapters,
         run_turn=_gateway_run_turn(ctx, cache, profile, api_key, model_name),
         state=GatewayState.load(_gateway_state_file(ctx)),
+        # Пишем туда же, откуда читает `gateway status`.
+        state_path=_gateway_state_file(ctx),
         authorizer=build_authorizer(gw),
         guard=gw.session_guard(),
         addressing=gw.addressing_policy(),
@@ -2839,7 +2846,7 @@ def gateway_run(
     once: bool = False,
     drain_seconds: Optional[float] = None,
 ) -> Result:
-    """Запустить гейтвей: опрос платформ до остановки (``once`` — один проход)."""
+    """Запустить гейтвей: подключение, опрос платформ (``once`` — один проход)."""
     config, gw = _gateway_config(ctx)
     if ctx.gateway_runtime_factory is not None:
         runtime = ctx.gateway_runtime_factory()
@@ -2850,6 +2857,10 @@ def gateway_run(
         asyncio.run(runtime.run(once=once))
     except LockError as exc:
         raise CliError(f"гейтвей уже запущен: {exc}", EXIT_RUNTIME) from exc
+    except GatewayConnectionError as exc:
+        # Отказ входа в платформу — сбой исполнения (код 2), не конфигурации:
+        # токен может быть верным, а доступа/сети нет.
+        raise CliError(str(exc), EXIT_RUNTIME) from exc
 
     state = getattr(runtime, "state", None)
     platforms = [adapter.platform for adapter in getattr(runtime, "adapters", [])]

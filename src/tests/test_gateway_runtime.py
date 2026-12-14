@@ -1,17 +1,21 @@
-"""Тесты рантайма гейтвея: опрос, дедупликация, адресация, доставка, дренаж.
+"""Тесты рантайма гейтвея: подключение, курсоры, опрос, доставка, дренаж.
 
-Сети нет: адаптеры фейковые, ход — колбэк-заглушка, сон подменяется записью
-пауз. Проверяются факты, которые видит человек: ответ дошёл до ``send_text``,
-неадресованное не запускает ход, повтор события не повторяет ход, очередь
-даёт ответы по порядку, прерывание — один ответ, дренаж помечает сессию
-ожидающей, следующий запуск её продолжает, ретрай только у ``retry_safe``.
+Сети нет: фейковые адаптеры и `httpx.MockTransport` для реальных. Проверяются
+факты, которые видит человек: подключение до опроса (без него не работают
+упоминания в группе), восстановленный курсор, ответ дошёл до ``send_text`` с
+тредом и ``event_id``, неадресованное не запускает ход, повтор события не
+повторяет ход, очередь даёт ответы по порядку, прерывание — один ответ, дренаж
+помечает сессию ожидающей, следующий запуск её продолжает, ретрай только у
+``retry_safe``, состояние пишется туда, откуда его читает `gateway status`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
+import httpx
 import pytest
 
 from prokop.gateway.adapters import ErrorCategory, SendResult
@@ -22,12 +26,27 @@ from prokop.gateway.guard import SessionGuard, TurnMode
 from prokop.gateway.runtime import (
     DEFAULT_RESUME_PROMPT,
     MAX_SEND_ATTEMPTS,
+    GatewayConnectionError,
     GatewayRuntime,
     parse_session_key,
     response_text,
 )
 from prokop.gateway.state import GatewayState
+from prokop.gateway.telegram import TelegramAdapter
+from prokop.gateway.vk import VkAdapter
 from prokop.lockfile import FileLock, LockError
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    """Ни один тест не должен писать в реальный ``~/.prokop``."""
+    from prokop import home as home_mod
+
+    monkeypatch.setenv(home_mod.ENV_HOME, str(tmp_path / "prokop_home"))
+    monkeypatch.setenv(home_mod.ENV_PROFILE, "test")
+    home_mod.reset_cache()
+    yield tmp_path / "prokop_home"
+    home_mod.reset_cache()
 
 
 def run(coro):
@@ -40,24 +59,42 @@ class FakeAdapter:
     platform = "telegram"
     retry_safe = False
 
-    def __init__(self, batches=None) -> None:
+    def __init__(self, batches=None, *, fail_connect: bool = False) -> None:
         self.batches = list(batches or [])
         self.cursor = None
+        self.cursor_at_first_poll = None
         self.sent: list[tuple[str, str]] = []
+        self.sent_kwargs: list[dict] = []
         self.typing: list[str] = []
         self.updates_calls: list[int] = []
+        self.connects = 0
         self.disconnected = 0
+        self.fail_connect = fail_connect
         self.send_plan: list[SendResult] = []
 
+    async def connect(self):
+        self.connects += 1
+        if self.fail_connect:
+            raise RuntimeError("401 Unauthorized")
+
     async def get_updates(self, timeout=25):
+        if self.cursor_at_first_poll is None:
+            self.cursor_at_first_poll = self.cursor
         self.updates_calls.append(timeout)
         return self.batches.pop(0) if self.batches else []
 
     def normalize(self, update):
         return update
 
-    async def send_text(self, chat_id, text, *, reply_to=None):
+    def set_cursor(self, cursor):
+        self.cursor = cursor
+        return True
+
+    async def send_text(self, chat_id, text, *, reply_to=None, event_id=None, thread_id=None):
         self.sent.append((chat_id, text))
+        self.sent_kwargs.append(
+            {"reply_to": reply_to, "event_id": event_id, "thread_id": thread_id}
+        )
         if self.send_plan:
             return self.send_plan.pop(0)
         return SendResult.success("1")
@@ -77,11 +114,14 @@ def event(
     event_id: str | None = "1",
     platform: str = "telegram",
     mentions_bot: bool = False,
+    thread_id: str | None = None,
 ) -> InboundEvent:
     return InboundEvent(
         text=text,
         author=Author("u1", "Иван"),
-        source=Source(platform=platform, chat_type=chat_type, chat_id=chat_id),
+        source=Source(
+            platform=platform, chat_type=chat_type, chat_id=chat_id, thread_id=thread_id
+        ),
         event_id=event_id,
         mentions_bot=mentions_bot,
     )
@@ -92,12 +132,25 @@ def make_runtime(
     *,
     run_turn=None,
     state: GatewayState | None = None,
+    state_path=None,
     **kwargs,
 ) -> GatewayRuntime:
     return GatewayRuntime(
         [adapter],
         run_turn=run_turn or echo_turn,
         state=state if state is not None else GatewayState(),
+        state_path=state_path,
+        authorizer=SenderGate(allow_all=True),
+        **kwargs,
+    )
+
+
+def make_multi_runtime(adapters, *, state_path=None, **kwargs) -> GatewayRuntime:
+    return GatewayRuntime(
+        adapters,
+        run_turn=echo_turn,
+        state=kwargs.pop("state", GatewayState()),
+        state_path=state_path,
         authorizer=SenderGate(allow_all=True),
         **kwargs,
     )
@@ -139,6 +192,131 @@ def test_response_text_from_string_and_object():
     assert "сбой" in response_text(type("X", (), {"final_response": None, "error": "сбой"})())
 
 
+def test_non_polling_adapter_is_rejected():
+    class NoPolling:
+        platform = "telegram"
+
+    with pytest.raises(TypeError) as excinfo:
+        make_runtime(NoPolling())  # type: ignore[arg-type]
+    assert "PollingAdapter" in str(excinfo.value)
+
+
+# --- B1: подключение -------------------------------------------------------
+
+
+def test_run_connects_and_disconnects_each_adapter_once():
+    adapter = FakeAdapter([[event()]])
+    runtime = make_runtime(adapter)
+    run(runtime.run(once=True))
+
+    assert adapter.connects == 1
+    assert adapter.disconnected == 1
+    assert runtime.connected == ()
+
+
+def test_connect_failure_stops_start_without_polling(isolated_home):
+    first = FakeAdapter([[event()]])
+    second = FakeAdapter([[event()]], fail_connect=True)
+    second.platform = "max"
+    runtime = make_multi_runtime([first, second], state_path=isolated_home / "s.json")
+
+    with pytest.raises(GatewayConnectionError) as excinfo:
+        run(runtime.run(once=True))
+
+    assert excinfo.value.platform == "max"
+    assert first.updates_calls == [] and second.updates_calls == []
+    assert first.connects == 1 and second.connects == 1
+    # Подключённый отключён, неподключённый — нет; повторного disconnect нет.
+    assert first.disconnected == 1
+    assert second.disconnected == 0
+    assert runtime.stats.get("connect_failures") == 1
+
+
+def test_connect_failure_does_not_leak_lock(tmp_path):
+    path = tmp_path / "gateway" / "gateway.lock"
+    adapter = FakeAdapter([], fail_connect=True)
+    runtime = make_runtime(adapter, lock=FileLock(path, timeout=0.2))
+
+    with pytest.raises(GatewayConnectionError):
+        run(runtime.run(once=True))
+
+    probe = FileLock(path, timeout=0.2)
+    assert probe.acquire() is True
+    probe.release()
+
+
+# --- B2: курсоры восстанавливаются ----------------------------------------
+
+
+def test_saved_cursor_is_applied_before_first_poll():
+    state = GatewayState()
+    state.set_cursor("telegram", 42)
+    adapter = FakeAdapter([])
+    run(make_runtime(adapter, state=state).run(once=True))
+
+    assert adapter.cursor_at_first_poll == 42
+
+
+def test_cursor_restored_for_real_telegram_adapter(isolated_home):
+    seen: list[dict] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"id": 42, "username": "bot"}})
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append(body)
+        return httpx.Response(200, json={"ok": True, "result": []})
+
+    adapter = TelegramAdapter(
+        "1:TEST", client=httpx.AsyncClient(transport=httpx.MockTransport(responder))
+    )
+    state = GatewayState()
+    state.set_cursor("telegram", 42)
+    runtime = GatewayRuntime(
+        [adapter],
+        run_turn=echo_turn,
+        state=state,
+        state_path=isolated_home / "state.json",
+        authorizer=SenderGate(allow_all=True),
+    )
+    run(runtime.run(once=True))
+
+    assert seen and seen[0]["offset"] == 42
+
+
+def test_cursor_restored_for_real_vk_adapter(isolated_home):
+    poll_params: list[dict] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "groups.getLongPollServer" in url:
+            return httpx.Response(
+                200, json={"response": {"key": "k", "server": "https://lp.example/x", "ts": 10}}
+            )
+        if "groups.getById" in url:
+            return httpx.Response(200, json={"response": {"groups": [{"id": 1}]}})
+        poll_params.append(dict(request.url.params))
+        return httpx.Response(200, json={"ts": 78, "updates": []})
+
+    adapter = VkAdapter(
+        "vk1.t", 1, client=httpx.AsyncClient(transport=httpx.MockTransport(responder))
+    )
+    state = GatewayState()
+    state.set_cursor("vk", {"ts": 77, "server": "https://lp.example/x"})
+    runtime = GatewayRuntime(
+        [adapter],
+        run_turn=echo_turn,
+        state=state,
+        state_path=isolated_home / "state.json",
+        authorizer=SenderGate(allow_all=True),
+    )
+    run(runtime.run(once=True))
+
+    assert poll_params and poll_params[0]["ts"] == "77"
+    assert adapter.cursor["ts"] == 78
+
+
 # --- доставка --------------------------------------------------------------
 
 
@@ -157,6 +335,17 @@ def test_response_reaches_send_text():
     assert adapter.sent == [("100", "ответ агента")]
     assert adapter.typing == ["100"]
     assert adapter.disconnected == 1
+
+
+def test_delivery_passes_event_id_and_thread():
+    adapter = FakeAdapter([[event("привет", event_id="42", thread_id="7")]])
+    run(make_runtime(adapter).run(once=True))
+
+    assert adapter.sent_kwargs[-1] == {
+        "reply_to": None,
+        "event_id": "42",
+        "thread_id": "7",
+    }
 
 
 def test_event_text_is_passed_byte_for_byte():
@@ -232,6 +421,111 @@ def test_poll_failure_does_not_stop_cycle():
     runtime = make_runtime(adapter)
     run(runtime.run(once=True))
     assert runtime.stats.get("poll_failures") == 1
+
+
+# --- сквозной путь на реальном адаптере (B1 + M3) -------------------------
+
+
+def telegram_router(updates: list[dict], sent: list[dict]):
+    """Транспорт Telegram: getMe → бот, getUpdates → пачка, sendMessage → id."""
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/getMe"):
+            return httpx.Response(
+                200, json={"ok": True, "result": {"id": 42, "username": "prokop_bot"}}
+            )
+        if url.endswith("/getUpdates"):
+            return httpx.Response(200, json={"ok": True, "result": updates})
+        if url.endswith("/sendChatAction"):
+            return httpx.Response(200, json={"ok": True, "result": True})
+        body = json.loads(request.content.decode("utf-8"))
+        sent.append(body)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 5}})
+
+    return responder
+
+
+def group_message(text: str, *, mention: bool = True, thread_id: int | None = None) -> dict:
+    message: dict = {
+        "message_id": 1,
+        "text": text,
+        "from": {"id": 77, "first_name": "Иван"},
+        "chat": {"id": -100, "type": "supergroup"},
+    }
+    if mention:
+        message["entities"] = [
+            {"type": "mention", "offset": 0, "length": len("@prokop_bot")}
+        ]
+    if thread_id is not None:
+        message["message_thread_id"] = thread_id
+    return {"update_id": 100, "message": message}
+
+
+def real_telegram_runtime(update: dict, sent: list[dict], calls: list[str], **kwargs):
+    adapter = TelegramAdapter(
+        "1:TEST",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(telegram_router([update], sent))),
+    )
+
+    async def turn(session: str, text: str) -> str:
+        calls.append(text)
+        return "ответ"
+
+    runtime = GatewayRuntime(
+        [adapter],
+        run_turn=turn,
+        state=GatewayState(),
+        state_path=kwargs.pop("state_path", None),
+        authorizer=SenderGate(allow_all=True),
+        **kwargs,
+    )
+    return runtime
+
+
+def test_real_telegram_connect_enables_group_mention(isolated_home):
+    """Упоминание распознаётся только после connect(): bot заполнен им же."""
+    sent: list[dict] = []
+    calls: list[str] = []
+    runtime = real_telegram_runtime(
+        group_message("@prokop_bot помоги"), sent, calls, state_path=isolated_home / "s.json"
+    )
+
+    run(runtime.run(once=True))
+
+    assert calls == ["@prokop_bot помоги"]
+    assert sent and sent[0]["chat_id"] == "-100"
+
+
+def test_real_telegram_group_without_mention_is_ignored(isolated_home):
+    sent: list[dict] = []
+    calls: list[str] = []
+    runtime = real_telegram_runtime(
+        group_message("реплика без упоминания", mention=False),
+        sent,
+        calls,
+        state_path=isolated_home / "s.json",
+    )
+
+    run(runtime.run(once=True))
+
+    assert calls == []
+    assert sent == []
+
+
+def test_real_telegram_reply_goes_to_thread(isolated_home):
+    sent: list[dict] = []
+    calls: list[str] = []
+    runtime = real_telegram_runtime(
+        group_message("@prokop_bot помоги", thread_id=99),
+        sent,
+        calls,
+        state_path=isolated_home / "s.json",
+    )
+
+    run(runtime.run(once=True))
+
+    assert sent and sent[0]["message_thread_id"] == 99
 
 
 # --- дедупликация ----------------------------------------------------------
@@ -350,6 +644,22 @@ def test_interrupt_mode_cancels_running_turn():
     assert runtime.stats.get("interrupted") == 1
 
 
+def test_cancelled_turn_does_not_clear_new_running_status():
+    """Позднее завершение отменённого хода не затирает `running` нового."""
+    runtime = make_runtime(FakeAdapter([]))
+    session = "telegram:dm:100"
+
+    first = runtime._begin_turn(session)
+    second = runtime._begin_turn(session)
+    assert runtime.state.session_status(session) == "running"
+
+    runtime._end_turn(session, first)  # отменённый ход дошёл до finally
+    assert runtime.state.session_status(session) == "running"
+
+    runtime._end_turn(session, second)
+    assert runtime.state.session_status(session) == "idle"
+
+
 def test_two_sessions_do_not_block_each_other():
     adapter = FakeAdapter(
         [[event("раз", chat_id="1", event_id="1"), event("два", chat_id="2", event_id="2")]]
@@ -404,6 +714,7 @@ def test_retry_safe_adapter_retries_rate_limit():
     assert sleeper.delays == [0.5]
     assert runtime.stats.get("send_retries") == 1
     assert runtime.stats.get("delivered") == 1
+    assert {item["event_id"] for item in adapter.sent_kwargs} == {"1"}
 
 
 def test_not_retry_safe_adapter_sends_once():
@@ -480,6 +791,17 @@ def test_stop_marks_pending_and_disconnects():
 
 
 def test_stop_is_idempotent():
+    """Повторный stop() не отключает адаптеры ещё раз и не падает."""
+    adapter = FakeAdapter([[event()]])
+    runtime = make_runtime(adapter)
+    run(runtime.run(once=True))
+    assert adapter.disconnected == 1
+
+    run(runtime.stop())
+    assert adapter.disconnected == 1
+
+
+def test_stop_before_run_does_not_touch_unconnected_adapters():
     adapter = FakeAdapter([])
     runtime = make_runtime(adapter)
 
@@ -488,7 +810,7 @@ def test_stop_is_idempotent():
         await runtime.stop()
 
     run(scenario())
-    assert adapter.disconnected == 1
+    assert adapter.disconnected == 0
 
 
 def test_pending_session_resumes_with_prompt_and_reply():
@@ -548,6 +870,38 @@ def test_cursor_is_saved_after_poll():
     run(make_runtime(adapter, state=state).run(once=True))
 
     assert state.cursor_for("telegram") == 42
+
+
+def test_state_is_written_to_given_path(isolated_home):
+    """Пишем туда, откуда читает `gateway status` (ctx.home/gateway/state.json)."""
+    path = isolated_home / "test" / "gateway" / "state.json"
+    adapter = FakeAdapter([[event("привет")]])
+
+    run(make_runtime(adapter, state_path=path).run(once=True))
+
+    assert path.exists()
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["pid"] is not None
+    assert payload["started_at"]
+
+
+def test_state_is_saved_at_start_with_pid(isolated_home):
+    """Живой процесс виден в status: pid записан до опроса."""
+    path = isolated_home / "start.json"
+    adapter = FakeAdapter([])
+    runtime = make_runtime(adapter, state_path=path)
+    seen_at_poll: list[dict] = []
+
+    original = adapter.get_updates
+
+    async def spy(timeout=25):
+        seen_at_poll.append(json.loads(path.read_text(encoding="utf-8")))
+        return await original(timeout=timeout)
+
+    adapter.get_updates = spy  # type: ignore[method-assign]
+    run(runtime.run(once=True))
+
+    assert seen_at_poll and seen_at_poll[0]["pid"] is not None
 
 
 def test_runtime_marks_started_and_runs_poll_timeout():
