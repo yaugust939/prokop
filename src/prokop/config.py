@@ -103,6 +103,25 @@ def _parse_gateway(data: Any) -> dict[str, Any]:
     return dict(data)
 
 
+def _parse_voice(data: Any) -> dict[str, Any]:
+    """Разобрать секцию голосового контура (``voice``).
+
+    Отсутствие секции — выключенный голос (пустой словарь): обращение к
+    микрофону, STT/TTS-движкам и сети включается человеком явно. Любая
+    другая форма, кроме словаря, — ошибка конфигурации: скаляр молча
+    оставил бы голос выключенным. Строгий разбор ключей и движков — в
+    :mod:`prokop.voice.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция voice должна быть словарём, получено "
+            f"{type(data).__name__}: задайте voice: {{enabled: true, stt: ..., tts: ...}}"
+        )
+    return dict(data)
+
+
 def _parse_router(data: Any) -> dict[str, Any]:
     """Разобрать секцию модельного роутера (``router``).
 
@@ -354,6 +373,10 @@ class Config:
     #: Хранится сырым словарём из YAML; строгий разбор — в
     #: :mod:`prokop.routing.config`, чтобы схема не тянула транспорт.
     router: dict[str, Any] = field(default_factory=dict)
+    #: Секция голосового контура (``voice``): STT/TTS, язык, предел аудио.
+    #: Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.voice.config`, чтобы схема не тянула движки голоса.
+    voice: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -386,6 +409,7 @@ class Config:
         backends = _parse_backends(data.get("backends"))
         gateway = _parse_gateway(data.get("gateway"))
         router = _parse_router(data.get("router"))
+        voice = _parse_voice(data.get("voice"))
         return cls(
             model=model,
             memory=memory,
@@ -403,6 +427,7 @@ class Config:
             backends=backends,
             gateway=gateway,
             router=router,
+            voice=voice,
         )
 
 
