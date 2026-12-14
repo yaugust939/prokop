@@ -328,6 +328,105 @@ def test_set_cursor_restores_ts_without_touching_fresh_key():
     assert adapter.set_cursor({}) is False
 
 
+def test_set_cursor_does_not_overwrite_fresh_server():
+    """Сохранённый адрес не затирает тот, что только что выдал connect()."""
+    adapter = VkAdapter(TOKEN, GROUP_ID)
+    adapter.cursor = {"ts": 10, "server": LONG_POLL_SERVER, "key": "fresh"}
+
+    assert adapter.set_cursor({"ts": 77, "server": "https://dead.example/wh"}) is True
+    assert adapter.cursor["ts"] == 77
+    assert adapter.cursor["server"] == LONG_POLL_SERVER
+
+
+def test_dead_saved_server_does_not_block_polling():
+    """Сохранённый 'мёртвый' server не мешает: connect даёт свежий адрес."""
+    polled: list[dict] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "groups.getLongPollServer" in url:
+            return httpx.Response(
+                200, json={"response": {"key": "fresh-key", "server": LONG_POLL_SERVER, "ts": 5}}
+            )
+        if "groups.getById" in url:
+            return httpx.Response(200, json={"response": {"groups": [{"id": GROUP_ID}]}})
+        assert url.startswith(LONG_POLL_SERVER), f"ушли на мёртвый адрес: {url}"
+        polled.append(dict(request.url.params))
+        return httpx.Response(200, json={"ts": 12, "updates": [{"type": "message_new"}]})
+
+    adapter, recorder = make_adapter(responder)
+    run(adapter.connect())
+    # Состояние из прошлого запуска: старый адрес и старая позиция.
+    assert adapter.set_cursor({"ts": 77, "server": "https://dead.example/wh"}) is True
+
+    updates = run(adapter.get_updates())
+
+    assert updates == [{"type": "message_new"}]
+    assert polled and polled[0]["ts"] == "77"
+    assert not [url for url in recorder.urls() if url.startswith("https://dead.example")]
+    assert adapter.cursor["ts"] == 12
+
+
+def test_http_error_resets_poll_server_and_next_call_refreshes():
+    state = {"calls": 0, "long_poll": 0, "polls": []}
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "groups.getLongPollServer" in url:
+            state["long_poll"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "key": f"key-{state['long_poll']}",
+                        "server": f"https://lp.example/wh{state['long_poll']}",
+                        "ts": 10,
+                    }
+                },
+            )
+        if "groups.getById" in url:
+            return httpx.Response(200, json={"response": {"groups": [{"id": GROUP_ID}]}})
+        state["polls"].append(url.rsplit("/", 1)[-1].split("?", 1)[0])
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return httpx.Response(502, json={})
+        return httpx.Response(200, json={"ts": 20, "updates": [{"type": "message_new"}]})
+
+    adapter, _ = make_adapter(responder)
+    run(adapter.connect())
+
+    assert run(adapter.get_updates()) == []
+    # Адрес и ключ сброшены, позиция сохранена.
+    assert adapter.cursor["server"] is None
+    assert adapter.cursor["key"] is None
+    assert adapter.cursor["ts"] == 10
+
+    updates = run(adapter.get_updates())
+
+    assert updates == [{"type": "message_new"}]
+    assert state["long_poll"] == 2  # сервер перезапрошен
+    assert state["polls"] == ["wh1", "wh2"]  # второй опрос ушёл на новый адрес
+    assert adapter.cursor["ts"] == 20
+
+
+def test_network_error_resets_poll_server():
+    def responder(request: httpx.Request) -> httpx.Response:
+        if "groups.getLongPollServer" in str(request.url):
+            return httpx.Response(
+                200, json={"response": {"key": "k", "server": LONG_POLL_SERVER, "ts": 10}}
+            )
+        if "groups.getById" in str(request.url):
+            return httpx.Response(200, json={"response": {"groups": [{"id": GROUP_ID}]}})
+        raise httpx.ConnectError("нет соединения")
+
+    adapter, _ = make_adapter(responder)
+    run(adapter.connect())
+
+    assert run(adapter.get_updates()) == []
+    assert adapter.cursor["server"] is None and adapter.cursor["key"] is None
+    assert adapter.cursor["ts"] == 10
+
+
 def test_send_text_splits_and_replies_only_first_part():
     adapter, recorder = make_adapter(router())
     run(adapter.connect())

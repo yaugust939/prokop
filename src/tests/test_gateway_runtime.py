@@ -62,6 +62,7 @@ class FakeAdapter:
     def __init__(self, batches=None, *, fail_connect: bool = False) -> None:
         self.batches = list(batches or [])
         self.cursor = None
+        self.cursor_accepts = True
         self.cursor_at_first_poll = None
         self.sent: list[tuple[str, str]] = []
         self.sent_kwargs: list[dict] = []
@@ -87,6 +88,8 @@ class FakeAdapter:
         return update
 
     def set_cursor(self, cursor):
+        if not self.cursor_accepts:
+            return False
         self.cursor = cursor
         return True
 
@@ -255,6 +258,19 @@ def test_saved_cursor_is_applied_before_first_poll():
     run(make_runtime(adapter, state=state).run(once=True))
 
     assert adapter.cursor_at_first_poll == 42
+
+
+def test_rejected_cursor_is_logged_not_silent(caplog):
+    """Битый курсор в состоянии не принимается молча: в лог уходит warning."""
+    state = GatewayState()
+    state.set_cursor("telegram", {"bad": 1})
+    adapter = FakeAdapter([])
+    adapter.cursor_accepts = False
+
+    with caplog.at_level(logging.WARNING):
+        run(make_runtime(adapter, state=state).run(once=True))
+
+    assert "не принял сохранённый курсор" in caplog.text
 
 
 def test_cursor_restored_for_real_telegram_adapter(isolated_home):

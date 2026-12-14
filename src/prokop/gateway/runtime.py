@@ -300,7 +300,12 @@ class GatewayRuntime:
                     "адаптер %s не умеет восстанавливать курсор", adapter.platform
                 )
                 continue
-            setter(cursor)
+            if setter(cursor) is False:
+                self.log.warning(
+                    "адаптер %s не принял сохранённый курсор %r",
+                    adapter.platform,
+                    cursor,
+                )
 
     async def _disconnect(self, adapter: PollingAdapter) -> None:
         try:
@@ -602,6 +607,9 @@ class GatewayRuntime:
         """Дренаж: не принимать события, дождаться ходов, отключить адаптеры."""
         if self._drained:
             return
+        # Флаг «не принимаем новое» ставится синхронно: пока создаётся задача
+        # дренажа, планировщик ещё может успеть поставить событие в работу.
+        self._stopping = True
         if self._drain_task is None:
             # Задача создаётся до первого await: отмена вызывающего не
             # остановит дренаж на середине.

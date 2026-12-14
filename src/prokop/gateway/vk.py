@@ -393,18 +393,16 @@ class VkAdapter(PlatformAdapter):
     def set_cursor(self, cursor: Any) -> bool:
         """Восстановить сохранённую позицию опроса.
 
-        В состоянии лежит ``ts`` (и адрес сервера); ключ сессии опроса в файл
-        не пишется и перезапрашивается при подключении. Пустое значение не
-        принимается.
+        В состояние пишется только ``ts`` (позиция). Адрес сервера опроса
+        всегда берётся из свежего ``connect()`` и не затирается значением из
+        файла: старый адрес мог смениться и «повиснуть» мёртвым, а ключ сессии
+        опроса в файл не пишется вовсе. Пустое значение не принимается.
         """
         if isinstance(cursor, dict):
             ts = cursor.get("ts")
             if ts is None:
                 return False
             self.cursor["ts"] = ts
-            server = cursor.get("server")
-            if server:
-                self.cursor["server"] = str(server)
             return True
         if cursor is None:
             return False
@@ -504,7 +502,9 @@ class VkAdapter(PlatformAdapter):
         ``failed: 1`` — история устарела, принимается новый ``ts`` из ответа;
         ``failed: 2`` — ключ устарел, ``failed: 3`` — потеряна история: и то и
         другое требует перезапроса адреса сервера и ключа. Ошибки не
-        поднимаются наружу: возвращается пустая пачка.
+        поднимаются наружу: возвращается пустая пачка, а адрес сервера и ключ
+        сбрасываются, чтобы следующий вызов перезапросил их заново (позиция
+        ``ts`` при этом сохраняется).
         """
         for _attempt in range(2):
             if not self._cursor_ready() and not await self._prepare_long_poll():
@@ -522,9 +522,11 @@ class VkAdapter(PlatformAdapter):
                 )
             except httpx.HTTPError as exc:
                 log.warning("VK long poll: %s", type(exc).__name__)
+                self._reset_long_poll()
                 return []
             if response.status_code != 200:
                 log.warning("VK long poll: HTTP %s", response.status_code)
+                self._reset_long_poll()
                 return []
 
             body = _safe_json(response)
@@ -551,6 +553,17 @@ class VkAdapter(PlatformAdapter):
         return bool(self.cursor.get("server") and self.cursor.get("key")) and (
             self.cursor.get("ts") is not None
         )
+
+    def _reset_long_poll(self) -> None:
+        """Сбросить адрес сервера и ключ опроса, сохранив позицию ``ts``.
+
+        Без сброса недоступный сервер (платформа сменила адрес, ключ протух
+        при HTTP-ошибке) оставался бы «готовым» навсегда, и следующий
+        ``get_updates`` снова бил бы в тот же мёртвый адрес вместо перезапроса
+        через ``groups.getLongPollServer``.
+        """
+        self.cursor["server"] = None
+        self.cursor["key"] = None
 
     def normalize(self, update: dict[str, Any]) -> Optional[InboundEvent]:
         """Привести событие платформы к событию гейтвея."""
