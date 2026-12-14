@@ -28,11 +28,12 @@
 
 ## 4. Движки, `VoiceService`, `VoiceIngest`
 
-- [ ] 4.1 `src/prokop/voice/engines.py`: HTTP-движок STT/TTS (POST, заголовки, таймауты, маппинг ошибок), без зашитых URL; `Authorization: Bearer` из `token_env` только при заданной переменной
-- [ ] 4.2 `src/prokop/voice/engines.py`: command-движок (argv через `create_subprocess_exec`, без shell; `{input}`/`{language}`/`{output}` по элементу argv; STT без `{input}` — путь последним аргументом; TTS текст на stdin UTF-8; таймаут и чистка временных файлов)
-- [ ] 4.3 `src/prokop/voice/service.py`: `VoiceService` — `transcribe`/`synthesize`, проверки `max_bytes`, `AUDIO_EXTENSIONS`, `TTS_FORMATS`, язык по умолчанию `ru`, ошибки категориями без токенов и аудио
-- [ ] 4.4 `src/prokop/voice/ingest.py`: `VoiceIngest.ingest(adapter, event)` — `adapter.fetch_attachment`, `None` → `unsupported`, проверка размера/расширения, вызов STT, пустой результат → `invalid`
-- [ ] 4.5 Тесты движков/сервиса/ingest без сети (MockTransport, фейковые процессы/временные скрипты, фейковый адаптер)
+- [x] 4.1 `src/prokop/voice/engines.py`: HTTP OpenAI-совместимый движок STT/TTS (`POST {url}/audio/transcriptions` multipart, `POST {url}/audio/speech` JSON, `url.rstrip("/")`, таймауты, маппинг ошибок), без зашитых URL; `Authorization: Bearer` из `token_env` только при заданной переменной; `language`/`model`/`voice` опционально
+- [x] 4.2 `src/prokop/voice/engines.py`: command-движок (`subprocess.Popen(argv, shell=False)`; `{input}`/`{language}`/`{output}` по элементу argv; STT без `{input}` — путь последним аргументом; TTS текст на stdin UTF-8; `kill_tree` по таймауту; `OSError` → `unsupported`; allowlist `engine_env`; `MAX_TTS_OUTPUT_BYTES = 50 MiB`; чистка временных файлов)
+- [x] 4.3 `src/prokop/voice/service.py`: `VoiceService` — `transcribe_bytes`/`transcribe_file` (stat до чтения), `synthesize`/`synthesize_to_file` (атомарная запись), лимиты/расширения/длина текста, ошибки входа → `invalid`, ненастроенное направление → `unsupported`, `build_voice_service`
+- [x] 4.4 `src/prokop/voice/ingest.py`: `VoiceIngest.ingest(adapter, event)` — только `AUDIO` с вложениями, `adapter.fetch_attachment`, `None` → `unsupported`, проверка размера/расширения, подпись `caption + "\n" + transcript`
+- [x] 4.5 Тесты движков/сервиса/ingest без сети (`tests/test_voice_engines.py`, `tests/test_voice_service.py`, `tests/test_voice_ingest.py`): `MockTransport`, временные python-скрипты, фейковый адаптер
+- [x] 4.6 Правка протокола: HTTP STT/TTS привести к OpenAI-совместимому плану G1 (`design.md` D3, `specs/voice/spec.md`)
 
 ## 5. CLI и `doctor`
 

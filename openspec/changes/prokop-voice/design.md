@@ -33,15 +33,21 @@ voice:
   allow_remote: false        # внешние http-адреса запрещены по умолчанию
   stt:
     engine: http             # http | command
-    url: http://127.0.0.1:8080/transcribe
+    url: http://127.0.0.1:8080   # корень OpenAI-совместимого API (без / в конце)
     token_env: PROKOP_STT_TOKEN   # только имя переменной окружения
     timeout: 60
+    language: ru             # опционально; перекрывает voice.language
+    model: whisper-1         # опционально; поле model в запросе
   tts:
     engine: command
     command: ["piper", "--model", "ru.onnx", "--output_file", "{output}"]
     timeout: 30
     format: wav              # wav | mp3 | ogg | oga | opus | flac
+    model: tts-1             # опционально (http)
+    voice: alloy             # опционально (http)
 ```
+
+Необязательные `language` (только `stt`), `model` (`stt`/`tts`), `voice` (только `tts`) проверяются как непустые строки; остальные ключи по-прежнему вне набора → `ConfigError`.
 
 Правила (`prokop.voice.config.voice_config_from_dict`):
 
@@ -63,32 +69,40 @@ voice:
 - `VoiceError(category, message)`: `category` приводится к enum, `message` — безопасный текст; `retryable` истинно только для `timeout` и `network`.
 - Тексты ошибок и предупреждений не содержат токенов, аудиобайтов и расшифровки; в лог идут класс исключения, категория и идентификатор сессии/операции.
 
-### D3. Движок `http` и сетевые ограничения
+### D3. Движок `http` и сетевые ограничения (OpenAI-совместимый протокол, план G1)
 
-- `url` обязателен, схема только `http` или `https`, хост обязателен.
+- `url` обязателен, схема только `http` или `https`, хост обязателен. `url` — корень API без завершающего `/` (нормализуется `rstrip("/")`); к нему дописываются пути `/audio/transcriptions` и `/audio/speech`. Зашитых URL нет.
 - `is_loopback_url(url)` истинно для `localhost`, `127.0.0.0/8`, `::1` (схема `http|https`). Не-loopback адрес отклоняется при разборе, пока не задано `voice.allow_remote: true`.
 - `command` в `http` запрещён; `url` в `command` запрещён; `token_env` в `command` запрещён.
-- Если задан `token_env`, значение берётся из окружения при сборке сервиса и уходит только заголовком `Authorization: Bearer <значение>`; в конфиг, логи и ошибки не попадает. Нет переменной — ошибка сборки с именем переменной.
-- **STT HTTP-протокол:** `POST <url>`, тело — байты аудио, заголовки `Content-Type: application/octet-stream`, `X-Voice-Language: <language>`, опционально `Authorization`. Успех — `2xx`; ответ `application/json` с полем `text` (строка) либо `text/plain`. Пустой текст/битый JSON → `invalid`.
-- **TTS HTTP-протокол:** `POST <url>`, тело — текст в UTF-8, заголовки `Content-Type: text/plain; charset=utf-8`, `X-Voice-Language: <language>`, `X-Voice-Format: <format>`, опционально `Authorization`. Успех — `2xx`, тело — байты аудио.
-- Таймаут клиента — `stt.timeout`/`tts.timeout`. Маппинг ошибок: `httpx.TimeoutException` → `timeout`; прочие `httpx.HTTPError` → `network`; `401/403` → `auth`; `400/404/413/415/422` → `invalid`; `429`, `5xx` и прочие не-2xx → `engine`.
+- Если задан `token_env`, значение берётся из окружения при сборке движка и уходит только заголовком `Authorization: Bearer <значение>`; в конфиг, логи и ошибки не попадает. Нет переменной — `VoiceError(auth)` с именем переменной (без значения).
+- **STT HTTP (OpenAI-совместимый):** `POST {url}/audio/transcriptions`, `multipart/form-data`:
+  - `file=(filename, bytes, mime)` — MIME по расширению: `.wav` → `audio/wav`, `.ogg`/`.oga`/`.opus` → `audio/ogg`, `.mp3` → `audio/mpeg`, `.m4a` → `audio/mp4`, `.flac` → `audio/flac`, иначе `application/octet-stream`;
+  - поля `language` (`stt.language`, иначе `voice.language`), `response_format=json`, `model` (если задан);
+  - опционально `Authorization: Bearer <token_env value>`.
+  Успех — `2xx`: JSON `{"text": "..."}` (строка, обрезается по краям) либо `text/plain` как fallback для простых серверов. Битый JSON, не-словарь, отсутствие/пустота `text` → `engine`.
+- **TTS HTTP (OpenAI-совместимый):** `POST {url}/audio/speech`, `Content-Type: application/json`: `{"input": text, "response_format": format}` + необязательные `model` и `voice`; опционально `Authorization`. Успех — `2xx`, тело — байты аудио. Content-type ответа: допускаются `audio/*`, `application/ogg`, `application/octet-stream` и пустой/отсутствующий; любой другой (`application/json`, `text/*` и т.п.) → `engine`. Пустое тело → `engine`.
+- Таймаут запроса — `stt.timeout`/`tts.timeout`. Маппинг ошибок: `httpx.TimeoutException` → `timeout`; прочие `httpx.HTTPError` → `network`; `401/403` → `auth`; `400/404/413/415/422` → `invalid`; `408` → `timeout`; `429`, `5xx` и прочие не-2xx → `engine` (повторяется только `timeout`/`network`, `429` автоматически не ретраится).
 
 ### D4. Движок `command`
 
-- `command` — непустой список непустых строк (argv). Строка вместо списка → `ConfigError`: shell не используется, `subprocess` запускается через `create_subprocess_exec` (argv), без `shell=True`.
-- Плейсхолдеры подставляются в каждый элемент argv: `{input}` — путь к входному аудио (STT), `{output}` — путь к файлу результата (TTS), `{language}` — язык из `voice.language`. Если в STT-команде нет `{input}`, путь к входному файлу дописывается последним аргументом.
+- `command` — непустой список непустых строк (argv). Строка вместо списка → `ConfigError`: shell не используется, запуск через `subprocess.Popen(argv, shell=False)`.
+- Плейсхолдеры подставляются в каждый элемент argv: `{input}` — путь к временному файлу аудио (STT), `{output}` — путь к файлу результата (TTS), `{language}` — язык (`stt.language` или `voice.language`, для TTS — `voice.language`). Если в STT-команде нет `{input}`, путь к входному файлу дописывается последним аргументом.
 - Для TTS плейсхолдер `{output}` обязателен при разборе конфигурации.
 - Текст для TTS передаётся процессу на **stdin** в UTF-8; процесс не получает текст через argv (не светится в списке процессов).
-- STT: stdout (UTF-8) — распознанный текст (обрезается по краям); ненулевой код возврата → `engine`; таймаут → процесс завершается и ошибка `timeout`; отсутствие бинаря → `engine`.
-- TTS: результат читается из файла `{output}` после успешного завершения; пустой/отсутствующий файл → `engine`/`invalid`.
-- Временные файлы создаются в временном каталоге хода и удаляются в `finally`.
+- STT: временный файл с суффиксом расширения из `filename` (по умолчанию `.ogg`); stdout читается как UTF-8 (`errors="replace"`), обрезается по краям; пустой stdout → `engine`; ненулевой код возврата → `engine`; `OSError` запуска/нет бинаря → `unsupported`.
+- TTS: результат читается из файла `{output}` после успешного завершения; файл должен существовать, быть непустым и не больше `MAX_TTS_OUTPUT_BYTES = 50 MiB`; пустой/отсутствующий/слишком большой файл → `engine`.
+- Таймаут: `communicate(timeout=...)`, затем `kill_tree` из `prokop.backends.execution` (дерево процессов) → `VoiceError(timeout)`.
+- Окружение дочернего процесса — только allowlist `engine_env`: `PATH, SystemRoot, COMSPEC, TEMP, TMP, HOME, USERPROFILE, LANG, LC_ALL` + `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`; секреты и токены родителя в процесс не попадают.
+- Временные файлы создаются во временном каталоге/файле и удаляются в `finally` (в том числе при ошибке и таймауте).
 
 ### D5. `VoiceService` и `VoiceIngest`
 
-- `VoiceService` собирается из `VoiceConfig` и окружения; если `enabled` ложен или направление не задано — `VoiceError("invalid", ...)` (или ошибка конфигурации на этапе CLI).
-- `transcribe(audio, filename, language=None)`: проверяет непустые байты, `len <= max_bytes`, расширение из `AUDIO_EXTENSIONS` (нижний регистр), язык по умолчанию `config.language` («ru»); вызывает STT-движок и возвращает непустой текст.
-- `synthesize(text, format=None, out_path=None)`: проверяет непустой текст, формат из `TTS_FORMATS` (по умолчанию `tts.format`), вызывает TTS-движок; возвращает байты синтеза, при заданном пути атомарно пишет файл.
-- `VoiceIngest(service)` с методом `async ingest(adapter, event) -> str`: берёт первое вложение (`event.attachments[0]`), вызывает `adapter.fetch_attachment(id)`; `None`/отсутствие метода → `VoiceError("unsupported", ...)`; скачанные байты проверяются на размер и расширение, затем `service.transcribe(...)`. Возвращает текст; пустой результат — `VoiceError("invalid", ...)`. Аудио и токены не логируются.
+- `VoiceService` собирается из `VoiceConfig` и окружения (`build_voice_service(config, env, *, client=None)`): движки создаются только для включённого голоса (`enabled: true`) и настроенных направлений; при выключенном контуре или ненастроенном направлении сервис всё равно возвращается, а вызов метода поднимает `VoiceError(unsupported)`. Нет переменной `token_env` при сборке HTTP-движка → `VoiceError(auth)` с именем переменной.
+- `transcribe_bytes(audio, filename="audio.ogg")`: проверяет непустые байты, `len <= max_bytes`, расширение из `AUDIO_EXTENSIONS` (нижний регистр); вызывает STT-движок `transcribe(audio, filename=...)`; пустой результат → `VoiceError(invalid)`. Все ошибки входа → `VoiceError(invalid)`, движок не вызывается.
+- `transcribe_file(path)`: файл существует и является файлом, `stat` до чтения: `0 < size <= max_bytes`, расширение из `AUDIO_EXTENSIONS`; затем читает байты и вызывает `transcribe_bytes`. Нарушения → `VoiceError(invalid)` до чтения/вызова движка.
+- `synthesize(text)`: непустой текст, `len <= 10000` символов (иначе `invalid`), вызывает TTS-движок `synthesize(text)`; пустой ответ движка → `engine`.
+- `synthesize_to_file(text, out_path)`: `synthesize` + атомарная запись (временный файл в каталоге цели + `paths.replace_file`); при сбое замены старый файл сохраняется, временный удаляется.
+- `VoiceIngest(service)` с методом `async ingest(adapter, event) -> str | None`: только `MessageType.AUDIO` и непустые `attachments` (иначе `None`); берёт первое вложение и вызывает `adapter.fetch_attachment(id)` (duck typing); отсутствие метода/`None` → `VoiceError(unsupported)`; пустые байты, неверное расширение и превышение `max_bytes` → `VoiceError(invalid)`; сбой загрузки адаптера → `VoiceError(network)`. Если у события есть подпись (`event.text.strip()`), результат — `caption + "\n" + transcript`, иначе `transcript`. Аудио и токены не логируются.
 
 ### D6. Шов гейтвея
 
@@ -116,4 +130,4 @@ voice:
 
 - Конфигурация и ошибки — `tests/test_voice_config.py` (без сети).
 - Гейтвей и Telegram `fetch_attachment` — `tests/test_gateway_voice.py`: фейковый адаптер, фейковый `voice_ingest`, `httpx.MockTransport`; проверяются успех, 404/сеть/лимит → `None`, отсутствие токена в логах, счётчик `voice_failures` и ответ, отсутствие хода, совместимость с 0.12.0 при `voice_ingest=None`.
-- Движки `http`/`command` и `VoiceService` тестируются без внешней сети (локальный `MockTransport`/временные скрипты), CLI — с фейковым сервисом.
+- Движки и сервис — `tests/test_voice_engines.py`, `tests/test_voice_service.py`, `tests/test_voice_ingest.py`: `httpx.MockTransport` для HTTP (форма multipart/JSON, статусы, таймаут, сеть, битый JSON), временные python-скрипты для command (успех, коды, таймаут <5 с, нет бинаря, инъекции в argv, allowlist env, RU round-trip), фейковые движки для сервиса и ingest; CLI — с фейковым сервисом.

@@ -34,7 +34,7 @@
 
 ### Requirement: Строгий разбор направлений `stt` и `tts`
 
-Направления `stt` и `tts` SHALL разбираться по отдельным наборам ключей: `stt` допускает `engine`, `url`, `command`, `token_env`, `timeout`; `tts` дополнительно допускает только `format`. `timeout` MUST быть положительным числом, `max_bytes` — положительным целым, `language` — непустой строкой. `format` SHALL входить в множество `TTS_FORMATS` (`wav`, `mp3`, `ogg`, `oga`, `opus`, `flac`). Не-словарь в секции или направлении MUST давать `ConfigError`. Адресов и движков по умолчанию подставлять MUST NOT: `http` без явного `url` — ошибка.
+Направления `stt` и `tts` SHALL разбираться по отдельным наборам ключей: `stt` допускает `engine`, `url`, `command`, `token_env`, `timeout`, `language`, `model`; `tts` допускает `engine`, `url`, `command`, `token_env`, `timeout`, `format`, `model`, `voice`. `timeout` MUST быть положительным числом, `max_bytes` — положительным целым, `language` — непустой строкой, необязательные `language`/`model`/`voice` при задании MUST быть непустыми строками. `format` SHALL входить в множество `TTS_FORMATS` (`wav`, `mp3`, `ogg`, `oga`, `opus`, `flac`). Не-словарь в секции или направлении MUST давать `ConfigError`. Адресов и движков по умолчанию подставлять MUST NOT: `http` без явного `url` — ошибка.
 
 #### Scenario: `format` у `stt`
 - **WHEN** в `stt` указан ключ `format`
@@ -50,7 +50,7 @@
 
 ### Requirement: Движок `http` и сетевые ограничения
 
-Движок `http` SHALL требовать явный `url` со схемой `http` или `https` и непустым хостом; ключ `command` в `http` MUST быть запрещён. Локальные адреса (`localhost`, `127.0.0.0/8`, `::1`) SHALL разрешаться по умолчанию; не-loopback адрес MUST отклоняться при разборе, пока явно не задано `allow_remote: true`. STT по HTTP SHALL отправлять `POST` на `url` с байтами аудио, заголовками `Content-Type: application/octet-stream` и `X-Voice-Language`, а при заданном `token_env` — с `Authorization: Bearer` из переменной окружения; успешный ответ SHALL содержать текст в JSON-поле `text` или в теле `text/plain`. TTS по HTTP SHALL отправлять `POST` с текстом в UTF-8, заголовками `Content-Type: text/plain; charset=utf-8`, `X-Voice-Language` и `X-Voice-Format`, а успешный ответ SHALL содержать байты аудио. Сетевые ошибки, таймаут и HTTP-статусы MUST отображаться в категории `VoiceError`: таймаут — `timeout`, сеть — `network`, `401/403` — `auth`, `400/404/413/415/422` — `invalid`, прочие не-2xx — `engine`.
+Движок `http` SHALL требовать явный `url` со схемой `http` или `https` и непустым хостом; ключ `command` в `http` MUST быть запрещён. `url` SHALL трактоваться как корень API без завершающего `/` (нормализуется `rstrip("/")`), к которому дописываются пути OpenAI-совместимого протокола. Локальные адреса (`localhost`, `127.0.0.0/8`, `::1`) SHALL разрешаться по умолчанию; не-loopback адрес MUST отклоняться при разборе, пока явно не задано `allow_remote: true`. STT по HTTP SHALL отправлять `POST {url}/audio/transcriptions` как `multipart/form-data` с полем `file=(filename, bytes, mime)` (MIME по расширению: `wav` → `audio/wav`, `ogg`/`oga`/`opus` → `audio/ogg`, `mp3` → `audio/mpeg`, `m4a` → `audio/mp4`, `flac` → `audio/flac`, иначе `application/octet-stream`), полями `language` (`stt.language` или `voice.language`), `response_format=json` и необязательным `model`; при заданном `token_env` SHALL добавляться `Authorization: Bearer` из переменной окружения. Успешный ответ STT SHALL содержать JSON `{"text": "..."}` либо `text/plain` как fallback; битый JSON или отсутствие/пустота `text` MUST давать `engine`. TTS по HTTP SHALL отправлять `POST {url}/audio/speech` с JSON `{"input": text, "response_format": format}` и необязательными `model`/`voice`; успешный ответ SHALL содержать байты аудио с `content-type` `audio/*`, `application/ogg`, `application/octet-stream` или пустым; иной `content-type` или пустое тело MUST давать `engine`. Таймаут, сетевые ошибки и HTTP-статусы MUST отображаться в категории `VoiceError`: `httpx.TimeoutException` → `timeout`, прочие `httpx.HTTPError` → `network`, `401/403` → `auth`, `400/404/413/415/422` → `invalid`, `408` → `timeout`, `429`, `5xx` и прочие не-2xx → `engine` (автоматически повторяются только `timeout` и `network`).
 
 #### Scenario: `url` отсутствует
 - **WHEN** у `stt` указан `engine: http` без `url`
@@ -69,16 +69,32 @@
 - **THEN** разбор завершается `ConfigError`
 
 #### Scenario: Loopback по умолчанию
-- **WHEN** `url` указывает на `http://127.0.0.1:8080/transcribe` или `http://localhost:9000/say`
-- **THEN** конфигурация принимается без `allow_remote`
+- **WHEN** `url` указывает на `http://127.0.0.1:8080` или `http://localhost:9000`
+- **THEN** конфигурация принимается без `allow_remote`, а запросы уходят на `/audio/transcriptions` или `/audio/speech`
+
+#### Scenario: OpenAI-совместимый STT-запрос
+- **WHEN** STT-движок получает аудио `voice.mp3` с заданным `model` и токеном из `token_env`
+- **THEN** отправляется multipart `POST {url}/audio/transcriptions` с `file` MIME `audio/mpeg`, `language`, `response_format=json`, `model` и заголовком `Authorization: Bearer`, а из JSON-ответа возвращается поле `text`
+
+#### Scenario: OpenAI-совместимый TTS-запрос
+- **WHEN** TTS-движок получает текст «привет» и формат `mp3`
+- **THEN** отправляется JSON `POST {url}/audio/speech` с `input`, `response_format=mp3` и необязательными `model`/`voice`, а ответ `audio/*` возвращается байтами
+
+#### Scenario: Не-аудио ответ TTS
+- **WHEN** TTS-сервер вернул `200` с `content-type: application/json`
+- **THEN** поднимается `VoiceError` категории `engine`
 
 #### Scenario: HTTP-ошибка авторизации
 - **WHEN** STT-сервер отвечает `401`
 - **THEN** сервис поднимает `VoiceError` с категорией `auth` и не повторяет запрос автоматически
 
+#### Scenario: Битый JSON в ответе STT
+- **WHEN** STT-сервер вернул `200` с `content-type: application/json` и телом не-JSON
+- **THEN** поднимается `VoiceError` категории `engine`
+
 ### Requirement: Движок `command` без shell и плейсхолдеры
 
-Движок `command` SHALL запускать процесс по argv-списку без shell: `command` MUST быть непустым списком непустых строк, строка вместо списка MUST давать `ConfigError`. Ключи `url` и `token_env` в `command` MUST быть запрещены. Плейсхолдеры `{input}`, `{language}` и `{output}` SHALL подставляться в элементы argv (посимвольно, без shell-интерпретации). Для STT при отсутствии `{input}` путь к входному файлу MUST дописываться последним аргументом; `{language}` SHALL подставляться из `voice.language`. Для TTS плейсхолдер `{output}` MUST быть обязателен при разборе конфигурации, а текст TTS MUST передаваться процессу на stdin в UTF-8. Ненулевой код возврата или таймаут процесса MUST давать `VoiceError` категории `engine` или `timeout` соответственно.
+Движок `command` SHALL запускать процесс по argv-списку без shell (`subprocess.Popen(argv, shell=False)`): `command` MUST быть непустым списком непустых строк, строка вместо списка MUST давать `ConfigError`. Ключи `url` и `token_env` в `command` MUST быть запрещены. Плейсхолдеры `{input}`, `{language}` и `{output}` SHALL подставляться в элементы argv (посимвольно, без shell-интерпретации): метасимволы `;`, `$(...)`, пробелы и кавычки MUST доходить до процесса одним элементом argv. Для STT при отсутствии `{input}` путь к временному файлу с суффиксом расширения MUST дописываться последним аргументом; `{language}` SHALL подставляться из `stt.language` или `voice.language`. Для TTS плейсхолдер `{output}` MUST быть обязателен при разборе конфигурации, а текст TTS MUST передаваться процессу на stdin в UTF-8; временные файлы MUST удаляться в `finally`. Дочерний процесс SHALL получать только allowlist-окружение (`PATH`, `SystemRoot`, `COMSPEC`, `TEMP`, `TMP`, `HOME`, `USERPROFILE`, `LANG`, `LC_ALL` + `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`), поэтому секреты родителя MUST NOT попадать в него. Ненулевой код возврата, пустой stdout или пустой/слишком большой (>50 MiB) файл результата MUST давать `VoiceError` категории `engine`; таймаут процесса MUST убивать дерево процессов (`kill_tree`) и давать `timeout`; `OSError` запуска MUST давать `unsupported`.
 
 #### Scenario: Строка вместо argv
 - **WHEN** `command` задан строкой `"piper --output {output}"`
@@ -100,9 +116,21 @@
 - **WHEN** у TTS-команды есть `{language}` и `{output}`
 - **THEN** `{language}` заменяется языком из конфигурации, `{output}` — путём результата, а синтезируемый текст уходит на stdin в UTF-8
 
+#### Scenario: Метасимволы остаются одним аргументом
+- **WHEN** в argv команды есть элементы `;`, `$(echo x)`, строка с пробелом и строка с кавычкой
+- **THEN** скрипт получает их ровно теми же элементами argv, shell-подстановки не выполняются
+
+#### Scenario: Секрет родителя не попадает в процесс
+- **WHEN** в окружении родителя задан секрет, а дочерний скрипт проверяет его наличие
+- **THEN** секрет отсутствует в окружении процесса, а `PYTHONUTF8` и `PYTHONIOENCODING` заданы как UTF-8
+
 #### Scenario: Таймаут команды
 - **WHEN** процесс команды не завершился за `timeout` секунд
-- **THEN** процесс завершается, сервис поднимает `VoiceError` категории `timeout`
+- **THEN** дерево процессов убивается через `kill_tree`, сервис поднимает `VoiceError` категории `timeout`
+
+#### Scenario: Нет бинаря
+- **WHEN** исполняемый файл команды не найден (`OSError` при запуске)
+- **THEN** поднимается `VoiceError` категории `unsupported`
 
 ### Requirement: Ошибки голоса и категории
 
@@ -122,39 +150,55 @@
 
 ### Requirement: Голосовой сервис `VoiceService`
 
-`VoiceService` SHALL выполнять распознавание речи (`transcribe`) и синтез (`synthesize`) по включённой конфигурации `voice`. Распознавание MUST отклонять пустые байты, аудио больше `max_bytes` и файлы с расширением вне `AUDIO_EXTENSIONS`; язык по умолчанию SHALL браться из `voice.language` (приоритет `ru`). Синтез MUST отклонять пустой текст и формат вне `TTS_FORMATS`; при заданном пути результат SHALL записываться в файл атомарно. При выключенном голосе или отсутствии нужного направления вызов MUST завершаться `VoiceError` без обращения к сети. Токены из `token_env` SHALL читаться только из окружения и MUST NOT попадать в логи и исключения.
+`VoiceService` SHALL выполнять распознавание речи (`transcribe_bytes`, `transcribe_file`) и синтез (`synthesize`, `synthesize_to_file`) по включённой конфигурации `voice`; сборка — `build_voice_service(config, env, *, client=None)` из `VoiceConfig`. Распознавание MUST отклонять пустые байты, аудио больше `max_bytes`, файл с расширением вне `AUDIO_EXTENSIONS` и отсутствующий/пустой файл ошибкой `VoiceError(invalid)` без вызова движка; для `transcribe_file` размер MUST проверяться по `stat` до чтения; язык по умолчанию SHALL браться из `stt.language` или `voice.language` (приоритет `ru`). Синтез MUST отклонять пустой текст, текст длиннее 10000 символов и формат вне `TTS_FORMATS` ошибкой `VoiceError(invalid)`; `synthesize_to_file` SHALL писать результат атомарно (временный файл + `paths.replace_file`), при сбое замены старый файл MUST сохраняться, а временный MUST удаляться. При выключенном голосе или отсутствии нужного направления вызов метода MUST завершаться `VoiceError(unsupported)` без обращения к сети, при этом фабрика `build_voice_service` MUST возвращать сервис, а не падать. Токены из `token_env` SHALL читаться только из окружения и MUST NOT попадать в логи и исключения; отсутствие переменной при сборке HTTP-движка MUST давать `VoiceError(auth)` с именем переменной.
 
 #### Scenario: Распознавание аудио
 - **WHEN** голос включён, файл имеет допустимое расширение и размер в пределах `max_bytes`, движок вернул текст
-- **THEN** `transcribe` возвращает непустой текст распознавания
+- **THEN** `transcribe_bytes`/`transcribe_file` возвращает непустой текст распознавания
 
 #### Scenario: Слишком большой файл
-- **WHEN** размер аудио превышает `max_bytes`
-- **THEN** поднимается `VoiceError` категории `invalid`, движок не вызывается
+- **WHEN** размер аудио превышает `max_bytes` (для файла — по `stat` до чтения)
+- **THEN** поднимается `VoiceError` категории `invalid`, файл не читается и движок не вызывается
 
 #### Scenario: Неподдерживаемое расширение
 - **WHEN** расширение файла отсутствует в `AUDIO_EXTENSIONS`
-- **THEN** поднимается `VoiceError` категории `unsupported` или `invalid` без вызова движка
+- **THEN** поднимается `VoiceError` категории `invalid` без вызова движка
+
+#### Scenario: Пустой текст или слишком длинный
+- **WHEN** `synthesize` вызван с пустым/пробельным текстом или текстом длиннее 10000 символов
+- **THEN** поднимается `VoiceError` категории `invalid`, движок не вызывается
 
 #### Scenario: Синтез с записью в файл
-- **WHEN** `synthesize` вызван с допустимым текстом, форматом и путём `out_path`
-- **THEN** возвращаются байты аудио, а файл `out_path` содержит тот же результат
+- **WHEN** `synthesize_to_file` вызван с допустимым текстом и путём `out_path`
+- **THEN** файл `out_path` содержит байты синтеза, временных файлов в каталоге не остаётся, а при сбое замены старый файл сохраняется
 
 #### Scenario: Голос выключен
-- **WHEN** `voice.enabled` ложно и вызывается `transcribe` или `synthesize`
-- **THEN** поднимается `VoiceError` категории `invalid` без сетевых запросов
+- **WHEN** `voice.enabled` ложно или направление не настроено
+- **THEN** методы сервиса поднимают `VoiceError` категории `unsupported` без сетевых запросов
+
+#### Scenario: Нет переменной токена
+- **WHEN** HTTP-движок собирается с `token_env`, а переменная окружения не задана
+- **THEN** поднимается `VoiceError` категории `auth` с именем переменной, значение токена не выводится
 
 ### Requirement: Приём входящего голоса `VoiceIngest`
 
-`VoiceIngest` SHALL принимать входящее аудиособытие гейтвея: брать первое вложение из `event.attachments`, скачивать его через `adapter.fetch_attachment`, проверять размер и расширение и возвращать текст расшифровки через `VoiceService.transcribe`. Если адаптер не поддерживает загрузку вложений (`fetch_attachment` вернул `None` или отсутствует), MUST подниматься `VoiceError` категории `unsupported`. Пустой результат распознавания MUST давать `VoiceError` категории `invalid`. Содержимое аудио и токены MUST NOT попадать в логи и тексты ошибок.
+`VoiceIngest` SHALL принимать входящее аудиособытие гейтвея: реагировать только на `MessageType.AUDIO` с непустыми `attachments` (иначе возвращать `None`), брать первое вложение, скачивать его через `adapter.fetch_attachment` (duck typing), проверять размер и расширение и возвращать текст расшифровки через `VoiceService.transcribe_bytes`. Если у события есть подпись (`event.text.strip()`), результат MUST быть `caption + "\n" + transcript`, иначе — `transcript`. Если адаптер не поддерживает загрузку вложений (`fetch_attachment` вернул `None` или отсутствует), MUST подниматься `VoiceError` категории `unsupported`; пустые байты, неверное расширение и превышение `max_bytes` — `VoiceError(invalid)`; сбой вызова адаптера — `VoiceError(network)`. Пустой результат распознавания MUST давать `VoiceError(invalid)`. Содержимое аудио, текст ошибки адаптера и токены MUST NOT попадать в логи и тексты ошибок.
 
 #### Scenario: Голосовое сообщение Telegram
 - **WHEN** событие `AUDIO` с вложением `file_id` приходит от адаптера, который вернул `FetchedAttachment`
 - **THEN** `ingest` возвращает текст расшифровки для замены текста события
 
+#### Scenario: Подпись перед расшифровкой
+- **WHEN** у аудиособытия есть подпись «подпись» и расшифровка «транскрипт»
+- **THEN** `ingest` возвращает `"подпись\nтранскрипт"` (подпись, перевод строки, транскрипт)
+
 #### Scenario: Адаптер без загрузки вложений
-- **WHEN** `adapter.fetch_attachment` вернул `None` (MAX, VK или заглушка контракта)
+- **WHEN** `adapter.fetch_attachment` вернул `None` (MAX, VK или заглушка контракта) или метод отсутствует
 - **THEN** поднимается `VoiceError` категории `unsupported`
+
+#### Scenario: Пустые вложения или не аудио
+- **WHEN** событие не является `AUDIO` или `attachments` пуст
+- **THEN** `ingest` возвращает `None`, адаптер не вызывается
 
 #### Scenario: Превышен предел размера
 - **WHEN** скачанное вложение больше `max_bytes`

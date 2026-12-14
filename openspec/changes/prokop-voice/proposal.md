@@ -9,10 +9,10 @@
 - Новый пакет `src/prokop/voice/`:
   - `errors.py` — категории ошибок `timeout`, `network`, `invalid`, `auth`, `engine`, `unsupported`; `VoiceError(category, message)`; повтор только для `timeout` и `network`.
   - `config.py` — строгий разбор секции `voice`: `SttConfig`, `TtsConfig`, `VoiceConfig`, `voice_config_from_dict(data)`, `is_loopback_url(url)`, `AUDIO_EXTENSIONS`, `TTS_FORMATS`; умолчания `enabled=false`, `language="ru"`, `max_bytes=20971520`, `stt.timeout=60`, `tts.timeout=30`, `tts.format="wav"`, `allow_remote=false`.
-  - `engines.py` — движки `http` и `command`; `http` без зашитых URL, внешний адрес только с `allow_remote: true`; `command` — argv-список без shell, плейсхолдеры `{input}`/`{language}`/`{output}`, текст TTS на stdin (UTF-8).
-  - `service.py` — `VoiceService`: распознавание аудио и синтез текста, проверки размера/расширения/формата, коды ошибок.
-  - `ingest.py` — `VoiceIngest`: скачать первое вложение через `adapter.fetch_attachment`, проверить размер и расширение, вернуть транскрипт или поднять `VoiceError`.
-- Секция `voice` в `Config` (`src/prokop/config.py`): сырой словарь, не-словарь — `ConfigError`; строгий разбор в `prokop.voice.config`. Секция выключена по умолчанию, значений токенов в конфиге нет — только имя переменной `token_env`.
+  - `engines.py` — движки `http` и `command`; `http` OpenAI-совместимый (`POST {url}/audio/transcriptions` multipart и `POST {url}/audio/speech` JSON), без зашитых URL, внешний адрес только с `allow_remote: true`; `command` — argv-список без shell, плейсхолдеры `{input}`/`{language}`/`{output}`, текст TTS на stdin (UTF-8), allowlist окружения, таймаут через `kill_tree`.
+  - `service.py` — `VoiceService`: `transcribe_bytes`/`transcribe_file` и `synthesize`/`synthesize_to_file`, проверки размера по `stat`/расширения/длины текста, атомарная запись, `build_voice_service`; ошибки входа — `invalid`, ненастроенное направление — `unsupported`.
+  - `ingest.py` — `VoiceIngest`: скачать первое вложение через `adapter.fetch_attachment`, проверить размер и расширение, вернуть транскрипт (с подписью события перед ним) или поднять `VoiceError`.
+- Секция `voice` в `Config` (`src/prokop/config.py`): сырой словарь, не-словарь — `ConfigError`; строгий разбор в `prokop.voice.config` (включая необязательные `language`/`model`/`voice` для OpenAI-совместимых запросов). Секция выключена по умолчанию, значений токенов в конфиге нет — только имя переменной `token_env`.
 - Шов гейтвея:
   - `FetchedAttachment(data, filename, content_type)` и необязательный `PlatformAdapter.fetch_attachment(attachment) -> Optional[FetchedAttachment]` (по умолчанию `None`).
   - `TelegramAdapter.fetch_attachment`: `getFile` → скачивание с `{base_url}/file/bot{token}/{file_path}`, лимит 20 MiB, сбои → `None` с предупреждением без токена.
