@@ -777,6 +777,9 @@ def _memory_index_detail(provider: FileMemoryProvider) -> str:
 #: вешать проверку окружения.
 DOCKER_PROBE_TIMEOUT = 3.0
 
+#: Потолок пробы клиента ssh в ``doctor`` (секунды).
+SSH_PROBE_TIMEOUT = 3.0
+
 
 def _which_in(ctx: Context, name: str) -> Optional[str]:
     """Путь к бинарю по ``PATH`` из окружения команды, а не процесса.
@@ -868,6 +871,85 @@ def _docker_check(ctx: Context, config: Config) -> tuple[bool, str]:
     return True, (
         f"{resolved} — демон {version}; уровень {options.level}, "
         f"образ {options.image}"
+    )
+
+
+def _ssh_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``ssh`` для ``doctor``: выбран ли бэкенд и готов ли клиент.
+
+    Проверка не ходит по сети: клиент опрашивается через ``ssh -G <host>``,
+    который только разбирает и печатает конфигурацию, соединение при этом не
+    открывается. Файл ключа не читается и не печатается — в выводе только путь
+    и режим проверки хоста. Недоступный клиент или отказ разбора — это
+    предупреждение, а не сбой команды: `doctor` диагностирует, а не
+    исполняет.
+    """
+    from prokop.backends.config import backend_config_from_dict
+    from prokop.backends.errors import InfrastructureError
+    from prokop.backends.ssh import SSHOptions
+
+    section = getattr(config, "backends", None) or {}
+    if not isinstance(section, dict):
+        return False, "предупреждение: секция backends должна быть словарём"
+    backend_type = "local"
+    if section.get("type"):
+        backend_type = str(section.get("type")).strip().lower()
+    if backend_type != "ssh":
+        return True, f"не выбран (backends.type: {backend_type})"
+
+    try:
+        parsed = backend_config_from_dict(section)
+    except InfrastructureError as exc:
+        return False, f"предупреждение: секция backends.ssh некорректна: {exc}"
+    if not parsed.enabled:
+        return False, (
+            "предупреждение: SSH выбран, но выключен (backends.enabled: false)"
+        )
+
+    options = parsed.ssh or SSHOptions()
+    binary = options.ssh_bin[0]
+    resolved = _which_in(ctx, binary)
+    if resolved is None:
+        return False, (
+            f"предупреждение: SSH выбран, но клиент не найден ({binary}): "
+            "установите OpenSSH или верните backends.type: local"
+        )
+
+    if options.known_hosts:
+        hosts_dir = Path(options.known_hosts).expanduser().parent
+        if not hosts_dir.is_dir():
+            return False, f"предупреждение: каталог known_hosts не найден: {hosts_dir}"
+
+    probe = [resolved, *options.ssh_bin[1:], "-G", options.host]
+    env = {**os.environ, **{str(k): str(v) for k, v in (ctx.env or {}).items()}}
+    try:
+        completed = subprocess.run(
+            probe,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SSH_PROBE_TIMEOUT,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"предупреждение: ssh не ответил за {SSH_PROBE_TIMEOUT:g} с"
+    except OSError as exc:
+        return False, f"предупреждение: ssh не запускается: {exc}"
+
+    if completed.returncode != 0:
+        reason = (completed.stderr or completed.stdout or "").strip().splitlines()
+        tail = reason[-1] if reason else "причина не сообщена"
+        return False, f"предупреждение: ssh не принял конфигурацию: {tail[:200]}"
+
+    address = options.host if not options.user else f"{options.user}@{options.host}"
+    known_hosts = options.strict_host_key_checking
+    if options.known_hosts:
+        known_hosts += f" ({options.known_hosts})"
+    return True, (
+        f"{address}:{options.port}, ключ {options.identity_file or 'agent'}, "
+        f"known_hosts {known_hosts}, remote_workdir {options.remote_workdir}"
     )
 
 
@@ -981,6 +1063,7 @@ def doctor(ctx: Context) -> Result:
 
     add("python", True, sys.version.split()[0])
     add("docker", *_docker_check(ctx, config))
+    add("ssh", *_ssh_check(ctx, config))
 
     for binary, hint in (("opencode", "оркестратор"), ("cua-driver", "GUI-автоматизация")):
         path_bin = _which(ctx, binary)

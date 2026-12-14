@@ -7,8 +7,8 @@
 
 Каждый вызов создаёт новый бэкенд, поэтому ``cd`` из прошлого вызова не
 сохраняется: рабочий каталог передаётся аргументом ``cwd`` (внутри рабочего
-корня). Бэкенд выбирается секцией ``backends`` профиля (``local`` или
-``docker``) через :func:`prokop.backends.config.backend_from_profile`: тихого
+корня). Бэкенд выбирается секцией ``backends`` профиля (``local``, ``docker``
+или ``ssh``) через :func:`prokop.backends.config.backend_from_profile`: тихого
 отката на локальное исполнение нет. Команда в виде строки разбирается
 ``shlex``; shell-метасимволы запрещены — строка не передаётся оболочке.
 """
@@ -54,6 +54,14 @@ BACKEND_HINT = (
     "(backends.type: local)"
 )
 
+#: Подсказка к сбою ssh-бэкенда: хост, ключ и клиент, без отката на local.
+SSH_BACKEND_HINT = (
+    "проверьте секцию backends.ssh профиля (host, user, identity_file, "
+    "known_hosts, remote_workdir), доступность клиента ssh и ключ хоста; "
+    "тихого отката на локальное исполнение нет — вернуть его можно только "
+    "явно: backends.type: local"
+)
+
 SCHEMA: dict[str, Any] = {
     "description": (
         "Выполнить одну команду без оболочки: argv-список (предпочтительно) "
@@ -96,9 +104,16 @@ def _error(message: str) -> str:
 
 
 def _backend_error(message: str) -> str:
-    """Инфраструктурный сбой бэкенда: причина и подсказка, без отката на local."""
-    if "docker" in message.lower():
+    """Инфраструктурный сбой бэкенда: причина и подсказка, без отката на local.
+
+    Подсказка выбирается по тому, какой бэкенд назван в причине: иначе
+    выключенный ssh получил бы совет про Docker и увёл пользователя не туда.
+    """
+    lowered = message.lower()
+    if "docker" in lowered:
         hint = BACKEND_HINT
+    elif "ssh" in lowered:
+        hint = SSH_BACKEND_HINT
     else:
         hint = "проверьте окружение исполнения команд (терминал, права, PATH)"
     return json.dumps(

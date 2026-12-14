@@ -79,7 +79,7 @@ def _parse_backends(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(
             "секция backends должна быть словарём, получено "
-            f"{type(data).__name__}: задайте backends: {{type: local|docker}}"
+            f"{type(data).__name__}: задайте backends: {{type: local|docker|ssh}}"
         )
     return dict(data)
 
