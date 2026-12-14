@@ -45,6 +45,9 @@ JOURNAL_DIR = "journal"
 #: Имя подкаталога карточек передачи (``handoff/<run_id>.json|.md``).
 HANDOFF_DIR = "handoff"
 
+#: Имя подкаталога состояния гейтвея (курсоры, сессии, статистика).
+GATEWAY_DIR = "gateway"
+
 #: Имя файла базы состояния профиля (сессии, сообщения, мета).
 DATABASE_NAME = "state.db"
 
@@ -144,6 +147,16 @@ def resolve_journal_path(profile: str | None = None) -> Path:
 def resolve_handoff_path(profile: str | None = None) -> Path:
     """Возвращает каталог карточек передачи прогона профиля."""
     return resolve_home(profile) / HANDOFF_DIR
+
+
+def resolve_gateway_path(profile: str | None = None) -> Path:
+    """Возвращает каталог состояния гейтвея профиля (``<дом>/gateway``).
+
+    У каждого профиля свой каталог, поэтому состояние, курсоры и блокировка
+    одного профиля не пересекаются с другим. Каталог не создаётся на диске —
+    только вычисляется путь.
+    """
+    return resolve_home(profile) / GATEWAY_DIR
 
 
 def ensure_home(profile: str | None = None) -> Path:
