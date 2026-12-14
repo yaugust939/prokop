@@ -7,6 +7,76 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-14
+
+### Добавлено
+
+- **Модельный роутер `router` (opt-in, `enabled: false` по умолчанию).** Новый
+  пакет `src/prokop/routing/`: эвристическая классификация задачи → выбор
+  модели/провайдера по маршруту → fallback-цепочка → учёт стоимости по `usage`
+  → бюджет сессии/дня. Секция `router` (`long_context_tokens`, `fallback_on`,
+  `models`, `routes`, `budget`); строгий разбор: неизвестный ключ любого
+  уровня, неизвестный `task_kind`, модель в `routes` не из `models`,
+  неизвестный провайдер, неполная/отрицательная пара цен, `local` в
+  `fallback_on`, `on_exhausted` вне `refuse|downgrade`, `long_context_tokens <= 0`
+  → `ConfigError` (код 1). Цена — число в единицах `input_per_1k`/`output_per_1k`
+  без валюты в ядре; отсутствие цены — `None`, не `0`.
+- **Классификатор задач (без сети, LLM и эмбеддингов).** `TASK_KINDS`
+  (`text`, `code`, `long_context`, `tools`, `vision`, `subagent`),
+  `TaskRequest`, `estimate_tokens(chars) = max(1, chars // 3)`, `classify` с
+  приоритетом `vision > long_context > subagent > tools > code > text` и
+  маркерами кода RU/EN; только локальные детерминированные эвристики.
+- **`Router.decide` и `RoutingSession`.** Маршрут `routes[kind]`, иначе
+  `routes.text` (`route:default-text:<kind>#N`); отбраковка кандидатов с
+  причинами `no_key:<provider>`, `unsupported_api:<mode>`, `no_vision`,
+  `no_context_length`, `context_length`, `no_price`; пусто → `RoutingError` с
+  причинами. Детерминированное решение без сети; `build_routing_session(...)`
+  возвращает `None` при выключенном роутере; `require_keys=False` для CLI
+  `models route`.
+- **`RoutedTransport` и fallback.** Липкий индекс кандидата на ход (отказавший
+  не возвращается), кеш транспорта по провайдеру; ошибка классифицируется
+  `classify_error`, вид из `fallback_on` (по умолчанию `transient`, `billing`) →
+  следующий кандидат в том же вызове и запись `{from, to, error_kind}`, иначе
+  проброс (в т.ч. `local`); цепочка исчерпана → последняя ошибка. Успех
+  аннотирует `ModelResponse.model/provider/cost`; `usage_snapshot()` отдаёт
+  `tokens_in/out`, `calls`, `cost`, `cost_known`, `models`, `fallbacks`.
+  Системный промпт при fallback внутри хода не пересобирается (байт-стабилен).
+- **Стоимость и бюджет.** `Price`/`price_of`, `CostBudget` (`check`, `consume`,
+  `snapshot`), `BudgetExhaustedError`; дневной ledger `<home>/usage/cost.json`
+  (`{"date", "spent"}`, атомарная запись temp + `os.replace` под
+  `FileLock`, дата по часовому поясу профиля). `on_exhausted: refuse` по
+  умолчанию (отказ до вызова модели, код CLI 2, транспорт не вызывается) или
+  `downgrade` (самая дешёвая допустимая модель маршрута); списывается только
+  известная цена. `AgentTurn._response_cost` учитывает `response.cost`.
+- **Субагенты.** `SessionRuntime(..., routing=None)` и `build_child_turn(...,
+  routing=None)`: ребёнок без явной модели идёт по маршруту `subagent`
+  (`TaskRequest(is_subagent=True)`), транспорт — `RoutedTransport`, провайдер
+  решения — для транспорта и хвоста промпта; явный `child_model`/`verify_model`
+  важнее роутера; без `routing` поведение 0.10.0.
+- **CLI.** `prokop models list [--json]`, `prokop models route <промпт>
+  [--tools] [--vision] [--subagent] [--tokens N] [--json]` (без сети и ключа),
+  `prokop usage [--json]` (дневной ledger, без ключа); чек `router` в
+  `prokop doctor` (выключен / включён и валиден с числом моделей без цены /
+  предупреждение при `ConfigError`). При включённом роутере `turn --json`
+  добавляет `usage.cost`, `usage.cost_known`, `usage.models`, `usage.fallbacks`
+  и верхний `route{task_kind, model, provider, reason}`; базовые
+  `usage.tokens_in/out` — сумма по моделям; при выключенном роутере JSON
+  идентичен 0.10.0. `_record_turn_usage` пишет строку на модель с
+  `task=task_kind`; журнал прогонов получает события `model.route` и
+  `model.fallback`. Через `resolve_turn_target` идут `turn`, `chat`,
+  `turns resume`, гейтвей и runtime графа.
+
+### Известные ограничения
+
+- Роутер выключен по умолчанию (`router.enabled: false`): без секции `router`
+  поведение 0.10.0 и baseline гейта не меняются.
+- TUI (`tui/app.py`) и явные `--model`/`--provider` идут по явному выбору
+  пользователя (без роутера).
+- Прайс задаёт профиль (`router.models.*_per_1k`); зашитых цен и валюты в ядре
+  нет, автоматического обновления прайса из сети нет.
+- Классификатора на LLM/эмбеддингах/rerank нет: только локальные эвристики.
+- Тесты: `2231 passed, 2 skipped` (без сети и платных вызовов).
+
 ## [0.10.0] - 2026-12-14
 
 ### Добавлено

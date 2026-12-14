@@ -112,6 +112,93 @@ subagents:
 `delivered`/`lost`). При `enabled: false` набор `subagents` выключен даже при
 явном `toolsets.enabled`.
 
+### Модельный роутер (opt-in)
+
+Роутер выбирает модель и провайдера по виду задачи, переключает fallback при
+ошибках и считает стоимость по `usage`. По умолчанию выключен
+(`enabled: false`): без секции `router` поведение 0.10.0 не меняется. Явные
+`--model`/`--provider` и TUI идут по явному выбору (без роутера).
+
+```yaml
+router:
+  enabled: false                  # opt-in: поведение 0.10.0 и gate baseline не меняются
+  long_context_tokens: 24000      # порог оценки контекста (целое > 0)
+  fallback_on: [transient, billing]  # значения ErrorKind; local запрещён
+  models:                         # каталог: имя -> описание
+    deepseek-chat:
+      provider: deepseek          # имя/алиас из реестра провайдеров
+      context_length: 128000      # опц., нужно для long_context
+      vision: false               # опц., по умолчанию false
+      input_per_1k: 0.3           # опц. пара; нет обоих — цена НЕИЗВЕСТНА (не 0)
+      output_per_1k: 1.2
+      max_tokens: 4096            # опц.
+      temperature: null           # опц.
+      reasoning_effort: null      # опц.
+  routes:                         # task_kind -> упорядоченная цепочка (fallback)
+    text: [deepseek-chat]
+    code: [deepseek-reasoner, deepseek-chat]
+    long_context: [deepseek-chat]
+    tools: [deepseek-chat]
+    vision: [deepseek-vl]
+    subagent: [deepseek-chat]
+  budget:
+    session_limit: null           # float > 0 или null (единицы тарифа, без валюты)
+    daily_limit: null
+    on_exhausted: refuse          # refuse (по умолчанию) | downgrade
+```
+
+Правила:
+
+- разбор строгий: неизвестный ключ любого уровня, неизвестный `task_kind` в
+  `routes`, модель в `routes` не из `models`, неизвестный провайдер (при
+  переданном реестре), неполная/отрицательная пара цен, `local` в
+  `fallback_on`, `on_exhausted` вне `refuse|downgrade`, `long_context_tokens <= 0`
+  → `ConfigError` (код CLI 1); `enabled: true` требует непустые `models` и
+  `routes.text`;
+- классификатор локальный (без сети/LLM/эмбеддингов): `TaskRequest(text,
+  has_tools, has_vision, is_subagent, context_chars)`;
+  `estimate_tokens(chars) = max(1, chars // 3)`; приоритет `vision >
+  long_context > subagent > tools > code > text`, маркеры кода RU/EN;
+- выбор: `routes[kind]`, иначе `routes.text` (`route:default-text:<kind>#N`);
+  кандидат отбрасывается с причиной `no_key:<provider>`,
+  `unsupported_api:<mode>`, `no_vision`, `no_context_length`,
+  `context_length`, `no_price` (активен бюджет); нет кандидатов —
+  `RoutingError` с причинами;
+- fallback: ошибка классифицируется (`transient`, `billing`, ...); вид из
+  `fallback_on` переключает на следующий кандидат в том же вызове и пишет
+  `fallback {from, to, error_kind}`, отказавший кандидат не возвращается до
+  конца хода; `local` и прочие не переключают; цепочка исчерпана — последняя
+  ошибка; системный промпт при fallback не пересобирается;
+- стоимость: `tokens_in * input_per_1k / 1000 + tokens_out * output_per_1k /
+  1000` в единицах тарифа профиля; нет пары цен — `cost: null`/`cost_known:
+  false`, не `0`; списывается только известная цена;
+- бюджет: `session_limit` (память сессии) и `daily_limit` (ledger
+  `<home>/usage/cost.json`: `{"date": "YYYY-MM-DD", "spent": float}`, атомарная
+  запись под `FileLock`, дата по часовому поясу профиля). При исчерпании до
+  вызова модели: `refuse` — `BudgetExhaustedError`/код 2 и текст «бюджет
+  исчерпан» (транспорт не вызывается), `downgrade` — самая дешёвая допустимая
+  модель маршрута (без цены не кандидат), иначе отказ;
+- субагенты: без явного `child_model`/`verify_model` ребёнок идёт по маршруту
+  `subagent`; явная модель важнее роутера;
+- при включённом роутере `turn --json` добавляет `usage.cost`,
+  `usage.cost_known`, `usage.models`, `usage.fallbacks` и верхний
+  `route{task_kind, model, provider, reason}`; `usage.tokens_in/out` — сумма по
+  моделям; без секции `router` JSON идентичен 0.10.0; в журнале прогонов —
+  события `model.route`, `model.fallback`.
+
+Команды (локальные, без сети и ключа):
+
+```bash
+prokop models list [--json]                      # каталог моделей и маршрутов
+prokop models route "напиши функцию на python" --json  # task_kind/model/provider/reason/chain
+prokop models route "привет" --tools --json      # флаги: --tools/--vision/--subagent/--tokens N
+prokop usage [--json]                            # дневной расход из ledger
+prokop doctor --json                             # чек router: выключен / включён / предупреждение
+```
+
+Границы 0.11.0: LLM-классификатор, автообновление прайса, роутинг TUI и явных
+`--model`/`--provider` не входят; прайс задаёт профиль.
+
 ### Терминальный бэкенд (Docker, opt-in)
 
 Команды инструмента `run_command` и условие `until_bash` исполняет бэкенд,
@@ -228,6 +315,9 @@ subagents:
 | `prokop sessions search <запрос>` | полнотекстовый поиск по сообщениям |
 | `prokop skills list` | навыки профиля из `<профиль>/skills` |
 | `prokop providers list` | провайдеры моделей из реестра (режим API, переменная ключа) |
+| `prokop models list [--json]` | каталог моделей и маршрутов секции `router` (локальная) |
+| `prokop models route "<промпт>" [--tools] [--vision] [--subagent] [--tokens N] [--json]` | решение роутера без сети и ключа: `task_kind`, `model`, `provider`, `reason`, `chain` |
+| `prokop usage [--json]` | дневной расход стоимости из ledger `<профиль>/usage/cost.json` (локальная) |
 | `prokop cron list` | задания планировщика |
 | `prokop cron add --name N --schedule S [--prompt P \| --script X] [--no-agent]` | создать задание |
 | `prokop cron tick` | исполнить наступившие задания (один тик) |
