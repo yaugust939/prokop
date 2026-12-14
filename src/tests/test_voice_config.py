@@ -152,9 +152,46 @@ def test_unknown_top_level_key_rejected():
 
 def test_unknown_direction_key_rejected():
     with pytest.raises(ConfigError):
-        voice_config_from_dict({"stt": http_stt(model="whisper")})
+        voice_config_from_dict({"stt": http_stt(extra="x")})
     with pytest.raises(ConfigError):
-        voice_config_from_dict({"tts": http_tts(voice="ru")})
+        voice_config_from_dict({"tts": http_tts(speed=2)})
+    with pytest.raises(ConfigError):
+        voice_config_from_dict({"stt": http_stt(voice="alloy")})
+    with pytest.raises(ConfigError):
+        voice_config_from_dict({"tts": http_tts(language="ru")})
+
+
+def test_optional_language_model_voice_parsed():
+    cfg = voice_config_from_dict(
+        {
+            "enabled": True,
+            "language": "ru",
+            "stt": http_stt(language="en", model="whisper-1"),
+            "tts": http_tts(model="tts-1", voice="alloy"),
+        }
+    )
+    assert cfg.stt.language == "en"
+    assert cfg.stt.model == "whisper-1"
+    assert cfg.tts.model == "tts-1"
+    assert cfg.tts.voice == "alloy"
+
+    bare = voice_config_from_dict({"stt": http_stt(), "tts": http_tts()})
+    assert bare.stt.language is None
+    assert bare.stt.model is None
+    assert bare.tts.model is None
+    assert bare.tts.voice is None
+
+
+def test_optional_engine_fields_validate_strings():
+    for bad in ("", "   ", 42):
+        with pytest.raises(ConfigError):
+            voice_config_from_dict({"stt": http_stt(language=bad)})
+        with pytest.raises(ConfigError):
+            voice_config_from_dict({"stt": http_stt(model=bad)})
+        with pytest.raises(ConfigError):
+            voice_config_from_dict({"tts": http_tts(model=bad)})
+        with pytest.raises(ConfigError):
+            voice_config_from_dict({"tts": http_tts(voice=bad)})
 
 
 def test_stt_rejects_tts_only_format_key():

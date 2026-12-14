@@ -64,11 +64,23 @@ VOICE_KEYS = frozenset(
 )
 
 #: Ключи описания STT-движка.
-STT_KEYS = frozenset({"engine", "url", "command", "token_env", "timeout"})
+#: ``language``/``model`` — необязательные поля OpenAI-совместимого запроса.
+STT_KEYS = frozenset(
+    {"engine", "url", "command", "token_env", "timeout", "language", "model"}
+)
 
-#: Ключи описания TTS-движка (``format`` есть только у синтеза).
+#: Ключи описания TTS-движка (``format``, ``model``, ``voice`` — синтеза).
 TTS_KEYS = frozenset(
-    {"engine", "url", "command", "token_env", "timeout", "format"}
+    {
+        "engine",
+        "url",
+        "command",
+        "token_env",
+        "timeout",
+        "format",
+        "model",
+        "voice",
+    }
 )
 
 #: Расширения аудиофайлов, которые принимает голосовой контур (нижний регистр).
@@ -168,6 +180,15 @@ def _as_timeout(value: Any, *, name: str) -> float | int:
     return int(number) if number.is_integer() else number
 
 
+def _optional_string(value: Any, *, name: str) -> Optional[str]:
+    """Необязательная строка (язык, модель, голос): пусто/не строка — ошибка."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"voice.{name}: ожидается непустая строка")
+    return value.strip()
+
+
 def _parse_token_env(value: Any, *, name: str) -> Optional[str]:
     """Проверить, что ``token_env`` — только имя переменной окружения."""
     if value is None:
@@ -195,6 +216,10 @@ class SttConfig:
     command: Optional[list[str]] = None
     token_env: Optional[str] = None
     timeout: float = DEFAULT_STT_TIMEOUT
+    #: Язык распознавания (перекрывает ``voice.language``, если задан).
+    language: Optional[str] = None
+    #: Модель движка (необязательное поле OpenAI-совместимого протокола).
+    model: Optional[str] = None
 
 
 @dataclass
@@ -207,6 +232,9 @@ class TtsConfig:
     token_env: Optional[str] = None
     timeout: float = DEFAULT_TTS_TIMEOUT
     format: str = DEFAULT_TTS_FORMAT
+    #: Модель и голос движка (необязательные поля OpenAI-совместимого протокола).
+    model: Optional[str] = None
+    voice: Optional[str] = None
 
 
 @dataclass
@@ -252,6 +280,17 @@ def _parse_direction(
         if "timeout" in data
         else (DEFAULT_TTS_TIMEOUT if is_tts else DEFAULT_STT_TIMEOUT)
     )
+    language = (
+        None
+        if is_tts
+        else _optional_string(data.get("language"), name=f"{name}.language")
+    )
+    model = _optional_string(data.get("model"), name=f"{name}.model")
+    voice = (
+        _optional_string(data.get("voice"), name=f"{name}.voice")
+        if is_tts
+        else None
+    )
 
     if engine == "http":
         if "command" in data:
@@ -289,12 +328,16 @@ def _parse_direction(
                 token_env=token_env,
                 timeout=timeout,
                 format=fmt.strip().lower(),
+                model=model,
+                voice=voice,
             )
         return SttConfig(
             engine=engine,
             url=url,
             token_env=token_env,
             timeout=timeout,
+            language=language,
+            model=model,
         )
 
     # engine == "command"
@@ -335,8 +378,16 @@ def _parse_direction(
             command=command,
             timeout=timeout,
             format=fmt.strip().lower(),
+            model=model,
+            voice=voice,
         )
-    return SttConfig(engine=engine, command=command, timeout=timeout)
+    return SttConfig(
+        engine=engine,
+        command=command,
+        timeout=timeout,
+        language=language,
+        model=model,
+    )
 
 
 def voice_config_from_dict(data: Any) -> VoiceConfig:
