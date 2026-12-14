@@ -2861,7 +2861,7 @@ def gateway_run(
         "pending": state.list_pending() if state is not None else [],
         "model": getattr(config.model, "model", None),
     }
-    text = "гейтвей остановлен" if once else "гейтвей остановлен"
+    text = "гейтвей остановлен"
     if state is not None and state.pending_count():
         text += f": сессий ожидает возобновления — {state.pending_count()}"
     return Result(data=data, text=text)
