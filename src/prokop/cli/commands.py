@@ -113,6 +113,14 @@ from prokop.subagents.tool import DELEGATION_TOOL_NAME, bind_engine, reset_engin
 from prokop.tools.registry import ToolRegistry
 from prokop.tools.toolsets import build_toolbelt, restrict_registry
 from prokop.transport.http_transport import ChatCompletionsTransport
+from prokop.voice import (
+    VoiceError,
+    VoiceErrorCategory,
+    VoiceIngest,
+    VoiceConfig,
+    build_voice_service,
+    voice_config_from_dict,
+)
 
 #: Код возврата: ошибка пользователя или конфигурации.
 EXIT_USAGE = 1
@@ -193,6 +201,9 @@ class Context:
     #: Фабрика рантайма гейтвея ``() -> runtime`` (тесты подменяют); ``None`` —
     #: собрать адаптеры и рантайм по секции ``gateway`` профиля.
     gateway_runtime_factory: Optional[Callable[..., Any]] = None
+    #: Фабрика голосового сервиса ``(VoiceConfig, env) -> VoiceService``
+    #: (тесты и обвязка подменяют); ``None`` — штатная сборка из конфигурации.
+    voice_service_factory: Optional[Callable[..., Any]] = None
 
 
 def make_context(
@@ -988,6 +999,53 @@ def _router_check(
     return True, detail
 
 
+def _voice_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``voice`` для ``doctor``: без сети и без запуска движков.
+
+    Выключенный голос — ``OK``. Для включённого показываются направления и
+    движки; для ``command`` проверяется только наличие бинаря в ``PATH`` из
+    окружения команды, для ``http`` — уже проверенные при разборе URL,
+    loopback и ``allow_remote``. Битая секция — предупреждение, код 0.
+    """
+    try:
+        voice_cfg = voice_config_from_dict(getattr(config, "voice", None))
+    except ConfigError as exc:
+        return False, f"предупреждение: секция voice некорректна: {exc}"
+    if not voice_cfg.enabled:
+        return True, "выключен (voice.enabled: false)"
+
+    parts: list[str] = []
+    warnings: list[str] = []
+    if voice_cfg.stt is not None:
+        stt = voice_cfg.stt
+        language = stt.language or voice_cfg.language
+        if stt.engine == "http":
+            parts.append(f"STT: http ({stt.url}, язык {language})")
+        else:
+            binary = (stt.command or [""])[0]
+            resolved = _which_in(ctx, binary)
+            if resolved is None:
+                warnings.append(f"STT: command — бинарь не найден ({binary})")
+            else:
+                parts.append(f"STT: command ({resolved}, язык {language})")
+    if voice_cfg.tts is not None:
+        tts = voice_cfg.tts
+        if tts.engine == "http":
+            parts.append(f"TTS: http ({tts.url}, формат {tts.format})")
+        else:
+            binary = (tts.command or [""])[0]
+            resolved = _which_in(ctx, binary)
+            if resolved is None:
+                warnings.append(f"TTS: command — бинарь не найден ({binary})")
+            else:
+                parts.append(f"TTS: command ({resolved}, формат {tts.format})")
+    if warnings:
+        return False, "предупреждение: " + "; ".join(warnings)
+    if not parts:
+        parts.append("STT/TTS не настроены")
+    return True, "включён: " + "; ".join(parts)
+
+
 def doctor(ctx: Context) -> Result:
     """Проверить окружение профиля, не обращаясь к модели."""
     config = ctx.config_loader(ctx.home)
@@ -1068,6 +1126,7 @@ def doctor(ctx: Context) -> Result:
     add("python", True, sys.version.split()[0])
     add("docker", *_docker_check(ctx, config))
     add("ssh", *_ssh_check(ctx, config))
+    add("voice", *_voice_check(ctx, config))
 
     for binary, hint in (("opencode", "оркестратор"), ("cua-driver", "GUI-автоматизация")):
         path_bin = _which(ctx, binary)
@@ -3259,6 +3318,71 @@ class _GatewaySession:
         self.history: Optional[list[Any]] = None
 
 
+def _voice_cli_error(exc: VoiceError) -> CliError:
+    """Код CLI для ошибки голоса: ``invalid`` → 1, остальные → 2."""
+    code = EXIT_USAGE if exc.category is VoiceErrorCategory.INVALID else EXIT_RUNTIME
+    return CliError(str(exc), code)
+
+
+def _build_voice_service_for(ctx: Context, voice_cfg: VoiceConfig) -> Any:
+    """Голосовой сервис: фабрика контекста или штатная сборка по конфигурации."""
+    if ctx.voice_service_factory is not None:
+        return ctx.voice_service_factory(voice_cfg, ctx.env)
+    return build_voice_service(voice_cfg, ctx.env)
+
+
+def _voice_settings(
+    ctx: Context, config: Config, *, direction: str
+) -> tuple[VoiceConfig, Any]:
+    """Разобрать секцию ``voice`` и собрать сервис для нужного направления."""
+    voice_cfg = voice_config_from_dict(getattr(config, "voice", None))
+    if not voice_cfg.enabled:
+        raise CliError("голос выключен (voice.enabled: false)", EXIT_USAGE)
+    if direction == "stt" and voice_cfg.stt is None:
+        raise CliError("STT не настроен (voice.stt)", EXIT_USAGE)
+    if direction == "tts" and voice_cfg.tts is None:
+        raise CliError("TTS не настроен (voice.tts)", EXIT_USAGE)
+    try:
+        service = _build_voice_service_for(ctx, voice_cfg)
+    except VoiceError as exc:
+        raise _voice_cli_error(exc) from exc
+    return voice_cfg, service
+
+
+def voice_transcribe(ctx: Context, path: str) -> Result:
+    """Распознать аудиофайл в текст (``prokop voice transcribe``)."""
+    config = ctx.config_loader(ctx.home)
+    voice_cfg, service = _voice_settings(ctx, config, direction="stt")
+    try:
+        text = asyncio.run(service.transcribe_file(path))
+    except VoiceError as exc:
+        raise _voice_cli_error(exc) from exc
+    language = voice_cfg.language
+    if voice_cfg.stt is not None and voice_cfg.stt.language:
+        language = voice_cfg.stt.language
+    data = {"text": text, "language": language, "file": str(path)}
+    return Result(data=data, text=text)
+
+
+def voice_say(ctx: Context, text: str, out: Optional[str] = None) -> Result:
+    """Синтезировать текст в аудиофайл (``prokop voice say --out``)."""
+    if not out or not str(out).strip():
+        raise CliError("укажите файл результата: --out <файл>", EXIT_USAGE)
+    config = ctx.config_loader(ctx.home)
+    voice_cfg, service = _voice_settings(ctx, config, direction="tts")
+    try:
+        asyncio.run(service.synthesize_to_file(text, out))
+    except VoiceError as exc:
+        raise _voice_cli_error(exc) from exc
+    fmt = voice_cfg.tts.format if voice_cfg.tts is not None else "wav"
+    try:
+        size = Path(out).stat().st_size
+    except OSError:
+        size = 0
+    data = {"path": str(out), "format": fmt, "bytes": size}
+    return Result(data=data, text=f"Сохранено: {out} ({size} Б, {fmt})")
+
+
 def _gateway_dir(ctx: Context) -> Path:
     """Каталог состояния гейтвея профиля (по ``ctx.home``, не по окружению)."""
     return ctx.home / GATEWAY_DIR
@@ -3461,6 +3585,14 @@ def _build_gateway_runtime(
             EXIT_USAGE,
         )
     config = ctx.config_loader(ctx.home)
+    voice_cfg = voice_config_from_dict(getattr(config, "voice", None))
+    voice_ingest = None
+    if voice_cfg.enabled and voice_cfg.stt is not None:
+        try:
+            voice_service = _build_voice_service_for(ctx, voice_cfg)
+        except VoiceError as exc:
+            raise _voice_cli_error(exc) from exc
+        voice_ingest = VoiceIngest(voice_service)
     target = resolve_turn_target(ctx, config)
     cache = AgentCache()
     return GatewayRuntime(
@@ -3485,6 +3617,7 @@ def _build_gateway_runtime(
         max_concurrent_turns=gw.max_concurrent_turns,
         resume_prompt=gw.resume_prompt,
         lock=FileLock(_gateway_lock_file(ctx), timeout=0.0),
+        voice_ingest=voice_ingest,
     )
 
 

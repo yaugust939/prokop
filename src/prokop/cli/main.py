@@ -351,6 +351,21 @@ def build_parser() -> argparse.ArgumentParser:
     gateway_status_p = gateway_sub.add_parser("status", help="состояние гейтвея")
     _add_json_flag(gateway_status_p)
 
+    # voice
+    voice_p = sub.add_parser("voice", help="голос: распознавание и синтез речи (STT/TTS)")
+    voice_sub = voice_p.add_subparsers(dest="voice_command", metavar="<подкоманда>")
+    voice_transcribe_p = voice_sub.add_parser(
+        "transcribe", help="распознать аудиофайл в текст (STT)"
+    )
+    voice_transcribe_p.add_argument("audio", help="путь к аудиофайлу")
+    _add_json_flag(voice_transcribe_p)
+    voice_say_p = voice_sub.add_parser(
+        "say", help="синтезировать текст в аудиофайл (TTS)"
+    )
+    voice_say_p.add_argument("text", help="текст для синтеза")
+    voice_say_p.add_argument("--out", default=None, help="файл результата (обязателен)")
+    _add_json_flag(voice_say_p)
+
     # chat
     chat_p = sub.add_parser("chat", help="интерактивный цикл ходов")
     chat_p.add_argument("--model", help="модель (иначе из конфигурации)")
@@ -595,6 +610,18 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "status":
             return commands.gateway_status(ctx)
         raise CliError(f"неизвестная подкоманда gateway {sub!r}", EXIT_USAGE)
+
+    if command == "voice":
+        sub = _require_subcommand(
+            args.voice_command,
+            "voice",
+            "transcribe <аудио>|say <текст> --out <файл>",
+        )
+        if sub == "transcribe":
+            return commands.voice_transcribe(ctx, args.audio)
+        if sub == "say":
+            return commands.voice_say(ctx, args.text, out=args.out)
+        raise CliError(f"неизвестная подкоманда voice {sub!r}", EXIT_USAGE)
 
     if command == "chat":
         return commands.chat(ctx, provider=args.provider, model=args.model)
