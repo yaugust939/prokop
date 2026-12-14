@@ -152,10 +152,12 @@ memory:
 
 ## Адаптеры платформ
 
-Реализованы два адаптера поверх HTTP-API платформ (`httpx`, без новых
-зависимостей): **Telegram** (`gateway/telegram.py`) и **MAX**
-(`gateway/max.py`) — российский мессенджер, для которого у ядра есть
-полноценная реализация контракта.
+Реализованы три адаптера поверх HTTP-API платформ (`httpx`, без новых
+зависимостей): **Telegram** (`gateway/telegram.py`), **MAX** (`gateway/max.py`)
+и **VK** (`gateway/vk.py`, Bots Long Poll API). Для всех трёх есть общий
+контракт опроса (`PollingAdapter`: `platform`, `cursor`, `get_updates`,
+`normalize`), политика адресации и рантайм — их можно поднять как процесс
+`prokop gateway run` (см. «Гейтвей в рантайме»).
 
 Общее: подключение с проверкой токена, отправка с разбиением по лимиту
 платформы, индикатор набора, информация о чате, отправка файлов, длинный опрос
@@ -163,9 +165,7 @@ memory:
 категории контракта (`auth`, `rate_limit`, `transient`, `network`, `invalid`).
 
 ```python
-from prokop.gateway.auth import SenderGate
-from prokop.gateway.max import MaxAdapter          # или gateway.telegram
-from prokop.gateway.engine import Gateway
+from prokop.gateway import Gateway, MaxAdapter, SenderGate
 
 adapter = MaxAdapter(token="<access_token>")
 await adapter.connect()                            # GET /me
@@ -184,6 +184,42 @@ if event is not None:
 сообщения — строка; адресация получателя `chat_id` (чат/канал) или `user:<id>`
 (диалог); действие «набор текста» доступно только в групповых чатах; медиа
 загружается в два шага (`POST /uploads` → загрузка → токен вложения).
+
+## Гейтвей в рантайме
+
+`prokop gateway run` поднимает долгоживущий процесс: опрос включённых
+платформ, дедупликация событий, адресация (в группе — только по упоминанию или
+ответу), ход агента и доставка ответа. Включение — явное, токены берутся из
+окружения; в конфигурации только имена переменных.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+gateway:
+  enabled: true
+  require_mention: true          # в группе отвечать только по упоминанию/ответу
+  turn_mode: interrupt           # interrupt | queue — что делать при втором сообщении
+  max_concurrent_turns: 4
+  drain_seconds: 30
+  poll_timeout: 25
+  allow_all: true                # или allowed: ["<user_id>", ...] по платформам
+  platforms:
+    telegram: {enabled: true, allowed: ["123456789"]}
+    max:      {enabled: false}
+    vk:       {enabled: false, group_id: 123456789}
+```
+
+```bash
+export PROKOP_TELEGRAM_TOKEN=...       # токен только из окружения
+prokop gateway run                     # опрос до остановки (Ctrl+C — дренаж)
+prokop gateway run --once              # один проход опроса и дренаж
+prokop gateway status                  # состояние: платформы, курсоры, ожидающие
+prokop gateway status --json
+```
+
+`status` работает без ключа модели и без сети; `run` возвращает `0` после
+дренажа, `1` — ошибка конфигурации (в тексте только имя переменной с токеном),
+`2` — ошибка исполнения (в том числе занятая блокировка профиля: второй
+процесс на тот же профиль не поднимется).
 
 ## Политики безопасности
 

@@ -64,10 +64,13 @@
 | **7. Два роя (M4)** | `sweep-domains` (13 хостов реестра доменов: `fan_out` лимит 3, 15 шагов, сведение 13 досье, отчёт) и `legal-deadlines` (триаж сроков `DL` → развилка «есть просрочка» → отчёт, 148 карточек / 54 просрочки); read-only профиль (`toolsets [core]`, `security.commands.deny ["*"]`, потолки делегирования); гейт `wait("approve_write")` на запись (код 3, только payload); детерминированные сборщики (`probe_domains`, `collect_deadlines`, `fingerprint`); независимый чекер отчёта; адресация сводок по `subagent_id` (фикс зависания `graph run`); харнесс `run.py` + `results.jsonl`/`report.md`/`evidence.ok` | 2 | 0.7.0 |
 | **8. Верификация субагентов (W11)** | режимы `off`/`self`/`reviewer` (по умолчанию `off` — поведение 0.7.0 байт-в-байт); проверяющий — отдельный лист без инструментов (`max_iterations=1`) на глубине проверяемого, без рекурсии; вердикт JSON `{ok, issues, corrected}`; блок «Проверка: не пройдена» в доставке и в контексте зависимого шага графа; `usage.subagents.verify`; проверка в бюджете дерева, повтор ребёнка не делается | 2 | 0.8.0 |
 | **9. Контейнерный бэкенд (P2, Docker)** | `backends.type: docker` (**opt-in**, секция `backends.docker`): одноразовый контейнер на команду (`docker run --rm --init`), образ `python:3.12-slim` (дайджест допускается), уровни `restricted`/`workspace`/`privileged`, сеть/`user`/`tmpfs`/лимиты, дополнительные `mounts`; рабочая копия в `/workspace`, окружение по именам, коды 125/126/127, таймаут с `rm -f`; выбор профилем в `run_command` и `until_bash`; чек `doctor`. Тихий откат на local запрещён; SSH — позже | 4–5 | 0.9.0 |
+| **10. Гейтвей RU в рантайме (E5)** | контракт опроса `PollingAdapter` (`platform`, `cursor`, `get_updates`, `normalize`); адаптер **VK** (Bots Long Poll, `groups.getLongPollServer` + `act=a_check`, курсор `ts`, `random_id` на часть и вызов, конверт `{"error": …}` → категории, медиа `UNSUPPORTED`); `event_id`/`mentions_bot`/`reply_to_bot` в событии; адресация (ЛС всегда, группа/канал — упоминание или ответ, границы слова); `GatewayState` (`gateway/state.json`: версия, pid, курсоры, кольцо событий ≤200, статусы сессий) под `FileLock`; `GatewayRuntime` (дедуп, сериализация по сессии `interrupt`/`queue`, ретраи доставки только у `retry_safe`, дренаж с `mark_pending`, автопродолжение `resume_prompt`); секция `gateway` (opt-in `enabled: false`, токены только из `token_env`, `allowed`/`allow_all`, VK требует `group_id`); CLI `gateway run|status` (коды 0/1/2). Демонизации нет, Discord/Slack вне горизонта | 5–6 | 0.10.0 |
 
 **P2 (после контура):** Docker opt-in — **сделано в 0.9.0** (контейнерный бэкенд,
-уровни изоляции, `doctor`); SSH, gateway RU (VK/MAX/Telegram), model router, Task Engine,
-голосовые пакеты (форк `prokop-voice`, MVP voice-заметки Vosk→Silero).
+уровни изоляции, `doctor`); gateway RU (VK/MAX/Telegram) — **сделано в 0.10.0**
+(адаптеры, адресация, рантайм, CLI `gateway run|status`; медиа VK и демонизация —
+вне волны). Остаются SSH, model router, Task Engine, голосовые пакеты (форк
+`prokop-voice`, MVP voice-заметки Vosk→Silero).
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
 

@@ -407,11 +407,9 @@ prokop doctor        # провайдер, путь, размер, способ 
 Неизвестное имя провайдера в конфигурации даёт предупреждение в лог и
 оставляет встроенную память: опечатка не ломает запуск.
 
-### Адаптер платформы (Telegram и MAX)
+### Адаптер платформы (Telegram, MAX и VK)
 ```python
-from prokop.gateway.auth import SenderGate
-from prokop.gateway.engine import Gateway
-from prokop.gateway.telegram import TelegramAdapter   # или gateway.max.MaxAdapter
+from prokop.gateway import Gateway, SenderGate, TelegramAdapter
 
 adapter = TelegramAdapter(token="123:ABC")
 await adapter.connect()                            # getMe
@@ -471,6 +469,86 @@ updates = await adapter.get_updates(timeout=25, limit=100)
 (ограничен по скорости и сроку хранения событий); для production —
 вебхуки `POST /subscriptions` (требуют публичный HTTPS и сертификат из
 доверенных, включая Минцифры).
+
+#### VK (Bots Long Poll API)
+```python
+from prokop.gateway.vk import VkAdapter
+
+adapter = VkAdapter(token="vk1.a...", group_id=123456789)
+await adapter.connect()                     # groups.getLongPollServer + groups.getById
+updates = await adapter.get_updates(timeout=25)
+# курсор опроса — словарь {"ts", "server", "key"}; после failed 2/3 обновляется сам
+```
+
+Отличия, которые учтены: ошибки приходят конвертом `{"error": {...}}` при
+ответе 200 (категория считается по коду платформы: 5/15 — авторизация,
+6/9 — лимит частоты, 1/2/10 — временный сбой, 14/100/113/901 — неверный
+запрос); отправка — `messages.send` с `random_id` (у каждой части и каждого
+вызова свой, иначе платформа склеит два одинаковых сообщения); токен уходит
+заголовком `Authorization`, поэтому не попадает в URL и тексты ошибок;
+вид чата выводится из `peer_id` (не ниже 2 000 000 000 — беседа,
+отрицательный — канал сообщества); упоминание бота — разметка `[club<id>|…]`
+или `@<screen_name>`. Медиа в VK в этой версии не поддержано (`UNSUPPORTED`).
+
+### Гейтвей в рантайме (`gateway run|status`)
+
+`prokop gateway run` — долгоживущий процесс: опрос платформ, дедупликация по
+`event_id`, адресация, ход агента, доставка ответа. `prokop gateway status`
+показывает состояние и работает без ключа модели и без сети.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+gateway:
+  enabled: true                 # по умолчанию выключен: процесс ходит в сеть
+  require_mention: true         # в группе отвечать только по упоминанию/ответу
+  turn_mode: interrupt          # interrupt — прервать ход, queue — в очередь
+  max_concurrent_turns: 4
+  drain_seconds: 30             # окно дренажа при остановке
+  poll_timeout: 25
+  resume_prompt: "Продолжи прерванный ход…"   # необязательно
+  allow_all: false              # или allowed: [...] по платформам
+  platforms:
+    telegram: {enabled: true, allowed: ["123456789"]}
+    max:      {enabled: true,  allow_all: true}
+    vk:       {enabled: false, group_id: 123456789}
+```
+
+```bash
+export PROKOP_TELEGRAM_TOKEN=...    # токен только из окружения; имя — в конфиге
+export PROKOP_MAX_TOKEN=...
+export PROKOP_VK_TOKEN=...
+
+prokop gateway run                  # опрос до остановки; Ctrl+C — дренаж
+prokop gateway run --once           # один проход опроса и дренаж
+prokop gateway run --drain-seconds 5
+prokop gateway status               # платформы, курсоры, ожидающие возобновления
+prokop gateway status --json
+```
+
+Что происходит при остановке: новые события не принимаются, активные ходы
+завершаются в пределах `drain_seconds`, не успевшие помечаются «ожидает
+возобновления», адаптеры отключаются, состояние сохраняется, блокировка
+профиля снимается. Следующий `gateway run` сам продолжает такие сессии
+синтетическим ходом — отдельной команды `resume` нет.
+
+Коды возврата: `0` — успех (для `run` — после дренажа), `1` — ошибка
+конфигурации (в тексте только имя переменной с токеном, не значение), `2` —
+ошибка исполнения, в том числе занятая блокировка (второй процесс на тот же
+профиль не поднимется).
+
+Сервисная обёртка — только пример, демонизации в ядре нет:
+
+```ini
+# /etc/systemd/system/prokop-gateway.service (пример)
+[Service]
+Type=simple
+Environment=PROKOP_PROFILE=work
+EnvironmentFile=/etc/prokop/gateway.env
+ExecStart=/opt/prokop/.venv/bin/prokop gateway run
+Restart=on-failure
+KillSignal=SIGTERM
+TimeoutStopSec=60
+```
 
 ### Терминальный интерфейс (TUI)
 ```bash

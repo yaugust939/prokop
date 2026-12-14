@@ -132,7 +132,12 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 7. Ограничения (известные)
 
-- Гейтвей — абстракция; реальные адаптеры мессенджеров не реализованы.
+- Гейтвей **не только абстракция**: реализованы адаптеры Telegram, MAX и VK
+  (Bots Long Poll API), рантайм `prokop gateway run|status` с дренажом и
+  автопродолжением. Ограничения волны 0.10: медиа VK не поддержано
+  (`UNSUPPORTED`), демонизации нет (процесс живёт на переднем плане — systemd
+  или аналог держит вызывающий), Discord/Slack вне горизонта, для ответов
+  обязательны `allowed`/`allow_all`.
 - Терминальный бэкенд — локальный по умолчанию; Docker — opt-in
   (`backends.type: docker`, уровни `restricted`/`workspace`/`privileged`), SSH и
   серверлесс — в роадмапе.
@@ -163,6 +168,14 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `DockerBackend` и `build_docker_argv`, уровни `restricted`/`workspace`/
   `privileged`, `doctor`, `run_command`/`until_bash` через выбранный бэкенд,
   дополнительные `mounts`. SSH — позже.
+- **0.10** — гейтвей RU в рантайме: адаптеры **VK** (Bots Long Poll, `random_id`,
+  конверт ошибок), MAX и Telegram доведены до общего контракта опроса
+  (`PollingAdapter`, курсор в адаптере), поля `event_id`/`mentions_bot`/
+  `reply_to_bot`, адресация в группах, состояние профиля (`state.json`,
+  кольцо событий, ожидающие сессии) под файловой блокировкой, рантайм
+  `GatewayRuntime` (сериализация по сессии, ретраи доставки, дренаж,
+  автопродолжение), секция `gateway` (opt-in, токены только из окружения) и
+  CLI `gateway run|status`. Медиа VK — `UNSUPPORTED`, демонизации нет.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.
