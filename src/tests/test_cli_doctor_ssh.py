@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import time
 from typing import Any, Optional
@@ -151,3 +152,62 @@ def test_doctor_ssh_probe_does_not_hang(tmp_path):
 
     assert elapsed < 15
     assert "не ответил за 3 с" in _out(ctx)
+
+
+# --- битая форма настроек и окружение пробы --------------------------------
+
+
+def test_doctor_warns_about_invalid_ssh_bin_form(tmp_path):
+    """ssh_bin числом — предупреждение и код 0, а не сырой TypeError и код 2."""
+    ctx = _ctx(tmp_path, _ssh_backends(ssh_bin=42), env={"PATH": ""})
+
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = _out(ctx)
+    assert "-- ssh: предупреждение: секция backends.ssh некорректна" in text
+    assert "ssh_bin" in text
+
+
+def test_doctor_ssh_probe_env_is_allowlisted(tmp_path, monkeypatch):
+    """Проба ssh -G получает белый список переменных, а не всё os.environ."""
+    monkeypatch.setenv("PROKOP_TEST_SECRET", "s3cr3t-token")
+    env_log = tmp_path / "probe_env.json"
+    binary = _fake_cli(
+        tmp_path,
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(env_log)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
+        "print('hostname srv.example.com')\n"
+        "sys.exit(0)\n",
+    )
+    ctx = _ctx(
+        tmp_path,
+        _ssh_backends(ssh_bin=binary),
+        env={"PATH": "", "PROKOP_CTX_SECRET": "s3cr3t-ctx"},
+    )
+
+    assert main(["doctor"], context=ctx) == EXIT_OK
+    text = _out(ctx)
+    assert "OK ssh: srv.example.com:22" in text
+
+    probe_env = json.loads(env_log.read_text(encoding="utf-8"))
+    assert "PROKOP_TEST_SECRET" not in probe_env
+    assert "PROKOP_CTX_SECRET" not in probe_env
+    assert "s3cr3t-token" not in json.dumps(probe_env)
+    assert "s3cr3t-ctx" not in json.dumps(probe_env)
+    allowed = {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+    }
+    for key in probe_env:
+        assert key.upper() in allowed, key

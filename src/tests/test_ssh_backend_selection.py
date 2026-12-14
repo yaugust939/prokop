@@ -3,7 +3,7 @@
 Профиль (``PROKOP_HOME``) указывает ``backends.type: ssh`` — команда
 ``run_command`` и условие графа ``until_bash`` идут на «удалённую машину»
 через фейковый клиент, который пишет argv в ``calls.jsonl``, сам разбирает
-удалённую команду (``cd … && exec …`` через ``shlex``), переводит путь
+удалённую команду (``cd … || { … } && exec …`` через ``shlex``), переводит путь
 ``/srv/w`` в локальный каталог и исполняет argv. Сеть не используется и
 реальный ``ssh`` не запускается: проверяется только проводка.
 """
@@ -63,19 +63,40 @@ if "-G" in args:
 
 remote = args[-1]
 tokens = shlex.split(remote)
-if len(tokens) < 5 or tokens[0] != "cd" or tokens[2] != "&&" or tokens[3] != "exec":
+# cd <путь> || { echo prokop:remote-workdir-missing >&2 ; exit 1 ; } && exec <argv…>
+prefix = [
+    "cd",
+    tokens[1] if len(tokens) > 1 else "",
+    "||",
+    "{",
+    "echo",
+    "prokop:remote-workdir-missing",
+    ">&2",
+    ";",
+    "exit",
+    "1",
+    ";",
+    "}",
+    "&&",
+    "exec",
+]
+if len(tokens) < 15 or tokens[:14] != prefix:
     print("fake ssh: неожиданная удалённая команда: " + remote, file=sys.stderr)
     sys.exit(98)
 
-path, argv = tokens[1], tokens[4:]
+path, argv = tokens[1], tokens[14:]
 if path == BASE:
     rel = ""
 elif path.startswith(BASE + "/"):
     rel = path[len(BASE) + 1:]
 else:
-    print("bash: line 1: cd: " + path + ": No such file or directory", file=sys.stderr)
-    sys.exit(255)
+    rel = None
 cwd = ROOT if not rel else ROOT / rel
+if rel is None or not cwd.is_dir():
+    # как настоящая dash/sh: код 1, текст оболочки и маркер префикса
+    print("sh: 1: cd: can't cd to " + path, file=sys.stderr)
+    print("prokop:remote-workdir-missing", file=sys.stderr)
+    sys.exit(1)
 
 try:
     completed = subprocess.run(
@@ -201,8 +222,27 @@ def test_ssh_profile_runs_command_through_fake_client(tmp_path, monkeypatch):
     assert "-p" in args
     # после хоста ровно один элемент: собранная удалённая команда
     assert len(args) - args.index("fake.example.com") - 1 == 1
-    assert args[-1].startswith("cd /srv/w && exec ")
+    assert args[-1].startswith(
+        "cd /srv/w || { echo prokop:remote-workdir-missing >&2 ; exit 1 ; } "
+        "&& exec "
+    )
     assert "print" in args[-1]
+
+
+def test_missing_remote_directory_through_profile(tmp_path, monkeypatch):
+    """Локальный каталог есть, на «удалённой стороне» нет → отдельная ошибка."""
+    workspace, _, log = _setup(tmp_path, monkeypatch)
+    backend = backend_from_profile(workdir=str(workspace), timeout=5)
+    ghost = workspace / "ghost"
+    ghost.mkdir()
+    ghost.rmdir()
+
+    with pytest.raises(InfrastructureError) as exc:
+        backend.run_argv([sys.executable, "-c", "print(1)"], cwd=str(ghost))
+
+    assert "удалённый рабочий каталог не найден: /srv/w/ghost" in str(exc.value)
+    assert "воркспейс не синхронизирован" in str(exc.value)
+    assert len(_calls(log)) == 1
 
 
 def test_ssh_disabled_does_not_fall_back_to_local(tmp_path, monkeypatch):
@@ -327,7 +367,10 @@ def test_until_bash_uses_ssh_backend(tmp_path, monkeypatch, policy):
     assert "условие" in output
     calls = _calls(log)
     assert calls and calls[0][0] == "-T"
-    assert calls[0][-1].startswith("cd /srv/w && exec ")
+    assert calls[0][-1].startswith(
+        "cd /srv/w || { echo prokop:remote-workdir-missing >&2 ; exit 1 ; } "
+        "&& exec "
+    )
 
 
 def test_until_bash_denied_is_not_sent_to_ssh(tmp_path, monkeypatch, policy):

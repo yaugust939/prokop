@@ -24,6 +24,7 @@ from prokop.backends import ssh as ssh_module
 from prokop.backends.errors import InfrastructureError
 from prokop.backends.ssh import (
     ALLOWED_SSH_OPTIONS,
+    CD_MISSING_MARKER,
     FORBIDDEN_SSH_OPTIONS,
     KNOWN_OPTION_KEYS,
     SSHBackend,
@@ -79,7 +80,22 @@ if mode == "unknown255":
     print("strange failure", file=sys.stderr)
     sys.exit(255)
 if mode == "nocwd":
+    # как настоящая dash/sh: cd выходит с кодом 1, а маркер печатает префикс
+    print("sh: 1: cd: can't cd to /srv/w", file=sys.stderr)
+    print("prokop:remote-workdir-missing", file=sys.stderr)
+    sys.exit(1)
+if mode == "nocwd255":
+    # как bash при отсутствии каталога: код 1 и текст оболочки без маркера
     print("bash: line 1: cd: /srv/w: No such file or directory", file=sys.stderr)
+    sys.exit(1)
+if mode == "nocwdunmarked":
+    # 255 без маркера (например, сама команда вернула 255 и написала про cd):
+    # это результат команды, а не «каталога нет»
+    print("bash: line 1: cd: /srv/w: No such file or directory", file=sys.stderr)
+    sys.exit(255)
+if mode == "nocwdmarker255":
+    # маркер при коде 255 (клиент/оболочка вернули 255): всё равно «каталога нет»
+    print("prokop:remote-workdir-missing", file=sys.stderr)
     sys.exit(255)
 if mode == "network":
     print("ssh: connect to host fake.example.com port 22: Connection refused", file=sys.stderr)
@@ -167,6 +183,14 @@ def _host_index(argv: list[str], host: str = "srv.example.com") -> int:
     return argv.index(host)
 
 
+def _remote(cwd: str, args: str) -> str:
+    """Ожидаемая строка удалённой команды: cd с маркером провала и exec."""
+    return (
+        f"cd {cwd} || {{ echo {CD_MISSING_MARKER} >&2 ; exit 1 ; }} "
+        f"&& exec {args}"
+    )
+
+
 # --- golden argv ----------------------------------------------------------
 
 
@@ -196,7 +220,7 @@ def test_argv_contract_is_fixed(tmp_path):
     assert "-t" not in argv and "-tt" not in argv
     # после хоста ровно один элемент — собранная удалённая команда
     assert len(argv) - argv.index("srv.example.com") - 1 == 1
-    assert argv[-1] == "cd /srv/w && exec echo 'a b'"
+    assert argv[-1] == _remote("/srv/w", "echo 'a b'")
 
 
 def test_argv_has_no_client_only_flags_without_key(tmp_path):
@@ -325,14 +349,16 @@ def test_injections_round_trip_through_shlex():
     remote = build_remote_command("/srv/w", argv)
     tokens = shlex.split(remote)
 
-    assert tokens[:4] == ["cd", "/srv/w", "&&", "exec"]
-    assert tokens[4:] == argv, tokens
+    # cd <путь> || { echo <маркер> >&2 ; exit 1 ; } && exec <argv…>
+    assert tokens[:4] == ["cd", "/srv/w", "||", "{"]
+    assert tokens[tokens.index("&&") + 1] == "exec"
+    assert tokens[tokens.index("&&") + 2:] == argv, tokens
 
 
 def test_remote_command_quotes_workdir_with_space():
     remote = build_remote_command("/srv/w path", ["pwd"])
 
-    assert remote == "cd '/srv/w path' && exec pwd"
+    assert remote == _remote("'/srv/w path'", "pwd")
     assert shlex.split(remote)[1] == "/srv/w path"
 
 
@@ -381,8 +407,9 @@ def test_remote_command_runs_under_real_posix_sh(tmp_path):
     failed = subprocess.run(
         ["sh", "-c", missing], capture_output=True, text=True, encoding="utf-8"
     )
-    assert failed.returncode != 0
-    assert "No such file or directory" in failed.stderr
+    assert failed.returncode == 1
+    assert CD_MISSING_MARKER in failed.stderr
+    assert "No such file or directory" in failed.stderr or "can't cd to" in failed.stderr
 
 
 # --- рабочий каталог ------------------------------------------------------
@@ -396,8 +423,8 @@ def test_cwd_maps_to_remote_workdir(tmp_path):
     backend.run_argv(["true"], cwd=str(tmp_path / "work" / "sub"))
 
     calls = _calls(log)
-    assert calls[0][-1] == "cd /srv/w && exec true"
-    assert calls[1][-1] == "cd /srv/w/sub && exec true"
+    assert calls[0][-1] == _remote("/srv/w", "true")
+    assert calls[1][-1] == _remote("/srv/w/sub", "true")
 
 
 def test_cwd_outside_workspace_is_infra_error(tmp_path):
@@ -468,7 +495,7 @@ def test_tracked_cd_is_applied_after_successful_command(tmp_path):
 
     backend.run_argv(["true"], cwd=str(tmp_path / "work" / "sub"))
     assert backend.remote_cwd == "/srv/w"
-    assert _calls(log)[1][-1] == "cd /srv/w/sub && exec true"
+    assert _calls(log)[1][-1] == _remote("/srv/w/sub", "true")
 
 
 # --- окружение ------------------------------------------------------------
@@ -612,6 +639,7 @@ def test_long_reason_is_truncated_to_200_chars(tmp_path):
 
 
 def test_missing_remote_directory_has_its_own_error(tmp_path):
+    """Провал cd распознаётся по маркеру при коде оболочки 1, а не 255."""
     backend, _ = _fake(tmp_path)
 
     with pytest.raises(InfrastructureError) as exc:
@@ -620,6 +648,47 @@ def test_missing_remote_directory_has_its_own_error(tmp_path):
     message = str(exc.value)
     assert "удалённый рабочий каталог не найден: /srv/w" in message
     assert "воркспейс не синхронизирован" in message
+
+
+def test_cd_marker_wins_over_code_255(tmp_path):
+    """Маркер провала cd распознаётся при любом коде возврата, в том числе 255."""
+    backend, _ = _fake(tmp_path)
+
+    with pytest.raises(InfrastructureError) as exc:
+        backend.run_argv(["echo", "MODE=nocwdmarker255"])
+
+    assert "удалённый рабочий каталог не найден: /srv/w" in str(exc.value)
+
+
+def test_marker_comes_from_remote_command_prefix(tmp_path):
+    """Маркер печатает сам префикс удалённой команды, а не текст оболочки."""
+    backend, log = _fake(tmp_path)
+
+    with pytest.raises(InfrastructureError):
+        backend.run_argv(["echo", "MODE=nocwd"])
+
+    remote = _calls(log)[-1][-1]
+    assert remote.startswith(f"cd /srv/w || {{ echo {CD_MISSING_MARKER} >&2")
+
+
+def test_unmarked_shell_text_at_255_is_a_command_result(tmp_path):
+    """Текст «cd: … No such file» без маркера — результат команды, не ошибка cd."""
+    backend, _ = _fake(tmp_path)
+
+    result = backend.run_argv(["echo", "MODE=nocwdunmarked"])
+
+    assert result.exit_code == 255
+    assert "No such file or directory" in result.stderr
+
+
+def test_unmarked_shell_text_at_code_1_is_a_command_result(tmp_path):
+    """Код 1 без маркера — код удалённой команды (bash-текст cd не улика)."""
+    backend, _ = _fake(tmp_path)
+
+    result = backend.run_argv(["echo", "MODE=nocwd255"])
+
+    assert result.exit_code == 1
+    assert "No such file or directory" in result.stderr
 
 
 def test_missing_client_is_infra_error(tmp_path):
@@ -687,6 +756,63 @@ def test_bad_ports_are_rejected(port):
         _options(port=port)
 
     assert "порт ssh" in str(exc.value)
+
+
+@pytest.mark.parametrize("value", (0, 61, -1, 22.5, True, False, "abc", "0"))
+def test_bad_connect_timeout_is_rejected(value):
+    """connect_timeout — целое 1..60; мусор не уходит в -o ConnectTimeout=…."""
+    with pytest.raises(InfrastructureError) as exc:
+        _options(connect_timeout=value)
+
+    message = str(exc.value)
+    assert "connect_timeout" in message
+    assert "backends.ssh.connect_timeout" in message
+
+
+@pytest.mark.parametrize("value, expected", ((1, 1), (60, 60), ("10", 10), (30, 30)))
+def test_good_connect_timeout_is_accepted(value, expected):
+    options = _options(connect_timeout=value)
+
+    assert options.connect_timeout == expected
+    argv = build_ssh_argv(options, remote_workdir="/srv/w", argv=["true"])
+    assert f"ConnectTimeout={expected}" in argv
+
+
+def test_bad_connect_timeout_through_section():
+    with pytest.raises(InfrastructureError) as exc:
+        SSHOptions.from_dict(
+            {"host": "h", "remote_workdir": "/w", "connect_timeout": "abc"}
+        )
+
+    assert "connect_timeout" in str(exc.value)
+
+
+@pytest.mark.parametrize("value", (42, {"a": 1}, True, "", [123], ["ssh", ""], ["  "]))
+def test_bad_ssh_bin_is_infra_error(value):
+    """Плохая форма ssh_bin — InfrastructureError, а не сырой TypeError."""
+    with pytest.raises(InfrastructureError) as exc:
+        _options(ssh_bin=value)
+
+    message = str(exc.value)
+    assert "ssh_bin" in message
+
+
+def test_ssh_bin_string_and_sequence_are_accepted():
+    assert _options(ssh_bin="ssh -F /dev/null").ssh_bin == ("ssh", "-F", "/dev/null")
+    assert _options(ssh_bin=("ssh", "-T")).ssh_bin == ("ssh", "-T")
+    assert _options(ssh_bin=["ssh"]).ssh_bin == ("ssh",)
+
+
+def test_none_timeout_defaults_to_120(tmp_path):
+    """timeout=None не означает «ждать вечно»: действует DEFAULT_TIMEOUT."""
+    backend = SSHBackend(
+        workspace=str(tmp_path / "work"),
+        options=_options(),
+        timeout=None,
+    )
+
+    assert backend.timeout == 120.0
+    assert ssh_module.DEFAULT_TIMEOUT == 120.0
 
 
 @pytest.mark.parametrize("user", ("root;id", "-root", "root user", "root@host", ""))

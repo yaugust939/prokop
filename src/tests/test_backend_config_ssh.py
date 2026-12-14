@@ -151,6 +151,18 @@ def test_ssh_without_options_is_infra_error():
     assert "хост ssh не задан" in str(exc.value)
 
 
+def test_ssh_default_timeout_is_applied(tmp_path):
+    """Без backends.timeout бэкенд получает DEFAULT_TIMEOUT, а не «ждать вечно»."""
+    config = backend_config_from_dict(
+        {"type": "ssh", "workdir": str(tmp_path / "work"), "ssh": dict(SECTION)}
+    )
+
+    backend = resolve_backend(config)
+
+    assert isinstance(backend, SSHBackend)
+    assert backend.timeout == 120.0
+
+
 def test_backend_from_profile_builds_ssh(tmp_path):
     config = Config.from_dict({"backends": {"type": "ssh", "ssh": dict(SECTION)}})
 

@@ -28,7 +28,10 @@
   завершается понятной инфраструктурной ошибкой, а не тихим исполнением в
   домашнем каталоге.
 * **Удалённая сторона обязана иметь POSIX-оболочку** (``sh``, ``bash``,
-  ``dash``): команда передаётся одной строкой ``cd <каталог> && exec …``.
+  ``dash``): команда передаётся одной строкой
+  ``cd <каталог> || { echo <маркер> >&2 ; exit 1 ; } && exec …``. Отказ
+  перехода поднимает уникальный маркер в stderr, по которому бэкенд отличает
+  «каталога нет» от любого кода возврата удалённой команды.
   ``csh``/``fish`` и экзотические оболочки не поддерживаются.
 * ``ControlMaster``/мультиплексирование соединений вне этой версии: одно
   соединение на вызов, как и «спавн на вызов» у остальных бэкендов.
@@ -64,6 +67,7 @@ from prokop.backends.result import (
 
 __all__ = [
     "ALLOWED_SSH_OPTIONS",
+    "CD_MISSING_MARKER",
     "DEFAULT_TIMEOUT",
     "FORBIDDEN_SSH_OPTIONS",
     "KNOWN_OPTION_KEYS",
@@ -72,6 +76,7 @@ __all__ = [
     "SSHOptions",
     "build_remote_command",
     "build_ssh_argv",
+    "client_env",
     "validate_remote_workdir",
 ]
 
@@ -157,10 +162,38 @@ _CLI_ENV_KEYS = (
     "SSH_AGENT_PID",
 )
 
-#: Провал префикса ``cd``: каталога на удалённой стороне нет (воркспейс не
-#: синхронизирован). Отдельная формулировка важнее категории: это не сбой
-#: связи и не отказ в доступе, а расхождение машин.
-_CD_MISSING_RE = re.compile(r"(^|[\s:])cd\b", re.IGNORECASE)
+#: Маркер провала префикса ``cd``: каталога на удалённой стороне нет
+#: (воркспейс не синхронизирован). Его печатает сама удалённая оболочка в
+#: ветке ``||`` — поэтому отказ перехода распознаётся по маркеру при любом
+#: коде возврата, а не по коду ``255`` (``sh``/``bash``/``dash`` возвращают
+#: из ``cd`` код ``1``) и не по тексту ошибки оболочки, который зависит от
+#: оболочки и может совпасть со stderr самой команды.
+CD_MISSING_MARKER = "prokop:remote-workdir-missing"
+
+
+def client_env(ambient: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    """Окружение клиента ssh: белый список клиентских переменных + UTF-8-режим.
+
+    Полное окружение процесса не форвардится: в дочерний процесс клиента
+    попадают только ``PATH``, ``HOME``, agent и локаль (``_CLI_ENV_KEYS``) плюс
+    UTF-8-режим вывода пакета. Токены и ключи API из окружения машины не видят
+    даже клиента ssh. Тот же список использует проба ``doctor`` (``ssh -G``):
+    диагностика не должна быть мягче исполнения.
+    """
+    source: Mapping[str, str] = os.environ if ambient is None else ambient
+    resolved: dict[str, str] = {}
+    for wanted in _CLI_ENV_KEYS:
+        if wanted in source:
+            resolved[wanted] = source[wanted]
+            continue
+        if os.name == "nt":
+            # На Windows имена переменных регистронезависимы, а обычный словарь
+            # (например, после слияния с env команды) — нет.
+            for key in source:
+                if str(key).upper() == wanted.upper():
+                    resolved[wanted] = source[key]
+                    break
+    return child_env(resolved)
 
 #: Категории сбоя соединения по stderr клиента. Порядок важен: сначала
 #: узкие признаки (ключ, хост), потом общие (``permission denied``).
@@ -278,6 +311,33 @@ def validate_remote_workdir(value: str) -> str:
     return normalized
 
 
+def _bounded_int(value: Any, *, field: str, label: str, low: int, high: int) -> int:
+    """Целое в диапазоне ``low..high`` (``bool`` и дробное — ошибка, не округление).
+
+    Молчаливое приведение здесь опаснее отказа: ``22.5`` исполнилось бы на
+    порту ``22``, ``True`` — на порту ``1``, а ``"abc"`` ушло бы клиенту
+    строкой ``-o ConnectTimeout=abc`` и всплыло бы уже в stderr ssh.
+    """
+    if isinstance(value, bool) or (
+        isinstance(value, float) and not value.is_integer()
+    ):
+        raise InfrastructureError(
+            f"некорректный {label}: {value!r} (backends.ssh.{field})"
+        )
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise InfrastructureError(
+            f"некорректный {label}: {value!r} (backends.ssh.{field})"
+        ) from exc
+    if not low <= number <= high:
+        raise InfrastructureError(
+            f"{label} вне диапазона {low}..{high}: {number} "
+            f"(backends.ssh.{field})"
+        )
+    return number
+
+
 @dataclass(frozen=True)
 class SSHOptions:
     """Настройки удалённого бэкенда SSH.
@@ -320,18 +380,22 @@ class SSHOptions:
 
         # Дробный или булев порт — ошибка, а не молчаливое округление до
         # целого: `22.5` исполнялось бы на порту `22` без единого сообщения.
-        if isinstance(self.port, bool) or (
-            isinstance(self.port, float) and not self.port.is_integer()
-        ):
-            raise InfrastructureError(f"некорректный порт ssh: {self.port!r}")
-
-        try:
-            port = int(self.port)
-        except (TypeError, ValueError) as exc:
-            raise InfrastructureError(f"некорректный порт ssh: {self.port!r}") from exc
-        if not 1 <= port <= 65535:
-            raise InfrastructureError(f"порт ssh вне диапазона 1..65535: {port}")
-        object.__setattr__(self, "port", port)
+        object.__setattr__(
+            self,
+            "port",
+            _bounded_int(self.port, field="port", label="порт ssh", low=1, high=65535),
+        )
+        object.__setattr__(
+            self,
+            "connect_timeout",
+            _bounded_int(
+                self.connect_timeout,
+                field="connect_timeout",
+                label="connect_timeout ssh",
+                low=1,
+                high=60,
+            ),
+        )
 
         if self.user is not None:
             user = str(self.user).strip()
@@ -370,12 +434,36 @@ class SSHOptions:
             )
         object.__setattr__(self, "strict_host_key_checking", strict)
 
+        bin_message = (
+            "некорректный ssh_bin: ожидается строка команды или список непустых "
+            f"строк (backends.ssh.ssh_bin), получено {self.ssh_bin!r}"
+        )
         bin_parts = self.ssh_bin
         if isinstance(bin_parts, str):
-            bin_parts = tuple(shlex.split(bin_parts)) or ("ssh",)
-        bin_parts = tuple(str(part) for part in bin_parts)
-        if not bin_parts or not bin_parts[0]:
-            raise InfrastructureError("исполняемый файл ssh не задан")
+            try:
+                parts = shlex.split(bin_parts)
+            except ValueError as exc:
+                raise InfrastructureError(bin_message) from exc
+            if not parts:
+                raise InfrastructureError(
+                    "исполняемый файл ssh не задан (backends.ssh.ssh_bin)"
+                )
+            bin_parts = tuple(parts)
+        elif isinstance(bin_parts, (list, tuple)) and all(
+            isinstance(part, str) for part in bin_parts
+        ):
+            bin_parts = tuple(bin_parts)
+            if not bin_parts or not bin_parts[0].strip():
+                raise InfrastructureError(
+                    "исполняемый файл ssh не задан (backends.ssh.ssh_bin)"
+                )
+            if any(not part.strip() for part in bin_parts):
+                raise InfrastructureError(bin_message)
+        else:
+            # Число, словарь, bool и прочее: иначе получился бы сырой
+            # TypeError из недр разбора, а doctor ловит только
+            # InfrastructureError и падал бы кодом 2 вместо предупреждения.
+            raise InfrastructureError(bin_message)
         object.__setattr__(self, "ssh_bin", bin_parts)
 
         object.__setattr__(self, "remote_workdir", validate_remote_workdir(self.remote_workdir))
@@ -502,15 +590,21 @@ def _validate_config_section(options: "SSHOptions") -> None:
 
 
 def build_remote_command(remote_workdir: str, argv: Sequence[str]) -> str:
-    """Собрать строку удалённой команды: ``cd <каталог> && exec <argv…>``.
+    """Собрать строку удалённой команды: ``cd <каталог> || { … ; exit 1 ; } && exec <argv…>``.
 
     Удалённая сторона обязана иметь POSIX-оболочку (``sh``, ``bash``,
     ``dash``): именно она разбирает эту строку. Каждый элемент argv
     цитируется отдельно (``shlex.quote``), поэтому аргумент с пробелом,
     ``;``, кавычкой или ``$(…)`` остаётся ровно одним словом и не может
-    выполниться как часть оболочки. ``cd`` ставится первым, чтобы отказ
-    перехода был виден до запуска команды; ``exec`` заменяет оболочку
-    процессом команды — иначе сигнал и код возврата терялись бы в подоболочке.
+    выполниться как часть оболочки.
+
+    Префикс не просто делает ``cd``: при отсутствии каталога он печатает в
+    stderr уникальный маркер :data:`CD_MISSING_MARKER` и выходит с кодом ``1``.
+    По маркеру бэкенд отличает «каталога нет на сервере» от любого кода
+    возврата удалённой команды — код ``cd`` у ``sh``/``bash``/``dash`` равен
+    ``1``, а не ``255``, а текст ошибки оболочки зависит от оболочки и может
+    совпасть со stderr самой команды. ``exec`` заменяет оболочку процессом
+    команды — иначе сигнал и код возврата терялись бы в подоболочке.
     """
     workdir = validate_remote_workdir(remote_workdir)
     args = [str(item) for item in argv]
@@ -520,7 +614,10 @@ def build_remote_command(remote_workdir: str, argv: Sequence[str]) -> str:
         if "\x00" in item:
             raise InfrastructureError("аргумент команды не может содержать NUL")
     quoted = " ".join(shlex.quote(item) for item in args)
-    return f"cd {shlex.quote(workdir)} && exec {quoted}"
+    guard = (
+        f"|| {{ echo {shlex.quote(CD_MISSING_MARKER)} >&2 ; exit 1 ; }} && exec "
+    )
+    return f"cd {shlex.quote(workdir)} {guard}{quoted}"
 
 
 def build_ssh_argv(
@@ -593,6 +690,11 @@ class SSHBackend(TerminalBackend):
         # Без явных настроек (хотя бы host) бэкенд не создаётся: пустой хост —
         # ошибка конфигурации, а не повод исполнить команду локально.
         options = options or SSHOptions()
+        if timeout is None:
+            # `None` не должен превращаться в «ждать вечно»: у клиента ssh
+            # нет своего потолка на время команды, поэтому общий таймаут
+            # бэкенда действует всегда.
+            timeout = DEFAULT_TIMEOUT
         super().__init__(workdir=workspace, timeout=timeout)
         self.options = options
         self.workspace = Path(str(workspace) if workspace else str(Path.cwd())).resolve()
@@ -666,7 +768,8 @@ class SSHBackend(TerminalBackend):
         Один вызов — одно соединение. Код 0..254 принадлежит удалённой команде
         и возвращается как есть; ``255`` означает сбой самого клиента и
         классифицируется по stderr (или возвращается как результат, если
-        причина не распознана).
+        причина не распознана). Провал префикса ``cd`` распознаётся по
+        маркеру :data:`CD_MISSING_MARKER` при любом коде возврата.
         """
         self._reject_env(env)
         args = [str(item) for item in argv]
@@ -683,8 +786,8 @@ class SSHBackend(TerminalBackend):
         proc, out, err, timed_out = self._spawn(command, timeout=timeout)
         exit_code = -1 if timed_out else (proc.returncode or 0)
 
-        if not timed_out and exit_code == SSH_FAILURE:
-            self._raise_ssh_failure(remote_cwd, err)
+        if not timed_out:
+            self._raise_remote_failure(remote_cwd, exit_code, err)
 
         truncated, was_truncated = truncate_output(out, self.max_output_chars)
         dump_path: Optional[str] = None
@@ -764,26 +867,33 @@ class SSHBackend(TerminalBackend):
         локаль, а остальные переменные машины (токены, ключи API) к нему
         отношения не имеют и в дочерний процесс попадать не должны.
         """
-        ambient = {key: os.environ[key] for key in _CLI_ENV_KEYS if key in os.environ}
-        return child_env(ambient)
+        return client_env(os.environ)
 
-    def _raise_ssh_failure(self, remote_cwd: str, err: str) -> None:
-        """Превратить код 255 в инфраструктурную ошибку с категорией.
+    def _raise_remote_failure(
+        self, remote_cwd: str, exit_code: int, err: str
+    ) -> None:
+        """Отличить провал префикса ``cd`` и сбой клиента от кода команды.
 
-        Категория определяется по stderr клиента; если признак не распознан,
-        бэкенд не выдумывает причину, а возвращает обычный результат с кодом
-        255 — вызывающий код увидит ровно то, что сообщил ssh.
+        Провал ``cd`` распознаётся по маркеру :data:`CD_MISSING_MARKER` при
+        любом коде возврата: удалённая оболочка выходит из ветки ``||`` кодом
+        ``1``, а не ``255``, и текст её ошибки зависит от оболочки. Остальные
+        категории — только для кода ``255`` (сбой клиента); если признак не
+        распознан, бэкенд не выдумывает причину, а возвращает обычный
+        результат — вызывающий код увидит ровно то, что сообщил ssh.
         """
         text = (err or "").strip()
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         last = lines[-1] if lines else "причина не сообщена"
         lowered = text.lower()
 
-        if "no such file or directory" in lowered and _CD_MISSING_RE.search(lowered):
+        if CD_MISSING_MARKER in text:
             raise InfrastructureError(
                 f"удалённый рабочий каталог не найден: {remote_cwd} "
                 "(воркспейс не синхронизирован)"
             )
+
+        if exit_code != SSH_FAILURE:
+            return
 
         for category, patterns in _SSH_ERROR_PATTERNS:
             if any(pattern in lowered for pattern in patterns):

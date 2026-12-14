@@ -886,7 +886,7 @@ def _ssh_check(ctx: Context, config: Config) -> tuple[bool, str]:
     """
     from prokop.backends.config import backend_config_from_dict
     from prokop.backends.errors import InfrastructureError
-    from prokop.backends.ssh import SSHOptions
+    from prokop.backends.ssh import SSHOptions, client_env
 
     section = getattr(config, "backends", None) or {}
     if not isinstance(section, dict):
@@ -921,7 +921,11 @@ def _ssh_check(ctx: Context, config: Config) -> tuple[bool, str]:
             return False, f"предупреждение: каталог known_hosts не найден: {hosts_dir}"
 
     probe = [resolved, *options.ssh_bin[1:], "-G", options.host]
-    env = {**os.environ, **{str(k): str(v) for k, v in (ctx.env or {}).items()}}
+    # Окружение пробы — тот же белый список, что у бэкенда: диагностика не
+    # должна отдавать клиенту токены и ключи из окружения машины.
+    probe_env = client_env(
+        {**os.environ, **{str(k): str(v) for k, v in (ctx.env or {}).items()}}
+    )
     try:
         completed = subprocess.run(
             probe,
@@ -931,7 +935,7 @@ def _ssh_check(ctx: Context, config: Config) -> tuple[bool, str]:
             encoding="utf-8",
             errors="replace",
             timeout=SSH_PROBE_TIMEOUT,
-            env=env,
+            env=probe_env,
         )
     except subprocess.TimeoutExpired:
         return False, f"предупреждение: ssh не ответил за {SSH_PROBE_TIMEOUT:g} с"
