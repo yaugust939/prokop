@@ -58,14 +58,18 @@
 - [x] 5.4 Секция `gateway` в `prokop/config.py`: поле `gateway: dict`, `_parse_gateway` по образцу `_parse_backends`
 - [x] 5.5 Тесты `tests/test_gateway_config.py`: умолчания, round-trip, неизвестные ключи, токен из окружения, доступ, VK без сообщества
 
-## 6. T06 — CLI `gateway run|status` (M)
+## 6. T06 — CLI `gateway run|status` и экспорт пакета (M)
 
-- [ ] 6.1 Подкоманда `gateway` с операциями `run` и `status`, коды возврата `0`/`1`/`2`
-- [ ] 6.2 `status` без сети и без ключа модели, без значений токенов
-- [ ] 6.3 Тесты CLI
+- [x] 6.1 `cli/main.py`: подкоманда `gateway` с `run` (`--once`, `--drain-seconds`, `--json`) и `status` (`--json`), диспетчеризация рядом с `cron`/`graph`
+- [x] 6.2 `cli/commands.py`: `gateway_status` (состояние, платформы, курсоры, ожидающие, блокировка; без ключа модели и без сети) и `gateway_run` (`asyncio.run`, `run_turn` = обёртка над `run_turn_once` с историей из `AgentCache`, сборка через `gateway/config`), поле `Context.gateway_runtime_factory`
+- [x] 6.3 Коды возврата: `0` успех, `1` конфигурация/использование, `2` исполнение (включая занятую блокировку); секреты не печатаются
+- [x] 6.4 `gateway/__init__.py`: экспорт `AddressingPolicy`, `VkAdapter`, `GatewayState`, `GatewayRuntime`, `gateway_config_from_dict`, `build_adapters` без поломки прежних экспортов
+- [x] 6.5 Тесты: `tests/test_gateway_wiring.py`, `["gateway","status"]` в параметризации локальных команд `test_cli.py`
 
-## 7. T07 — версия, документация, приёмка волны (S)
+## 7. T07 — версия, документация, changelog (S)
 
-- [ ] 7.1 Версия `0.10.0` в метаданных пакета
-- [ ] 7.2 `CHANGELOG.md`, `README.md`, `docs/PARITY.md` по итогам волны
-- [ ] 7.3 Полный прогон тестов, `openspec validate --all --strict`, архив change
+- [x] 7.1 Версия `0.10.0` в `src/pyproject.toml` и `src/prokop/__init__.py`
+- [x] 7.2 `CHANGELOG.md`: раздел `[0.10.0]` и известные ограничения (медиа VK = `UNSUPPORTED`, демонизации нет, `allowed`/`allow_all` обязательны)
+- [x] 7.3 `README.md`, `docs/GUIDE.md`: `gateway run|status`, пример секции `gateway`, пример сервисной обёртки
+- [x] 7.4 `docs/PRODUCT_SPEC.md`: §7 (гейтвей больше не «только абстракция») и §8 (0.10); `docs/EVOLUTION.md`: §4 строка 10 и P2
+- [x] 7.5 Полный прогон тестов, `openspec validate --all --strict`, проверка гигиены путей
