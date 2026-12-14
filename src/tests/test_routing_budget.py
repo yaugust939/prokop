@@ -216,6 +216,46 @@ def test_snapshot_shape(tmp_path):
     assert snap["ledger_path"] == str(tmp_path / "usage" / "cost.json")
 
 
+def test_mark_downgrade_used_persists_marker_and_keeps_spent(tmp_path):
+    budget = CostBudget(home=tmp_path, today_fn=lambda: "2026-12-14")
+    budget.consume(1.0)
+    assert budget.downgrade_used is False
+    budget.mark_downgrade_used()
+    raw = _read_file(budget.ledger_path)
+    assert raw == {"date": "2026-12-14", "spent": 1.0, "downgrade_used": True}
+    assert read_ledger(budget.ledger_path) == {"date": "2026-12-14", "spent": 1.0}
+    assert budget.downgrade_used is True
+
+    fresh = CostBudget(home=tmp_path, today_fn=lambda: "2026-12-14")
+    assert fresh.downgrade_used is True
+    fresh.consume(0.5)
+    raw = _read_file(fresh.ledger_path)
+    assert raw == {"date": "2026-12-14", "spent": 1.5, "downgrade_used": True}
+
+    # Новая дата — отметка даунгрейда сбрасывается.
+    next_day = CostBudget(home=tmp_path, today_fn=lambda: "2026-12-15")
+    assert next_day.downgrade_used is False
+
+
+def test_ignore_ledger_preview_does_not_touch_file(tmp_path):
+    path = tmp_path / "usage" / "cost.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"date": "2026-12-14", "spent": 5.0}', encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+    budget = CostBudget(
+        session_limit=1.0,
+        daily_limit=1.0,
+        home=tmp_path,
+        today_fn=lambda: "2026-12-14",
+        ignore_ledger=True,
+    )
+    assert budget.exceeded() is None
+    assert budget.downgrade_used is False
+    budget.consume(1.0)
+    budget.mark_downgrade_used()
+    assert path.read_text(encoding="utf-8") == before
+
+
 def test_default_today_uses_timeutil(tmp_path):
     from prokop.timeutil import now
 

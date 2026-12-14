@@ -18,7 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, TextIO
 from uuid import uuid4
@@ -278,7 +278,8 @@ class TurnTarget:
     """Цель хода: профиль/ключ/модель и (при роутере) транспорт и маршрут."""
 
     profile: Any
-    api_key: str
+    #: Ключ модели не попадает в repr (секрет).
+    api_key: str = field(repr=False)
     model_name: str
     #: Готовый транспорт хода (``RoutedTransport`` при включённом роутере).
     transport: Any = None
@@ -286,6 +287,17 @@ class TurnTarget:
     route_info: Optional[dict[str, Any]] = None
     #: Сессия модельного роутера (``None`` — роутер выключен или явный выбор).
     routing: Any = None
+
+
+def _turn_request(config: Config, text: str) -> TaskRequest:
+    """Запрос хода для роутера: ``has_tools`` — есть ли инструменты у хода."""
+    has_tools = False
+    try:
+        _, schemas = build_turn_tools(config)
+        has_tools = bool(schemas)
+    except Exception as exc:  # noqa: BLE001 — классификация не отменяет ход
+        log.warning("Инструменты хода не собраны для классификации: %s", exc)
+    return TaskRequest(text=text, has_tools=has_tools)
 
 
 def _route_info(decision: Any) -> dict[str, Any]:
@@ -1318,12 +1330,15 @@ def models_route(
     if not router_config.enabled:
         # Предпросмотр маршрута полезен и до включения: секция уже настроена.
         router_config = replace(router_config, enabled=True)
+    # Предпросмотр не применяет реальный дневной ledger: лимиты — признак
+    # конфигурации (on_exhausted/no_price), файл не читается и не меняется.
     budget = CostBudget(
         session_limit=router_config.budget.session_limit,
         daily_limit=router_config.budget.daily_limit,
         on_exhausted=router_config.budget.on_exhausted,
         home=ctx.home,
         timezone=getattr(config, "timezone", None),
+        ignore_ledger=True,
     )
     router = Router(
         router_config,
@@ -1346,6 +1361,11 @@ def models_route(
     except BudgetExhaustedError as exc:
         raise CliError(str(exc), EXIT_RUNTIME) from exc
     data = decision.to_dict()
+    data["budget"] = {
+        "session_limit": router_config.budget.session_limit,
+        "daily_limit": router_config.budget.daily_limit,
+        "on_exhausted": router_config.budget.on_exhausted,
+    }
     chain_text = (
         " -> ".join(f"{item['model']}({item['provider']})" for item in data["chain"])
         or "—"
@@ -1355,7 +1375,8 @@ def models_route(
         f"модель: {data['model']}\n"
         f"провайдер: {data['provider']}\n"
         f"причина: {data['reason']}\n"
-        f"цепочка: {chain_text}"
+        f"цепочка: {chain_text}\n"
+        f"бюджет: {router_config.budget.on_exhausted}"
     )
     if data["skipped"]:
         text += "\nпропущены: " + ", ".join(
@@ -2018,7 +2039,7 @@ async def _turn_async(
         config,
         provider=provider,
         model=model,
-        request=TaskRequest(text=prompt),
+        request=_turn_request(config, prompt),
     )
     profile, api_key, model_name = target.profile, target.api_key, target.model_name
     gated = _gates_effective(config, gate)
@@ -2254,7 +2275,7 @@ async def run_turn_resume(
             config,
             provider=provider,
             model=model,
-            request=TaskRequest(text=last_user),
+            request=_turn_request(config, last_user),
         )
         profile, api_key, model_name = (
             target.profile,
@@ -2931,7 +2952,8 @@ async def _deliver_tree(
             and turn_target.route_info is not None
         ):
             turn_target = _target_from_routing(
-                turn_target.routing, TaskRequest(text=prompt)
+                turn_target.routing,
+                _turn_request(ctx.config_loader(ctx.home), prompt),
             )
         return await run_turn_once(
             ctx,
@@ -3042,7 +3064,7 @@ async def _chat_async(
                 and not (provider or model)
             ):
                 turn_target = _target_from_routing(
-                    target.routing, TaskRequest(text=text)
+                    target.routing, _turn_request(config, text)
                 )
             last_model = turn_target.model_name
             result = await run_turn_once(
@@ -3112,7 +3134,8 @@ async def _deliver_pending_turns(
             and turn_target.route_info is not None
         ):
             turn_target = _target_from_routing(
-                turn_target.routing, TaskRequest(text=prompt)
+                turn_target.routing,
+                _turn_request(ctx.config_loader(ctx.home), prompt),
             )
         return await run_turn_once(
             ctx,
@@ -3282,6 +3305,7 @@ def _gateway_run_turn(
     target: Optional[TurnTarget] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    config: Optional[Config] = None,
 ) -> Callable[[str, str], Any]:
     """Ход гейтвея: история сессии из кэша агентов, текст — байт-в-байт.
 
@@ -3292,6 +3316,7 @@ def _gateway_run_turn(
         target = TurnTarget(
             profile=profile, api_key=api_key or "", model_name=model_name or ""
         )
+    gateway_config = config if config is not None else ctx.config_loader(ctx.home)
 
     async def run_turn(session: str, text: str) -> Any:
         holder = cache.get(session)
@@ -3305,7 +3330,7 @@ def _gateway_run_turn(
             and not (provider or model)
         ):
             turn_target = _target_from_routing(
-                target.routing, TaskRequest(text=text)
+                target.routing, _turn_request(gateway_config, text)
             )
         result = await run_turn_once(
             ctx,
@@ -3360,6 +3385,7 @@ def _build_gateway_runtime(
             target.api_key,
             target.model_name,
             target=target,
+            config=config,
         ),
         state=GatewayState.load(_gateway_state_file(ctx)),
         # Пишем туда же, откуда читает `gateway status`.

@@ -85,9 +85,11 @@ def make_session(
     log: list[str] = []
     seen: list[TransportConfig] = []
     factory_calls: list[tuple[str, object]] = []
+    timeouts: list[object] = []
 
-    def factory(profile, api_key=None):
+    def factory(profile, api_key=None, timeout=None, **kwargs):
         factory_calls.append((profile.name, api_key))
+        timeouts.append(timeout)
         return ScriptedTransport(outcomes, log, seen)
 
     session = build_routing_session(
@@ -99,6 +101,7 @@ def make_session(
         config_tz="UTC",
     )
     assert session is not None
+    session._test_timeouts = timeouts  # type: ignore[attr-defined]
     return session, log, seen, factory_calls
 
 
@@ -401,6 +404,43 @@ def test_spec_params_applied_when_not_set_in_call_config(tmp_path):
     asyncio.run(transport.call(explicit))
     assert seen[1].max_tokens == 999
     assert seen[1].temperature == 1.0
+
+
+def test_transport_factory_receives_timeout_180(tmp_path):
+    session, log, _, _ = make_session(
+        tmp_path,
+        models={"primary-model": _spec()},
+        routes={"text": ["primary-model"]},
+        outcomes={"primary-model": [ModelResponse(content="ок")]},
+    )
+    assert session.transport_timeout == 180.0
+    decision = session.decide(TaskRequest("привет"))
+    transport = RoutedTransport(decision, session=session)
+    asyncio.run(transport.call(call_cfg(decision.model)))
+    assert session._test_timeouts == [180.0]  # type: ignore[attr-defined]
+    assert log == ["primary-model"]
+
+
+def test_usage_snapshot_unknown_cost_for_failed_only_calls(tmp_path):
+    session, log, _, _ = make_session(
+        tmp_path,
+        models={"primary-model": {"provider": "deepseek"}},
+        routes={"text": ["primary-model"]},
+        outcomes={"primary-model": [RuntimeError("429 rate limit")]},
+    )
+    decision = session.decide(TaskRequest("привет"))
+    transport = RoutedTransport(decision, session=session)
+    with pytest.raises(RuntimeError):
+        asyncio.run(transport.call(call_cfg(decision.model)))
+    usage = transport.usage_snapshot()
+    assert usage["calls"] == 1
+    assert usage["cost"] is None
+    assert usage["cost_known"] is False
+    entry = usage["models"]["primary-model"]
+    assert entry["calls"] == 1
+    assert entry["cost"] is None
+    assert entry["cost_known"] is False
+    assert log == ["primary-model"]
 
 
 def test_session_build_transport_and_close(tmp_path):

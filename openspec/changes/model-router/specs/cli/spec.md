@@ -4,7 +4,7 @@
 
 ### Requirement: Подкоманды `models`
 
-CLI SHALL предоставлять `prokop models list [--json]` (каталог моделей из секции `router`) и `prokop models route <промпт> [--tools] [--vision] [--subagent] [--tokens N] [--json]` (решение роутера: `task_kind`, `model`, `provider`, `reason`, `chain`). Обе команды MUST работать без сети и без ключей модели (`require_keys=False`). При ошибке конфигурации (неизвестная модель в `routes`, неверная форма секции) MUST возвращаться код 1 и сообщение `ошибка конфигурации` с именем проблемного поля.
+CLI SHALL предоставлять `prokop models list [--json]` (каталог моделей из секции `router`) и `prokop models route <промпт> [--tools] [--vision] [--subagent] [--tokens N] [--json]` (решение роутера: `task_kind`, `model`, `provider`, `reason`, `chain`). Обе команды MUST работать без сети и без ключей модели (`require_keys=False`). `models route` MUST быть предпросмотром: реальный дневной ledger (`CostBudget`) MUST NOT применяться (не читаться для отказа и не изменяться), бюджет показывается признаком (`budget.on_exhausted`, лимиты) и не приводит к коду 2. При ошибке конфигурации (неизвестная модель в `routes`, неверная форма секции) MUST возвращаться код 1 и сообщение `ошибка конфигурации` с именем проблемного поля.
 
 #### Scenario: Маршрут для кода
 - **WHEN** выполнено `prokop models route "напиши функцию на python" --json`
@@ -21,6 +21,10 @@ CLI SHALL предоставлять `prokop models list [--json]` (катало
 #### Scenario: Неизвестная модель в конфиге
 - **WHEN** `routes.text` ссылается на `ghost`, отсутствующую в `models`
 - **THEN** код возврата 1, stderr содержит `ошибка конфигурации` и `ghost`
+
+#### Scenario: Предпросмотр не тратит бюджет
+- **WHEN** дневной ledger уже исчерпан и выполнено `prokop models route "привет" --json`
+- **THEN** код возврата 0, выводится решение роутера и признак бюджета (`on_exhausted`), файл ledger не изменяется
 
 ### Requirement: Подкоманда `usage`
 

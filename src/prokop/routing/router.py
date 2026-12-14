@@ -84,6 +84,10 @@ class ModelDecision:
     chain: tuple[ModelRef, ...] = ()
     priced: bool = False
     skipped: list[dict[str, str]] = field(default_factory=list)
+    #: Решение получено даунгрейдом по исчерпанному бюджету (``budget:downgrade``):
+    #: транспорт разрешает один вызов на этой (самой дешёвой) модели, а
+    #: следующий при том же исчерпании — отказывает.
+    budget_downgraded: bool = False
 
     def refs(self) -> tuple[ModelRef, ...]:
         """Все кандидаты в порядке попыток: выбранная модель + ``chain``."""
@@ -287,8 +291,12 @@ class Router:
 
         # Бюджет: отказ до модели или даунгрейд на самую дешёвую допустимую.
         budget = self.budget
+        budget_downgraded = False
         if budget is not None and budget.exceeded() is not None:
             if budget.on_exhausted == "downgrade":
+                if budget.downgrade_used:
+                    # Разрешённый даунгрейд-вызов уже был — повторный отказ.
+                    budget.check()
                 priced = [item for item in accepted if item["price"] is not None]
                 if not priced:
                     budget.check()  # raises BudgetExhaustedError
@@ -296,6 +304,7 @@ class Router:
                 if cheapest["total"] < selected["total"]:
                     selected = cheapest
                     reason = "budget:downgrade"
+                    budget_downgraded = True
                 else:
                     budget.check()  # уже самая дешёвая — отказ
             else:
@@ -321,6 +330,7 @@ class Router:
             chain=remaining,
             priced=selected["price"] is not None,
             skipped=[dict(item) for item in skipped],
+            budget_downgraded=budget_downgraded,
         )
 
 
@@ -328,19 +338,21 @@ class Router:
 class RoutingSession:
     """Собранная сессия роутера: конфиг, реестр, окружение, бюджет, транспорт.
 
-    Фабрика транспорта вызывается как ``factory(profile, api_key=...)`` (как
-    ``ChatCompletionsTransport`` и фабрика субагентов).
+    Фабрика транспорта вызывается как ``factory(profile, api_key=...,
+    timeout=...)`` (таймаут по умолчанию 180.0 — как у штатного пути хода).
     """
 
     config: RouterConfig
     registry: ProviderRegistry
-    env: Mapping[str, str]
+    #: Окружение только читается; в repr не попадает (там могут быть ключи).
+    env: Mapping[str, str] = field(repr=False)
     home: Path
     budget: CostBudget
     transport_factory: Callable[..., Any]
     router: Router
     api_key_env: Optional[str] = None
     config_tz: Optional[str] = None
+    transport_timeout: float = 180.0
 
     @property
     def router_config(self) -> RouterConfig:
@@ -369,6 +381,7 @@ def build_routing_session(
     api_key_env: Optional[str] = None,
     transport_factory: Callable[..., Any] = ChatCompletionsTransport,
     config_tz: Optional[str] = None,
+    transport_timeout: float = 180.0,
 ) -> Optional[RoutingSession]:
     """Собрать :class:`RoutingSession` из конфигурации профиля.
 
@@ -417,4 +430,5 @@ def build_routing_session(
         router=router,
         api_key_env=resolved_key_env,
         config_tz=resolved_tz,
+        transport_timeout=float(transport_timeout),
     )

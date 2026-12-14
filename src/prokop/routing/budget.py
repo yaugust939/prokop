@@ -70,6 +70,19 @@ def read_ledger(path: Union[str, Path]) -> dict[str, object]:
     return {"date": today, "spent": spent}
 
 
+def _read_downgrade_flag(path: Path, date: str) -> bool:
+    """Отметка «даунгрейд по бюджету уже использован» за дату из ledger."""
+    if not path.exists():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return str(data.get("date")) == date and bool(data.get("downgrade_used"))
+
+
 def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
     """Атомарная запись JSON: временный файл рядом + ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +133,9 @@ class CostBudget:
         timezone: часовой пояс профиля для определения даты (как ``config.timezone``).
         today_fn: инъекция текущей даты (строка ``YYYY-MM-DD`` или ``date``)
             для тестов; по умолчанию дата по ``timeutil.now(timezone)``.
+        ignore_ledger: не читать и не писать дневной ledger (предпросмотр
+            ``models route``): лимиты остаются признаком конфигурации, но не
+            применяются к реальному расходу и файл не меняется.
     """
 
     def __init__(
@@ -131,6 +147,7 @@ class CostBudget:
         home: Optional[Union[str, Path]] = None,
         timezone: Optional[str] = None,
         today_fn: Optional[Callable[[], object]] = None,
+        ignore_ledger: bool = False,
     ) -> None:
         if on_exhausted not in ON_EXHAUSTED_MODES:
             raise ValueError(
@@ -143,7 +160,9 @@ class CostBudget:
         self._home = Path(home) if home is not None else None
         self.timezone = timezone
         self._today_fn = today_fn
+        self.ignore_ledger = bool(ignore_ledger)
         self._session_spent = 0.0
+        self._downgrade_used_date: Optional[str] = None
         self._thread_lock = threading.RLock()
 
     # --- пути и дата ------------------------------------------------------
@@ -175,10 +194,47 @@ class CostBudget:
 
     def _daily_spent_locked(self, date: str) -> float:
         """Дневной расход из ledger (вызывать под блокировкой)."""
+        if self.ignore_ledger:
+            return 0.0
         state = read_ledger(self.ledger_path)
         if state.get("date") != date:
             return 0.0
         return float(state.get("spent", 0.0))
+
+    @property
+    def downgrade_used(self) -> bool:
+        """Использован ли уже разрешённый даунгрейд-вызов за текущие сутки.
+
+        Отметка живёт в памяти сессии и в дневном ledger (поле
+        ``downgrade_used``), чтобы следующий CLI-ход/процесс отказал, а не
+        получал бесконечный дешёвый вызов при исчерпанном лимите.
+        """
+        if self.ignore_ledger:
+            return False
+        with self._thread_lock:
+            today = self.today()
+            if self._downgrade_used_date == today:
+                return True
+            return _read_downgrade_flag(self.ledger_path, today)
+
+    def mark_downgrade_used(self) -> None:
+        """Отметить израсходованный разрешённый даунгрейд-вызов (память+ledger)."""
+        with self._thread_lock:
+            today = self.today()
+            self._downgrade_used_date = today
+            if self.ignore_ledger:
+                return
+            lock_path = _cost_lock_path(self.home)
+            with FileLock(lock_path):
+                current = self._daily_spent_locked(today)
+                _atomic_write_json(
+                    self.ledger_path,
+                    {
+                        "date": today,
+                        "spent": round(current, 10),
+                        "downgrade_used": True,
+                    },
+                )
 
     def daily_spent(self) -> float:
         """Дневной расход за текущую дату (без изменения файла)."""
@@ -247,14 +303,20 @@ class CostBudget:
             return 0.0
         with self._thread_lock:
             today = self.today()
-            lock_path = _cost_lock_path(self.home)
-            with FileLock(lock_path):
-                current = self._daily_spent_locked(today)
-                updated = current + amount
-                _atomic_write_json(
-                    self.ledger_path,
-                    {"date": today, "spent": round(updated, 10)},
-                )
+            if not self.ignore_ledger:
+                lock_path = _cost_lock_path(self.home)
+                with FileLock(lock_path):
+                    current = self._daily_spent_locked(today)
+                    updated = current + amount
+                    payload: dict[str, object] = {
+                        "date": today,
+                        "spent": round(updated, 10),
+                    }
+                    if self._downgrade_used_date == today or _read_downgrade_flag(
+                        self.ledger_path, today
+                    ):
+                        payload["downgrade_used"] = True
+                    _atomic_write_json(self.ledger_path, payload)
             self._session_spent += amount
             return amount
 

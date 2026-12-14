@@ -77,7 +77,7 @@ def make_session(tmp_path, outcomes, log, seen):
     }
     config = Config.from_dict({"router": section})
 
-    def factory(profile, api_key=None):
+    def factory(profile, api_key=None, timeout=None, **kwargs):
         return ScriptedTransport(outcomes, log, seen)
 
     session = build_routing_session(

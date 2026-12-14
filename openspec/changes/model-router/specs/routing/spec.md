@@ -106,7 +106,7 @@
 
 ### Requirement: Бюджет сессии и дня
 
-Система SHALL ограничивать расход `router.budget.session_limit` (память сессии/процесса) и `daily_limit` (дневной ledger `<home>/usage/cost.json`, формат `{"date": "YYYY-MM-DD", "spent": float}`, атомарная запись temp + `os.replace`, под `prokop.lockfile.FileLock`, день по `prokop.timeutil.now(config.timezone).date()`). Списываться MUST только известная цена. Перед вызовом модели при исчерпанном лимите: политика `refuse` MUST выбрасывать `BudgetExhaustedError` без вызова транспорта (ход `failed=True`, код CLI 2); политика `downgrade` MUST переключать на самую дешёвую по `(input_per_1k+output_per_1k, имя)` допустимую модель маршрута (модель без цены не кандидат), а при отсутствии более дешёвой — выбрасывать `BudgetExhaustedError`. После отказа ledger MUST NOT расти. Переход дня MUST сбрасывать суточный счётчик.
+Система SHALL ограничивать расход `router.budget.session_limit` (память сессии/процесса) и `daily_limit` (дневной ledger `<home>/usage/cost.json`, формат `{"date": "YYYY-MM-DD", "spent": float}`, при использованном даунгрейде дополнительно `"downgrade_used": true`; атомарная запись temp + `os.replace`, под `prokop.lockfile.FileLock`, день по `prokop.timeutil.now(config.timezone).date()`). Списываться MUST только известная цена. Перед вызовом модели при исчерпанном лимите: политика `refuse` MUST выбрасывать `BudgetExhaustedError` без вызова транспорта (ход `failed=True`, код CLI 2); политика `downgrade` MUST переключать на самую дешёвую по `(input_per_1k+output_per_1k, имя)` допустимую модель маршрута (модель без цены не кандидат), разрешать **один** вызов на ней (включая случай, когда решение роутера уже даунгрейднуто между ходами CLI/чата) и отказывать при повторном/следующем вызове при том же исчерпании; дороже cheapest под даунгрейдом не вызывается; если дешевле текущей нет — `BudgetExhaustedError`. После отказа ledger MUST NOT расти. Переход дня MUST сбрасывать суточный счётчик и отметку даунгрейда.
 
 #### Scenario: Отказ при исчерпании
 - **WHEN** расход достиг лимита сессии или дня и `on_exhausted: refuse`
@@ -114,7 +114,7 @@
 
 #### Scenario: Даунгрейд на дешёвую модель
 - **WHEN** лимит исчерпан и `on_exhausted: downgrade`
-- **THEN** выбирается самая дешёвая допустимая модель маршрута; если дешевле текущей нет — `BudgetExhaustedError`
+- **THEN** выбирается самая дешёвая допустимая модель маршрута и выполняется один разрешённый вызов на ней (ход CLI/чата между ходами не вырождается в отказ); повторный вызов при том же исчерпании — `BudgetExhaustedError`; если дешевле текущей нет — `BudgetExhaustedError`
 
 #### Scenario: Переход дня
 - **WHEN** наступила новая дата по часовому поясу профиля

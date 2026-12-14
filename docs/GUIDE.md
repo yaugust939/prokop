@@ -158,7 +158,11 @@ router:
 - классификатор локальный (без сети/LLM/эмбеддингов): `TaskRequest(text,
   has_tools, has_vision, is_subagent, context_chars)`;
   `estimate_tokens(chars) = max(1, chars // 3)`; приоритет `vision >
-  long_context > subagent > tools > code > text`, маркеры кода RU/EN;
+  long_context > subagent > tools > code > text`, маркеры кода RU/EN. В
+  реальном ходе `has_tools` выставляется по наличию схем инструментов
+  (`bool(schemas)`): ход с инструментами классифицируется как `tools`
+  (приоритет `tools` выше `code`/`text`), без инструментов — `code`/`text`;
+  у субагента `is_subagent=True` (приоритет выше `tools`);
 - выбор: `routes[kind]`, иначе `routes.text` (`route:default-text:<kind>#N`);
   кандидат отбрасывается с причиной `no_key:<provider>`,
   `unsupported_api:<mode>`, `no_vision`, `no_context_length`,
@@ -173,11 +177,15 @@ router:
   1000` в единицах тарифа профиля; нет пары цен — `cost: null`/`cost_known:
   false`, не `0`; списывается только известная цена;
 - бюджет: `session_limit` (память сессии) и `daily_limit` (ledger
-  `<home>/usage/cost.json`: `{"date": "YYYY-MM-DD", "spent": float}`, атомарная
+  `<home>/usage/cost.json`: `{"date": "YYYY-MM-DD", "spent": float}`, при
+  использованном даунгрейде добавляется `"downgrade_used": true`; атомарная
   запись под `FileLock`, дата по часовому поясу профиля). При исчерпании до
   вызова модели: `refuse` — `BudgetExhaustedError`/код 2 и текст «бюджет
   исчерпан» (транспорт не вызывается), `downgrade` — самая дешёвая допустимая
-  модель маршрута (без цены не кандидат), иначе отказ;
+  модель маршрута (без цены не кандидат) и **один** разрешённый вызов на ней
+  (включая переход между ходами CLI/чата), затем при том же исчерпании отказ;
+  дороже cheapest под даунгрейдом не вызывается; `models route` — предпросмотр
+  без применения ledger и без списаний;
 - субагенты: без явного `child_model`/`verify_model` ребёнок идёт по маршруту
   `subagent`; явная модель важнее роутера;
 - при включённом роутере `turn --json` добавляет `usage.cost`,

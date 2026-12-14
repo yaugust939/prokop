@@ -195,14 +195,25 @@ class SessionRuntime:
             # Модельный роутер: ребёнок без явной модели идёт по маршруту
             # ``subagent``; провайдер решения — для транспорта и хвоста промпта.
             from prokop.routing.classifier import TaskRequest
+            from prokop.routing.router import RoutingError
 
             decision = self.routing.decide(
-                TaskRequest(text=spec.goal or "", is_subagent=True)
+                TaskRequest(
+                    text=spec.goal or "",
+                    has_tools=bool(
+                        self._parent_tools and getattr(spec, "allow_tools", True)
+                    ),
+                    is_subagent=True,
+                )
             )
             getter = getattr(getattr(self.routing, "registry", None), "get", None)
             resolved = getter(decision.provider) if getter is not None else None
-            if resolved is not None:
-                child_profile = resolved
+            if resolved is None:
+                raise RoutingError(
+                    f"провайдер {decision.provider!r} модели {decision.model!r} "
+                    "не найден в реестре"
+                )
+            child_profile = resolved
             child_model = decision.model
             inner_transport: Any = self.routing.build_transport(decision)
         else:

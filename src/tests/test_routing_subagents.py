@@ -74,7 +74,7 @@ def make_session(tmp_path, *, subagent_route=("sub-model",), extra_models=None, 
     )
     log = log if log is not None else []
 
-    def factory(profile, api_key=None):
+    def factory(profile, api_key=None, timeout=None, **kwargs):
         transport = ScriptedTransport(profile)
         transport.calls = log  # общий журнал моделей для проверок
         return transport
@@ -175,7 +175,7 @@ def test_runtime_routes_child_by_subagent_route(tmp_path):
     config, session, log = make_session(tmp_path)
     runtime_factory_calls: list[str] = []
 
-    def runtime_factory(profile, api_key=None):
+    def runtime_factory(profile, api_key=None, timeout=None, **kwargs):
         runtime_factory_calls.append(profile.name)
         return ScriptedTransport(profile)
 
@@ -211,7 +211,7 @@ def test_runtime_child_model_beats_router(tmp_path):
     config.subagents.child_model = "explicit-child"
     runtime_calls: list[str] = []
 
-    def runtime_factory(profile, api_key=None):
+    def runtime_factory(profile, api_key=None, timeout=None, **kwargs):
         transport = ScriptedTransport(profile, content="явная модель")
         original_call = transport.call
 
@@ -244,11 +244,64 @@ def test_runtime_child_model_beats_router(tmp_path):
     assert log == [], "маршрут subagent не должен использоваться при child_model"
 
 
+def test_child_provider_consistent_with_decision(tmp_path):
+    _, session, _ = make_session(tmp_path)
+    spec = ChildSpec(goal="сделай", config=SubagentsConfig())
+    turn = build_child_turn(
+        spec,
+        profile=PARENT_PROFILE,
+        parent_model="parent-model",
+        routing=session,
+    )
+    # Провайдер не родительский: и turn.provider, и хвост — из решения.
+    expected_tail = build_tail_part(
+        model="sub-model", provider="deepseek", platform="subagent"
+    )
+    fake_tail = build_tail_part(
+        model="sub-model", provider="fake", platform="subagent"
+    )
+    assert turn.provider == "deepseek"
+    assert turn.system_prompt_state.tail_hash == prompt_hash(expected_tail)
+    assert turn.system_prompt_state.tail_hash != prompt_hash(fake_tail)
+
+
+def test_child_missing_provider_raises_explicit_error():
+    from prokop.routing.router import (
+        ModelDecision,
+        RoutingError,
+    )
+
+    class StubRouting:
+        def __init__(self) -> None:
+            self.registry = ProviderRegistry()  # пустой реестр
+
+        def decide(self, request):
+            return ModelDecision(
+                task_kind="subagent",
+                model="m",
+                provider="ghost-provider",
+                reason="route:subagent#0",
+            )
+
+        def build_transport(self, decision):
+            raise AssertionError("транспорт не должен строиться")
+
+    spec = ChildSpec(goal="сделай", config=SubagentsConfig())
+    with pytest.raises(RoutingError) as exc:
+        build_child_turn(
+            spec,
+            profile=PARENT_PROFILE,
+            parent_model="parent-model",
+            routing=StubRouting(),
+        )
+    assert "ghost-provider" in str(exc.value)
+
+
 def test_runtime_without_routing_keeps_parent_model(tmp_path):
     config, session, log = make_session(tmp_path)
     called_models: list[str] = []
 
-    def runtime_factory(profile, api_key=None):
+    def runtime_factory(profile, api_key=None, timeout=None, **kwargs):
         transport = ScriptedTransport(profile, content="без роутера")
         original_call = transport.call
 

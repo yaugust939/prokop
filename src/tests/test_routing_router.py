@@ -401,6 +401,46 @@ def test_build_routing_session_invalid_section_raises_config_error(tmp_path):
         build_routing_session(config, reg, ENV, tmp_path)
 
 
+def test_routing_session_repr_hides_env_secrets(tmp_path):
+    reg = make_registry()
+    config = Config.from_dict(
+        {
+            "router": {
+                "enabled": True,
+                "models": {"m": model_spec()},
+                "routes": {"text": ["m"]},
+            }
+        }
+    )
+    secret = "super-secret-key-value"
+    session = build_routing_session(
+        config, reg, {"DEEPSEEK_API_KEY": secret}, tmp_path
+    )
+    assert session is not None
+    assert secret not in repr(session)
+    assert secret not in str(session)
+
+
+def test_downgrade_decision_marks_flag_and_second_decide_refuses(tmp_path):
+    budget = _exhausted_budget(tmp_path, mode="downgrade")
+    router, _ = make_router(
+        {
+            "expensive": model_spec(input_per_1k=1.0, output_per_1k=2.0),
+            "cheap": model_spec(input_per_1k=0.5, output_per_1k=1.0),
+        },
+        {"text": ["expensive", "cheap"]},
+        budget=budget,
+    )
+    decision = router.decide(TaskRequest("привет"))
+    assert decision.model == "cheap"
+    assert decision.budget_downgraded is True
+    assert decision.to_dict().get("reason") == "budget:downgrade"
+
+    budget.mark_downgrade_used()
+    with pytest.raises(BudgetExhaustedError):
+        router.decide(TaskRequest("привет"))
+
+
 def test_decision_is_deterministic():
     router, _ = make_router(
         {

@@ -40,6 +40,24 @@ from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 from prokop.transport.http_transport import ChatCompletionsTransport
 
 
+def _cost_view(
+    priced_success: int, unpriced_success: int, cost_sum: float, calls: int
+) -> tuple[Optional[float], bool]:
+    """Стоимость и признак известности для снимка ``usage``.
+
+    Нет успешных вызовов (только ошибки) или цена неизвестна — ``None`` /
+    ``False``, а не ``0.0``/``True``: ноль означал бы подтверждённую
+    бесплатность.
+    """
+    if calls == 0:
+        return 0.0, True
+    if priced_success + unpriced_success == 0:
+        return None, False
+    if priced_success == 0 and unpriced_success > 0:
+        return None, False
+    return cost_sum, unpriced_success == 0
+
+
 class RoutedTransport(ModelTransport):
     """Транспорт с fallback-цепочкой, ценой вызова и снимком ``usage``."""
 
@@ -54,6 +72,7 @@ class RoutedTransport(ModelTransport):
         env: Optional[Mapping[str, str]] = None,
         api_key_env: Optional[str] = None,
         transport_factory: Optional[Callable[..., Any]] = None,
+        transport_timeout: Optional[float] = None,
     ) -> None:
         if session is not None:
             config = config if config is not None else session.config
@@ -64,6 +83,8 @@ class RoutedTransport(ModelTransport):
                 api_key_env if api_key_env is not None else session.api_key_env
             )
             transport_factory = transport_factory or session.transport_factory
+            if transport_timeout is None:
+                transport_timeout = session.transport_timeout
         if config is None or registry is None:
             raise ValueError(
                 "RoutedTransport требует session или config + registry"
@@ -78,6 +99,10 @@ class RoutedTransport(ModelTransport):
         self.env: Mapping[str, str] = os.environ if env is None else env
         self.api_key_env = api_key_env
         self._transport_factory = transport_factory
+        #: Таймаут вызова модели — как у штатного пути хода (180 с).
+        self.transport_timeout = (
+            180.0 if transport_timeout is None else float(transport_timeout)
+        )
 
         self._candidates: tuple[ModelRef, ...] = decision.refs()
         if not self._candidates:
@@ -89,6 +114,10 @@ class RoutedTransport(ModelTransport):
         # Кеш транспортов по имени провайдера (ленивая сборка).
         self._transports: dict[str, Any] = {}
         self._factory_calls = 0
+        #: Одноразовый даунгрейд-вызов при исчерпанном бюджете.
+        self._downgrade_used = False
+        self._budget_downgrade_active = False
+        self._downgrade_cap_total: Optional[float] = None
 
         # Счётчики usage.
         self._tokens_in = 0
@@ -137,7 +166,9 @@ class RoutedTransport(ModelTransport):
         if cached is not None:
             return cached
         api_key = resolve_api_key(profile, self.env, self.api_key_env)
-        transport = self._transport_factory(profile, api_key=api_key)
+        transport = self._transport_factory(
+            profile, api_key=api_key, timeout=self.transport_timeout
+        )
         self._transports[profile.name] = transport
         self._factory_calls += 1
         return transport
@@ -152,7 +183,14 @@ class RoutedTransport(ModelTransport):
         return float(price.input_per_1k) + float(price.output_per_1k)
 
     def _enforce_budget(self) -> None:
-        """Проверить бюджет до вызова; ``refuse``/``downgrade`` по политике."""
+        """Проверить бюджет до вызова; ``refuse``/``downgrade`` по политике.
+
+        При ``downgrade`` разрешается **один** вызов на самой дешёвой модели
+        маршрута: либо транспорт сам переключается на неё (within-turn), либо
+        решение роутера уже даунгрейднуто (``decision.budget_downgraded``).
+        Повторный вызов при том же исчерпании — отказ; дороже cheapest под
+        даунгрейдом не вызывается.
+        """
         budget = self.budget
         if budget is None:
             return
@@ -160,6 +198,8 @@ class RoutedTransport(ModelTransport):
             return
         if budget.on_exhausted != "downgrade":
             budget.check()  # raises BudgetExhaustedError (refuse)
+        if self._downgrade_used or budget.downgrade_used:
+            budget.check()  # разрешённый даунгрейд-вызов уже был — отказ
         # downgrade: самая дешёвая по (input+output, имя) среди оставшихся.
         eligible: list[tuple[float, str, int]] = []
         for idx in range(self._index, len(self._candidates)):
@@ -171,11 +211,23 @@ class RoutedTransport(ModelTransport):
             budget.check()  # нет моделей с ценой — отказ
         cheapest_total, _, cheapest_idx = min(eligible)
         current_total = self._total_price(self._candidates[self._index])
-        if current_total is None or cheapest_total < current_total:
-            self._index = cheapest_idx
-            self._refresh_profile()
-        else:
-            budget.check()  # дешевле нет / уже самая дешёвая — отказ
+        already_cheapest = (
+            current_total is not None and current_total <= cheapest_total
+        )
+        if already_cheapest:
+            if not self.decision.budget_downgraded:
+                budget.check()  # дешевле нет / уже самая дешёвая — отказ
+            self._downgrade_used = True
+            self._budget_downgrade_active = True
+            self._downgrade_cap_total = cheapest_total
+            budget.mark_downgrade_used()
+            return
+        self._index = cheapest_idx
+        self._refresh_profile()
+        self._downgrade_used = True
+        self._budget_downgrade_active = True
+        self._downgrade_cap_total = cheapest_total
+        budget.mark_downgrade_used()
 
     # --- вызов -------------------------------------------------------------
 
@@ -213,6 +265,15 @@ class RoutedTransport(ModelTransport):
                 can_fallback = error.kind.value in self.config.fallback_on
                 if can_fallback and self._index + 1 < len(self._candidates):
                     next_ref = self._candidates[self._index + 1]
+                    if self._budget_downgrade_active:
+                        next_total = self._total_price(next_ref)
+                        if (
+                            next_total is None
+                            or self._downgrade_cap_total is None
+                            or next_total > self._downgrade_cap_total
+                        ):
+                            # Под исчерпанным бюджетом дороже cheapest нельзя.
+                            raise
                     self._fallbacks.append(
                         {
                             "from": ref.model,
@@ -264,19 +325,21 @@ class RoutedTransport(ModelTransport):
 
     def usage_snapshot(self) -> dict[str, Any]:
         """Снимок расхода по моделям, fallback'ам и стоимости."""
-        cost_known = self._unpriced_success == 0
-        if self._priced_success == 0 and self._unpriced_success > 0:
-            cost: Optional[float] = None
-        else:
-            cost = self._cost_sum
+        cost, cost_known = _cost_view(
+            self._priced_success,
+            self._unpriced_success,
+            self._cost_sum,
+            self._calls,
+        )
 
         models: dict[str, dict[str, Any]] = {}
         for name, entry in self._models.items():
-            model_known = entry["_unpriced_success"] == 0
-            if entry["_priced_success"] == 0 and entry["_unpriced_success"] > 0:
-                model_cost: Optional[float] = None
-            else:
-                model_cost = entry["_cost_sum"]
+            model_cost, model_known = _cost_view(
+                entry["_priced_success"],
+                entry["_unpriced_success"],
+                entry["_cost_sum"],
+                entry["calls"],
+            )
             models[name] = {
                 "provider": entry["provider"],
                 "calls": entry["calls"],

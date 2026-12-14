@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -10,11 +11,15 @@ from typing import Any, Optional
 import pytest
 
 from prokop.cli import commands
-from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, Context
+from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context
 from prokop.cli.main import EXIT_OK, main
 from prokop.config import Config
 from prokop.loop.turn import AgentTurn
-from prokop.routing.budget import cost_ledger_path, read_ledger
+from prokop.routing.budget import (
+    BudgetExhaustedError,
+    cost_ledger_path,
+    read_ledger,
+)
 from prokop.routing.classifier import TaskRequest
 from prokop.routing.routed_transport import RoutedTransport
 from prokop.runs.store import RunStore
@@ -99,10 +104,12 @@ def make_config(
     use_router: bool = True,
     subagents: Optional[dict[str, Any]] = None,
     gates: Optional[dict[str, Any]] = None,
+    toolsets: Optional[dict[str, Any]] = None,
 ) -> Config:
     data: dict[str, Any] = {
         "model": {"provider": "deepseek", "model": "deepseek-chat"},
         "timezone": "UTC",
+        "toolsets": toolsets if toolsets is not None else {"enabled": ["safe"]},
     }
     if use_router:
         data["router"] = router if router is not None else router_section()
@@ -149,9 +156,11 @@ def make_ctx(
 ) -> tuple[Context, list[str], list[str]]:
     log: list[str] = []
     factory_calls: list[str] = []
+    timeouts: list[Any] = []
 
     def factory(profile, api_key=None, timeout=0.0, **kwargs):
         factory_calls.append(profile.name)
+        timeouts.append(timeout)
         return ScriptedTransport(profile, outcomes or {}, log)
 
     ctx = Context(
@@ -165,6 +174,7 @@ def make_ctx(
         transport_factory=factory,
         turn_factory=turn_factory,
     )
+    ctx._factory_timeouts = timeouts  # type: ignore[attr-defined]
     return ctx, log, factory_calls
 
 
@@ -555,6 +565,164 @@ def test_turn_gated_router_emits_run_events(tmp_path):
     assert fallback_event.get("to") == "fallback-model"
     assert fallback_event.get("error_kind") == "transient"
     assert log == ["primary-model", "fallback-model"]
+
+
+def test_turn_with_tools_classifies_tools(tmp_path):
+    # По умолчанию (toolsets: core) у хода есть инструменты → has_tools=True.
+    config = make_config(toolsets={"enabled": ["core"]})
+    ctx, log, _ = make_ctx(tmp_path, config)
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    data = payload(ctx)
+    assert data["route"]["task_kind"] == "tools"
+    assert data["route"]["reason"] == "route:tools#0"
+    assert data["model"] == "primary-model"
+    assert log == ["primary-model"]
+
+
+# --- major: downgrade между ходами CLI -------------------------------------
+
+
+def downgrade_section() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "models": {
+            "expensive-model": {
+                "provider": "deepseek",
+                "input_per_1k": 2.0,
+                "output_per_1k": 2.0,
+            },
+            "cheap-model": {
+                "provider": "deepseek",
+                "input_per_1k": 0.5,
+                "output_per_1k": 0.5,
+            },
+        },
+        "routes": {
+            "text": ["expensive-model", "cheap-model"],
+            "tools": ["expensive-model", "cheap-model"],
+        },
+        "budget": {"daily_limit": 1.0, "on_exhausted": "downgrade"},
+    }
+
+
+def _seed_exhausted_ledger(home: Path, spent: float = 2.0) -> Path:
+    ledger = cost_ledger_path(home)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    today = timeutil_now("UTC").date().isoformat()
+    ledger.write_text(
+        json.dumps({"date": today, "spent": spent}), encoding="utf-8"
+    )
+    return ledger
+
+
+def test_resolve_turn_target_downgrade_one_call_then_refuse(tmp_path):
+    config = make_config(router=downgrade_section())
+    ctx, log, _ = make_ctx(
+        tmp_path,
+        config,
+        outcomes={
+            "cheap-model": [
+                ModelResponse(content="дешёвый ответ", tokens_in=1000, tokens_out=0)
+            ]
+        },
+    )
+    ledger = _seed_exhausted_ledger(ctx.home, spent=2.0)
+    target = commands.resolve_turn_target(ctx, config, request=TaskRequest("привет"))
+    assert target.model_name == "cheap-model"
+    assert target.route_info is not None
+    assert target.route_info["reason"] == "budget:downgrade"
+    assert isinstance(target.transport, RoutedTransport)
+
+    response = asyncio.run(
+        target.transport.call(
+            TransportConfig(model=target.model_name, messages=[])
+        )
+    )
+    assert response.model == "cheap-model"
+    assert response.content == "дешёвый ответ"
+    assert log == ["cheap-model"]
+    assert read_ledger(ledger)["spent"] == pytest.approx(2.5)
+
+    # Повторный вызов на том же транспорте при исчерпанном бюджете — отказ.
+    with pytest.raises(BudgetExhaustedError) as exc:
+        asyncio.run(
+            target.transport.call(
+                TransportConfig(model=target.model_name, messages=[])
+            )
+        )
+    assert "бюджет исчерпан" in str(exc.value)
+    assert log == ["cheap-model"], "повторный вызов не дошёл до транспорта"
+    assert read_ledger(ledger)["spent"] == pytest.approx(2.5)
+
+    # Новый resolve_turn_target (как следующий ход) тоже отказывает: отметка
+    # использования даунгрейда сохранена в дневном ledger.
+    with pytest.raises(CliError) as cli_exc:
+        commands.resolve_turn_target(ctx, config, request=TaskRequest("привет"))
+    assert cli_exc.value.code == EXIT_RUNTIME
+    assert "бюджет исчерпан" in str(cli_exc.value)
+
+
+def test_turn_cli_downgrade_between_turns(tmp_path):
+    config = make_config(router=downgrade_section())
+    outcomes = {
+        "cheap-model": [
+            ModelResponse(content="дешёвый ответ", tokens_in=1000, tokens_out=0)
+        ]
+    }
+    ctx1, log1, _ = make_ctx(tmp_path, config, outcomes=outcomes)
+    ledger = _seed_exhausted_ledger(ctx1.home, spent=2.0)
+
+    assert main(["--json", "turn", "привет"], context=ctx1) == EXIT_OK
+    data = payload(ctx1)
+    assert data["response"] == "дешёвый ответ"
+    assert data["model"] == "cheap-model"
+    assert data["route"]["reason"] == "budget:downgrade"
+    assert log1 == ["cheap-model"]
+    assert read_ledger(ledger)["spent"] == pytest.approx(2.5)
+
+    # Следующий CLI-ход при том же исчерпании — отказ, транспорта нет.
+    ctx2, log2, factory_calls2 = make_ctx(tmp_path, config, outcomes=outcomes)
+    code = main(["--json", "turn", "привет"], context=ctx2)
+    assert code == EXIT_RUNTIME
+    assert "бюджет исчерпан" in err(ctx2)
+    assert log2 == [] and factory_calls2 == []
+    assert read_ledger(ledger)["spent"] == pytest.approx(2.5)
+
+
+def test_routed_transport_factory_gets_timeout_180(tmp_path):
+    config = make_config()
+    ctx, log, _ = make_ctx(tmp_path, config)
+    target = commands.resolve_turn_target(ctx, config, request=TaskRequest("привет"))
+    asyncio.run(
+        target.transport.call(TransportConfig(model=target.model_name, messages=[]))
+    )
+    assert ctx._factory_timeouts == [180.0]  # type: ignore[attr-defined]
+    assert log == ["primary-model"]
+
+
+def test_turn_target_repr_hides_api_key(tmp_path):
+    config = make_config()
+    ctx, _, _ = make_ctx(tmp_path, config)
+    target = commands.resolve_turn_target(ctx, config, request=TaskRequest("привет"))
+    assert "dummy-key-for-tests" not in repr(target)
+    assert "dummy-key-for-tests" not in str(target)
+
+
+def test_models_route_ignores_real_ledger(tmp_path):
+    section = router_section(
+        budget={"daily_limit": 1.0, "on_exhausted": "refuse"}
+    )
+    config = make_config(router=section)
+    ctx, log, factory_calls = make_ctx(tmp_path, config, env={})
+    ledger = _seed_exhausted_ledger(ctx.home, spent=5.0)
+    before = ledger.read_text(encoding="utf-8")
+
+    assert main(["--json", "models", "route", "привет"], context=ctx) == EXIT_OK
+    data = payload(ctx)
+    assert data["model"] == "primary-model"
+    assert data["budget"]["on_exhausted"] == "refuse"
+    assert ledger.read_text(encoding="utf-8") == before
+    assert log == [] and factory_calls == []
 
 
 def test_turn_router_without_key_is_usage_error(tmp_path):

@@ -225,18 +225,32 @@ def build_child_turn(
     ``routing`` поведение прежнее.
     """
     config = spec.config or SubagentsConfig()
+    parent_tool_list = list(parent_tools)
     explicit_model = spec.effective_model()
     decision: Optional[Any] = None
     if routing is not None and explicit_model is None:
         from prokop.routing.classifier import TaskRequest
+        from prokop.routing.router import RoutingError
 
         decision = routing.decide(
-            TaskRequest(text=spec.goal or "", is_subagent=True)
+            TaskRequest(
+                text=spec.goal or "",
+                has_tools=bool(
+                    parent_tool_list and getattr(spec, "allow_tools", True)
+                ),
+                is_subagent=True,
+            )
         )
         getter = getattr(getattr(routing, "registry", None), "get", None)
         resolved = getter(decision.provider) if getter is not None else None
-        if resolved is not None:
-            profile = resolved
+        if resolved is None:
+            raise RoutingError(
+                f"провайдер {decision.provider!r} модели {decision.model!r} "
+                "не найден в реестре"
+            )
+        # Провайдер решения — всегда профиль решения (не родительский):
+        # транспорт и хвост системного промпта обязаны быть согласованы.
+        profile = resolved
         model = decision.model
     else:
         model = explicit_model or parent_model or "unknown-model"
@@ -255,7 +269,7 @@ def build_child_turn(
     schemas: list[dict[str, Any]] = []
     if getattr(spec, "allow_tools", True):
         schemas = filter_child_tools(
-            list(parent_tools),
+            parent_tool_list,
             role=spec.role,
             orchestration_enabled=config.orchestration_enabled,
             delegation_tool=delegation_tool_schema(),
