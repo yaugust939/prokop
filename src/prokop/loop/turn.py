@@ -618,7 +618,13 @@ class AgentTurn:
         return response, error
 
     def _response_cost(self, response: ModelResponse) -> float:
-        """Себестоимость одного вызова модели по тарифам хода (единицы вызывающего)."""
+        """Себестоимость одного вызова модели (единицы вызывающего).
+
+        Если транспорт/роутер принёс известную стоимость в ``response.cost``,
+        используется она; иначе — прежняя формула по ``cost_per_1k_in/out``.
+        """
+        if response.cost is not None:
+            return float(response.cost)
         return (
             max(0, int(response.tokens_in)) * self.cost_per_1k_in / 1000.0
             + max(0, int(response.tokens_out)) * self.cost_per_1k_out / 1000.0

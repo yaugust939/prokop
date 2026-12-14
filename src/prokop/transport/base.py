@@ -29,7 +29,13 @@ class TransportConfig:
 
 @dataclass
 class ModelResponse:
-    """Ответ модели."""
+    """Ответ модели.
+
+    ``model``/``provider``/``cost`` — необязательная аннотация роутера
+    (какая модель ответила и во сколько обошёлся вызов в единицах тарифа
+    профиля). По умолчанию ``None``: прежние транспорты и replay-фикстуры
+    совместимы без изменений.
+    """
 
     content: Optional[str] = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -37,6 +43,9 @@ class ModelResponse:
     finish_reason: Optional[str] = None
     tokens_in: int = 0
     tokens_out: int = 0
+    model: Optional[str] = None
+    provider: Optional[str] = None
+    cost: Optional[float] = None
 
     @property
     def has_tool_calls(self) -> bool:
