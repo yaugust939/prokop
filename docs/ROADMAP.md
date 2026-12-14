@@ -60,8 +60,13 @@
 > контейнерный бэкенд **Docker (opt-in)**: секция `backends`, `DockerBackend` и
 > `build_docker_argv`, уровни `restricted`/`workspace`/`privileged`, выбор бэкенда
 > профилем для `run_command`/`until_bash`, чек `doctor`. Тихий откат на `local`
-> запрещён. **SSH-бэкенд** и остальные P2-пункты (gateway RU, model router, Task
-> Engine) — в очереди; веха M5 не начата.
+> запрещён.
+>
+> **Примечание (2026-12-14, релиз 0.12.0):** **SSH-бэкенд** сделан — opt-in
+> (`backends.type: ssh`), системный клиент `ssh`, `remote_workdir` с
+> POSIX-цитированием, коды `255` по категориям, `doctor` без сети. Gateway RU
+> (0.10.0) и model router (0.11.0) тоже закрыты — бэкенды `local`/`docker`/`ssh`
+> закрыты; в очереди остались Task Engine и голосовые пакеты, веха M5 не начата.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

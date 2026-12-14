@@ -98,11 +98,13 @@
   ограничения); `docs/EVOLUTION.md` — строка 12 таблицы и абзац P2 (бэкенды
   `local`/`docker`/`ssh` закрыты); `docs/PARITY.md` — SSH есть, гэпом
   остаётся только серверлесс; `docs/FAQ.md`, `README.md` — три бэкенда
-- [ ] 6.3 Вне списка T7 остались устаревшие «SSH — впереди/позже»:
-  `docs/PRODUCT_SPEC.md` (версия в шапке, ограничения, роадмап 0.9),
-  `docs/ROADMAP.md` (примечание 0.9.0), `BACKLOG.md` (W6) и цифры тестов
-  1807 в `README.md`/`docs/FAQ.md`/`docs/GUIDE.md` — нужен отдельный шаг
-  документации релиза
+- [x] 6.3 Добиты вне-списочные устаревшие места: `docs/PRODUCT_SPEC.md`
+  (версия 0.12.0 в шапке, ограничения, пункт 0.12 в роадмапе, «SSH — позже»),
+  `docs/ROADMAP.md` (примечание 0.12.0: SSH сделан), `BACKLOG.md` (W6 — SSH,
+  gateway RU, model router сделаны), `docs/EVOLUTION.md` (строка 9: SSH не
+  «позже»), цифры тестов «1807» в `README.md`, `docs/FAQ.md`, `docs/GUIDE.md`,
+  `docs/PARITY.md`, `docs/PRODUCT_SPEC.md` → 2378 passed, 3 skipped (собрано
+  2381)
 
 ## 7. После приёмки (вне задач волны)
 
