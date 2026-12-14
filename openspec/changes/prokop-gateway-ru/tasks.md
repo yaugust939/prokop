@@ -7,7 +7,7 @@
 - [x] 0.1 `proposal.md`: зачем волна, что меняется, impact, non-goals (медиа VK, Discord/Slack, демонизация, model router)
 - [x] 0.2 `design.md`: решения D1–D8 (курсор в контракте, `event_id` из платформы, политика адресации, автопродолжение вместо `resume`, один профиль на процесс, VK long poll и `random_id`, медиа VK как non-goal, без новых зависимостей)
 - [x] 0.3 Дельта `specs/gateway/spec.md`: запуск в рантайме (подключение до опроса, курсор после рестарта), адресация в группах, доставка (тред там, где поддерживается) и дедупликация, состояние и единственный писатель; MODIFIED «Остановка и переживание рестартов». Требование «несколько профилей в одном процессе» снято — это non-goal
-- [x] 0.4 Дельта `specs/messaging/spec.md`: контракт опроса `PollingAdapter`, адаптер VK, нормализация VK; MODIFIED «Нормализованное входящее событие» (`event_id`, `mentions_bot`, `reply_to_bot`)
+- [x] 0.4 Дельта `specs/messaging/spec.md`: контракт опроса `PollingAdapter` (состав: `platform`, `cursor`, `connect`, `disconnect`, `send_text`, `set_typing`, `get_updates`, `normalize`, `set_cursor`; курсор читается для состояния и восстанавливается через `set_cursor` до первого опроса), адаптер VK (восстановление только `ts`, сброс адреса/ключа при ошибке опроса), нормализация VK; MODIFIED «Нормализованное входящее событие» (`event_id`, `mentions_bot`, `reply_to_bot`)
 - [x] 0.5 Дельта `specs/cli/spec.md`: `gateway run|status`, коды возврата
 - [x] 0.6 `openspec validate prokop-gateway-ru --strict` → valid
 
