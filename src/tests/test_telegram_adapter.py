@@ -415,6 +415,188 @@ def test_normalized_command_is_detected():
     assert event.control == "stop"
 
 
+# --- курсор опроса --------------------------------------------------------
+
+
+def test_get_updates_keeps_cursor_between_calls():
+    adapter, recorder = make_adapter(ok([{"update_id": 5}, {"update_id": 9}]))
+    run(adapter.get_updates())
+
+    assert "offset" not in recorder.bodies[0]
+    assert adapter.offset == 10
+    assert adapter.cursor == 10
+
+    run(adapter.get_updates())
+    assert recorder.bodies[1]["offset"] == 10
+
+
+def test_get_updates_error_keeps_cursor():
+    adapter, _ = make_adapter(lambda request: httpx.Response(500, json={"ok": False}))
+    adapter.offset = 7
+    assert run(adapter.get_updates()) == []
+    assert adapter.offset == 7
+
+
+def test_get_updates_explicit_offset_wins():
+    adapter, recorder = make_adapter(ok([]))
+    adapter.offset = 3
+    run(adapter.get_updates(offset=20))
+    assert recorder.bodies[0]["offset"] == 20
+    assert adapter.offset == 20
+
+
+def test_get_updates_without_update_ids_keeps_cursor():
+    adapter, _ = make_adapter(ok([{"message": {}}]))
+    run(adapter.get_updates())
+    assert adapter.offset is None
+
+
+# --- адресация ------------------------------------------------------------
+
+
+BOT = {"id": 42, "username": "prokop_bot"}
+
+
+def group_message(text: str, **extra: Any) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "message_id": 1,
+        "text": text,
+        "chat": {"id": -100, "type": "supergroup"},
+    }
+    message.update(extra)
+    return {"update_id": 1, "message": message}
+
+
+def as_bot(update: dict[str, Any], bot: dict[str, Any] | None = None) -> Any:
+    adapter = TelegramAdapter(
+        TOKEN, client=httpx.AsyncClient(transport=httpx.MockTransport(ok({})))
+    )
+    adapter.bot = dict(bot if bot is not None else BOT)
+    return adapter.normalize(update)
+
+
+def mention_entity(text: str, mention: str) -> list[dict[str, Any]]:
+    offset = text.index(mention)
+    return [{"type": "mention", "offset": offset, "length": len(mention)}]
+
+
+def test_event_id_from_update_id():
+    event = normalize(
+        {"update_id": 77, "message": {"message_id": 1, "text": "x", "chat": {"id": 1, "type": "private"}}}
+    )
+    assert event is not None
+    assert event.event_id == "77"
+
+
+def test_event_id_absent_without_update_id():
+    event = normalize(
+        {"message": {"message_id": 1, "text": "x", "chat": {"id": 1, "type": "private"}}}
+    )
+    assert event is not None
+    assert event.event_id is None
+
+
+def test_mention_entity_of_bot():
+    text = "@prokop_bot помоги"
+    event = as_bot(group_message(text, entities=mention_entity(text, "@prokop_bot")))
+    assert event.mentions_bot is True
+
+
+def test_mention_entity_of_other_bot():
+    text = "@other_bot помоги"
+    event = as_bot(group_message(text, entities=mention_entity(text, "@other_bot")))
+    assert event.mentions_bot is False
+
+
+def test_similar_username_is_not_mention():
+    text = "@prokop_bot_extra привет"
+    event = as_bot(group_message(text, entities=mention_entity(text, "@prokop_bot_extra")))
+    assert event.mentions_bot is False
+
+
+def test_text_mention_entity_by_bot_id():
+    event = as_bot(
+        group_message(
+            "Иван привет",
+            entities=[{"type": "text_mention", "offset": 0, "length": 4, "user": {"id": 42}}],
+        )
+    )
+    assert event.mentions_bot is True
+
+
+def test_text_mention_entity_of_other_user():
+    event = as_bot(
+        group_message(
+            "Пётр привет",
+            entities=[{"type": "text_mention", "offset": 0, "length": 4, "user": {"id": 7}}],
+        )
+    )
+    assert event.mentions_bot is False
+
+
+def test_command_addressed_to_bot():
+    event = as_bot(group_message("/start@prokop_bot"))
+    assert event.mentions_bot is True
+
+
+def test_command_addressed_to_similar_bot():
+    event = as_bot(group_message("/start@prokop_bot_extra"))
+    assert event.mentions_bot is False
+
+
+def test_mention_in_caption():
+    event = as_bot(
+        {
+            "update_id": 3,
+            "message": {
+                "message_id": 1,
+                "document": {"file_id": "doc"},
+                "caption": "@prokop_bot смотри",
+                "caption_entities": [
+                    {"type": "mention", "offset": 0, "length": len("@prokop_bot")}
+                ],
+                "chat": {"id": -100, "type": "supergroup"},
+            },
+        }
+    )
+    assert event.mentions_bot is True
+
+
+def test_mentions_false_without_bot_info():
+    text = "@prokop_bot помоги"
+    event = normalize(group_message(text, entities=mention_entity(text, "@prokop_bot")))
+    assert event.mentions_bot is False
+
+
+def test_reply_to_bot_message():
+    event = as_bot(
+        group_message("уточняю", reply_to_message={"message_id": 7, "from": {"id": 42}})
+    )
+    assert event.reply_to_bot is True
+    assert event.reply_to == "7"
+
+
+def test_reply_to_human_message():
+    event = as_bot(
+        group_message("уточняю", reply_to_message={"message_id": 7, "from": {"id": 7}})
+    )
+    assert event.reply_to_bot is False
+
+
+def test_reply_to_bot_without_bot_info():
+    event = normalize(
+        group_message("уточняю", reply_to_message={"message_id": 7, "from": {"id": 42}})
+    )
+    assert event.reply_to_bot is False
+
+
+def test_telegram_satisfies_polling_contract():
+    from prokop.gateway.adapters import PollingAdapter
+
+    adapter, _ = make_adapter(ok({}))
+    assert isinstance(adapter, PollingAdapter)
+
+
 # --- гигиена --------------------------------------------------------------
 
 

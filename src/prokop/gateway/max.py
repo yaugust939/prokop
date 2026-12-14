@@ -33,6 +33,7 @@ from prokop.gateway.adapters import (
     SendResult,
     split_text,
 )
+from prokop.gateway.addressing import command_mentions_bot, has_mention
 from prokop.gateway.events import Author, InboundEvent, MessageType, Source
 from prokop.logging_setup import get_logger
 
@@ -205,6 +206,11 @@ class MaxAdapter(PlatformAdapter):
         self.bot: dict[str, Any] = {}
         #: Указатель продолжения длинного опроса.
         self.marker: Optional[int] = None
+
+    @property
+    def cursor(self) -> Optional[int]:
+        """Курсор опроса: указатель продолжения, полученный от платформы."""
+        return self.marker
 
     # ── HTTP ──────────────────────────────────────────────────────
 
@@ -488,14 +494,19 @@ class MaxAdapter(PlatformAdapter):
         body = message.get("body")
         body = body if isinstance(body, dict) else {}
         message_type, attachments = self._content(body.get("attachments"))
+        text = str(body.get("text") or "")
+        link = message.get("link")
 
         return InboundEvent(
-            text=str(body.get("text") or ""),
+            text=text,
             author=author,
             source=source,
             message_type=message_type,
             attachments=attachments,
-            reply_to=self._reply_to(message.get("link")),
+            reply_to=self._reply_to(link),
+            event_id=message_mid(message),
+            mentions_bot=self._mentions_bot(text),
+            reply_to_bot=self._reply_to_bot(link),
         )
 
     def _normalize_callback(self, update: dict[str, Any]) -> Optional[InboundEvent]:
@@ -510,8 +521,10 @@ class MaxAdapter(PlatformAdapter):
             return None
 
         user = callback.get("user") if isinstance(callback.get("user"), dict) else {}
+        text = str(callback.get("payload") or "")
+        callback_id = callback.get("callback_id")
         return InboundEvent(
-            text=str(callback.get("payload") or ""),
+            text=text,
             author=Author(
                 user_id=str(user.get("user_id") or chat_id),
                 name=_display_name(user) or None,
@@ -523,7 +536,31 @@ class MaxAdapter(PlatformAdapter):
                 thread_id=None,
             ),
             message_type=MessageType.TEXT,
+            event_id=str(callback_id) if callback_id is not None else None,
+            mentions_bot=self._mentions_bot(text),
         )
+
+    def _mentions_bot(self, text: str) -> bool:
+        """Упомянут ли бот: ``@<username>`` или команда ``/cmd@username``."""
+        username = str(self.bot.get("username") or "").strip()
+        if not username:
+            return False
+        return has_mention(text, username) or command_mentions_bot(text, username)
+
+    def _reply_to_bot(self, link: Any) -> bool:
+        """Является ли сообщение ответом на сообщение этого бота."""
+        if not isinstance(link, dict):
+            return False
+        if str(link.get("type") or "") != "reply":
+            return False
+        message = link.get("message")
+        if not isinstance(message, dict):
+            return False
+        sender = message.get("sender")
+        bot_id = self.bot.get("user_id")
+        if not isinstance(sender, dict) or bot_id is None:
+            return False
+        return str(sender.get("user_id")) == str(bot_id)
 
     @staticmethod
     def _content(attachments: Any) -> tuple[MessageType, list[str]]:

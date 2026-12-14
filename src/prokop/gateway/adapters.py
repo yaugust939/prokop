@@ -12,7 +12,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional, Protocol, runtime_checkable
+
+from prokop.gateway.events import InboundEvent
 
 
 class ErrorCategory(str, Enum):
@@ -174,3 +176,30 @@ class PlatformAdapter(ABC):
     ) -> SendResult:
         """Отредактировать отправленное сообщение; по умолчанию не поддерживается."""
         return SendResult.failure(ErrorCategory.UNSUPPORTED)
+
+
+@runtime_checkable
+class PollingAdapter(Protocol):
+    """Контракт платформы с длинным опросом обновлений.
+
+    Дополняет отправку (:class:`PlatformAdapter`) приёмом: платформа
+    отдаёт обновления пачками, а позицию продолжения (курсор) хранит сам
+    адаптер. Вызывающий код курсор не передаёт — он только читает его для
+    состояния и логов, поэтому цикл опроса не знает семантики платформы
+    (телеграм — числовое смещение, максимум — ``marker``, вк — ``ts``).
+    """
+
+    #: Имя платформы (телеграм, максимум, вк, ...).
+    platform: str
+
+    #: Указатель продолжения опроса; хранится и обновляется адаптером.
+    cursor: Any
+
+    async def get_updates(self, timeout: int = 25) -> list[dict[str, Any]]:
+        """Забрать пачку обновлений длинным опросом."""
+        ...
+
+    def normalize(self, update: dict[str, Any]) -> Optional[InboundEvent]:
+        """Привести сырое обновление к событию гейтвея."""
+        ...
+

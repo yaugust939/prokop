@@ -25,6 +25,10 @@ from prokop.gateway.adapters import (
     SendResult,
     split_text,
 )
+from prokop.gateway.addressing import (
+    command_mentions_bot,
+    has_mention,
+)
 from prokop.gateway.events import Author, InboundEvent, MessageType, Source
 from prokop.logging_setup import get_logger
 
@@ -111,6 +115,13 @@ class TelegramAdapter(PlatformAdapter):
         self._owns_client = client is None
         #: Сведения о боте после подключения.
         self.bot: dict[str, Any] = {}
+        #: Указатель продолжения длинного опроса (курсор контракта опроса).
+        self.offset: Optional[int] = None
+
+    @property
+    def cursor(self) -> Optional[int]:
+        """Курсор опроса: следующее ожидаемое смещение обновлений."""
+        return self.offset
 
     # ── HTTP ──────────────────────────────────────────────────────
 
@@ -263,10 +274,17 @@ class TelegramAdapter(PlatformAdapter):
         *,
         timeout: int = 25,
     ) -> list[dict[str, Any]]:
-        """Забрать обновления длинным опросом."""
-        payload: dict[str, Any] = {"timeout": int(timeout)}
+        """Забрать обновления длинным опросом.
+
+        Позиция продолжения хранится в адаптере: явный аргумент ``offset``
+        перекрывает сохранённый курсор, а полученные обновления сдвигают
+        курсор на ``update_id + 1``.
+        """
         if offset is not None:
-            payload["offset"] = int(offset)
+            self.offset = int(offset)
+        payload: dict[str, Any] = {"timeout": int(timeout)}
+        if self.offset is not None:
+            payload["offset"] = int(self.offset)
         try:
             status, body = await self._call("getUpdates", payload)
         except httpx.HTTPError as exc:
@@ -278,7 +296,21 @@ class TelegramAdapter(PlatformAdapter):
             return []
 
         updates = body.get("result")
-        return [item for item in (updates or []) if isinstance(item, dict)]
+        result = [item for item in (updates or []) if isinstance(item, dict)]
+        self._advance(result)
+        return result
+
+    def _advance(self, updates: list[dict[str, Any]]) -> None:
+        """Сдвинуть курсор на следующее ожидаемое обновление."""
+        last = self.offset
+        for update in updates:
+            value = update.get("update_id")
+            if not isinstance(value, int):
+                continue
+            candidate = value + 1
+            if last is None or candidate > last:
+                last = candidate
+        self.offset = last
 
     def normalize(self, update: dict[str, Any]) -> Optional[InboundEvent]:
         """Привести сырое обновление к событию гейтвея."""
@@ -318,15 +350,64 @@ class TelegramAdapter(PlatformAdapter):
             if isinstance(reply, dict) and reply.get("message_id") is not None
             else None
         )
+        text = str(message.get("text") or message.get("caption") or "")
+        update_id = update.get("update_id")
 
         return InboundEvent(
-            text=str(message.get("text") or message.get("caption") or ""),
+            text=text,
             author=author,
             source=source,
             message_type=message_type,
             attachments=attachments,
             reply_to=reply_to,
+            event_id=str(update_id) if update_id is not None else None,
+            mentions_bot=self._mentions_bot(message, text),
+            reply_to_bot=self._reply_to_bot(reply),
         )
+
+    def _mentions_bot(self, message: dict[str, Any], text: str) -> bool:
+        """Упомянут ли бот: entity упоминания или команда ``/cmd@bot``."""
+        username = str(self.bot.get("username") or "").strip()
+        bot_id = self.bot.get("id")
+
+        for entities_key, source_key in (
+            ("entities", "text"),
+            ("caption_entities", "caption"),
+        ):
+            entities = message.get(entities_key)
+            if not isinstance(entities, list):
+                continue
+            source = str(message.get(source_key) or "")
+            for entity in entities:
+                if not isinstance(entity, dict):
+                    continue
+                kind = str(entity.get("type") or "")
+                if kind == "text_mention":
+                    user = entity.get("user")
+                    if (
+                        isinstance(user, dict)
+                        and bot_id is not None
+                        and str(user.get("id")) == str(bot_id)
+                    ):
+                        return True
+                elif kind == "mention":
+                    mention = _entity_text(source, entity)
+                    if mention and _is_bot_username(mention, username):
+                        return True
+                    if has_mention(source, username):
+                        return True
+
+        return command_mentions_bot(text, username)
+
+    def _reply_to_bot(self, reply: Any) -> bool:
+        """Является ли сообщение ответом на сообщение этого бота."""
+        if not isinstance(reply, dict):
+            return False
+        sender = reply.get("from")
+        bot_id = self.bot.get("id")
+        if not isinstance(sender, dict) or bot_id is None:
+            return False
+        return str(sender.get("id")) == str(bot_id)
 
     @staticmethod
     def _content(message: dict[str, Any]) -> tuple[MessageType, list[str]]:
@@ -353,3 +434,26 @@ def _as_int(value: Any) -> Any:
         return int(value)
     except (TypeError, ValueError):
         return value
+
+
+def _entity_text(text: str, entity: dict[str, Any]) -> str:
+    """Вырезать фрагмент текста, на который указывает entity."""
+    offset = entity.get("offset")
+    length = entity.get("length")
+    if not isinstance(offset, int) or not isinstance(length, int):
+        return ""
+    if offset < 0 or length <= 0 or offset + length > len(text):
+        return ""
+    return text[offset : offset + length]
+
+
+def _is_bot_username(mention: str, username: str) -> bool:
+    """Упоминание ``@name`` относится именно к боту ``username``.
+
+    Сравнение идёт по полному имени: ``@bot_extra`` — не ``@bot``.
+    """
+    name = (username or "").strip().lstrip("@").lower()
+    if not name:
+        return False
+    return mention.strip().lstrip("@").lower() == name
+

@@ -705,6 +705,157 @@ def test_normalized_event_is_platform_distinct():
     assert "max" in max_event.session_key
 
 
+# --- курсор опроса --------------------------------------------------------
+
+
+def test_cursor_exposes_marker():
+    adapter, _ = make_adapter(ok({"updates": [], "marker": 42}))
+    assert adapter.cursor is None
+    run(adapter.get_updates())
+    assert adapter.cursor == 42
+
+
+def test_cursor_unchanged_on_poll_error():
+    adapter, _ = make_adapter(lambda request: httpx.Response(500, json={"message": "boom"}))
+    adapter.marker = 7
+    assert run(adapter.get_updates()) == []
+    assert adapter.cursor == 7
+
+
+# --- адресация ------------------------------------------------------------
+
+
+BOT = {"user_id": 999, "username": "prokop_bot"}
+
+
+def chat_message(text: str, **extra: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {"mid": "mid-1", "text": text}
+    message: dict[str, Any] = {
+        "recipient": {"chat_id": -100, "chat_type": "chat"},
+        "body": body,
+    }
+    message.update(extra)
+    return {"update_type": "message_created", "chat_id": -100, "message": message}
+
+
+def as_bot(update: dict[str, Any], bot: dict[str, Any] | None = None) -> Any:
+    adapter = MaxAdapter(
+        TOKEN, client=httpx.AsyncClient(transport=httpx.MockTransport(ok({})))
+    )
+    adapter.bot = dict(bot if bot is not None else BOT)
+    return adapter.normalize(update)
+
+
+def test_event_id_from_mid():
+    event = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 1,
+            "message": {
+                "recipient": {"chat_id": 1, "chat_type": "dialog"},
+                "body": {"mid": "mid-7", "text": "привет"},
+            },
+        }
+    )
+    assert event is not None
+    assert event.event_id == "mid-7"
+
+
+def test_event_id_from_callback_id():
+    event = normalize(
+        {
+            "update_type": "message_callback",
+            "chat_id": 77,
+            "callback": {"callback_id": "cb-1", "payload": "да", "user": {"user_id": 5}},
+        }
+    )
+    assert event is not None
+    assert event.event_id == "cb-1"
+
+
+def test_event_id_absent_without_mid():
+    event = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 1,
+            "message": {
+                "recipient": {"chat_id": 1, "chat_type": "dialog"},
+                "body": {"text": "без mid"},
+            },
+        }
+    )
+    assert event is not None
+    assert event.event_id is None
+
+
+def test_mentions_bot_by_username():
+    event = as_bot(chat_message("@prokop_bot помоги"))
+    assert event.mentions_bot is True
+
+
+def test_mention_of_similar_name_is_not_bot():
+    event = as_bot(chat_message("@prokop_bot_extra привет"))
+    assert event.mentions_bot is False
+
+
+def test_mention_of_other_user_is_not_bot():
+    event = as_bot(chat_message("@other_bot привет"))
+    assert event.mentions_bot is False
+
+
+def test_mentions_false_without_bot_info():
+    event = normalize(chat_message("@prokop_bot помоги"))
+    assert event.mentions_bot is False
+
+
+def test_command_addressed_to_bot():
+    event = as_bot(chat_message("/start@prokop_bot"))
+    assert event.mentions_bot is True
+
+
+def test_command_addressed_to_similar_bot():
+    event = as_bot(chat_message("/start@prokop_bot_extra"))
+    assert event.mentions_bot is False
+
+
+def test_reply_to_bot_message():
+    event = as_bot(
+        chat_message(
+            "уточняю",
+            link={"type": "reply", "message": {"mid": "m1", "sender": {"user_id": 999}}},
+        )
+    )
+    assert event.reply_to_bot is True
+    assert event.reply_to == "m1"
+
+
+def test_reply_to_human_message():
+    event = as_bot(
+        chat_message(
+            "уточняю",
+            link={"type": "reply", "message": {"mid": "m1", "sender": {"user_id": 5}}},
+        )
+    )
+    assert event.reply_to_bot is False
+
+
+def test_reply_to_bot_without_bot_info():
+    event = normalize(
+        chat_message(
+            "уточняю",
+            link={"type": "reply", "message": {"mid": "m1", "sender": {"user_id": 999}}},
+        )
+    )
+    assert event.reply_to_bot is False
+
+
+def test_max_satisfies_polling_contract():
+    from prokop.gateway.adapters import PollingAdapter
+
+    adapter, _ = make_adapter(ok({}))
+    assert isinstance(adapter, PollingAdapter)
+
+
 # --- гигиена --------------------------------------------------------------
 
 

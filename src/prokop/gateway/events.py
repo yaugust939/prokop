@@ -6,6 +6,8 @@
 
 Командность определяется по ведущему ``/``; отдельно выделяются управляющие
 команды (стоп/новый/сброс), которые гейтвей обрабатывает без агентного хода.
+Событие также несёт идентификатор для дедупликации повторов и признаки
+адресации (упоминание бота, ответ на его сообщение).
 """
 
 from __future__ import annotations
@@ -89,6 +91,12 @@ class InboundEvent:
     attachments: list[str] = field(default_factory=list)
     reply_to: str | None = None
     timestamp: datetime = field(default_factory=utcnow)
+    #: Идентификатор события платформы (для дедупликации повторов).
+    event_id: str | None = None
+    #: Бот упомянут в тексте сообщения.
+    mentions_bot: bool = False
+    #: Сообщение является ответом на сообщение бота.
+    reply_to_bot: bool = False
 
     @property
     def session_key(self) -> str:
