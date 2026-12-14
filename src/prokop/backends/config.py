@@ -1,10 +1,11 @@
 """Выбор терминального бэкенда из конфигурации профиля.
 
-Секция ``backends`` профиля задаёт тип бэкенда (``local`` или ``docker``),
-признак включённости и настройки контейнера (``backends.docker``). Docker
-включается только явно: если он выбран, но выключен или недоступен, сборка
-бэкенда поднимает инфраструктурную ошибку — тихий откат на локальное
-исполнение запрещён, потому что он снимает заявленную изоляцию.
+Секция ``backends`` профиля задаёт тип бэкенда (``local``, ``docker`` или
+``ssh``), признак включённости и настройки исполнения (``backends.docker``,
+``backends.ssh``). Не-локальный бэкенд включается только явно: если он выбран,
+но выключен или недоступен, сборка бэкенда поднимает инфраструктурную
+ошибку — тихий откат на локальное исполнение запрещён, потому что он снимает
+заявленную изоляцию или подменяет машину исполнения.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from prokop.backends.base import TerminalBackend
 from prokop.backends.docker import DockerBackend, DockerOptions
 from prokop.backends.errors import InfrastructureError
 from prokop.backends.local import LocalBackend
+from prokop.backends.ssh import SSHBackend, SSHOptions
 
 if TYPE_CHECKING:  # конфигурация профиля импортируется лениво: без цикла пакетов
     from prokop.config import Config
@@ -41,7 +43,7 @@ class BackendConfig:
     """Конфигурация секции терминала."""
 
     type: str = DEFAULT_BACKEND_TYPE
-    #: Явное включение бэкенда: ``false`` у выбранного docker — ошибка.
+    #: Явное включение бэкенда: ``false`` у выбранного docker/ssh — ошибка.
     enabled: bool = True
     workdir: Optional[str] = None
     timeout: Optional[float] = None
@@ -49,6 +51,8 @@ class BackendConfig:
     extra: dict = field(default_factory=dict)
     #: Настройки контейнера; ``None`` — секция ``backends.docker`` не задана.
     docker: Optional[DockerOptions] = None
+    #: Настройки удалённого хоста; ``None`` — секция ``backends.ssh`` не задана.
+    ssh: Optional[SSHOptions] = None
 
     def __post_init__(self) -> None:
         self.type = str(self.type or DEFAULT_BACKEND_TYPE).strip().lower()
@@ -65,8 +69,10 @@ def resolve_backend(
 ) -> TerminalBackend:
     """Построить бэкенд по конфигурации.
 
-    Неизвестный тип, выключенный или недоступный Docker — инфраструктурный
-    сбой (не путать со сбоем команды): подменять бэкенд молча запрещено.
+    Неизвестный тип, выключенный или недоступный не-локальный бэкенд —
+    инфраструктурный сбой (не путать со сбоем команды): подменять бэкенд
+    молча запрещено, в том числе исполнять на хосте команду, которую просили
+    отправить на удалённую машину.
     """
     backend_type = config.type or DEFAULT_BACKEND_TYPE
     if backend_type == "local":
@@ -88,14 +94,29 @@ def resolve_backend(
             timeout=config.timeout,
             dump_dir=dump_dir,
         )
+    if backend_type == "ssh":
+        if not config.enabled:
+            raise InfrastructureError(
+                "SSH выбран, но выключен: backends.enabled=false "
+                "(тихий откат на local запрещён)"
+            )
+        return SSHBackend(
+            workspace=config.workdir,
+            options=config.ssh or SSHOptions(),
+            timeout=config.timeout,
+            dump_dir=dump_dir,
+        )
     raise InfrastructureError(f"Неизвестный тип бэкенда: {config.type}")
 
 
 def backend_config_from_dict(data: dict | None) -> BackendConfig:
     """Собрать конфигурацию бэкенда из секции ``backends`` профиля.
 
-    Секция ``backends.docker`` разбирается строго: ошибка конфигурации
-    поднимается здесь, до запуска команд.
+    Секции ``backends.docker`` и ``backends.ssh`` разбираются строго: ошибка
+    конфигурации поднимается здесь, до запуска команд. Секция ssh не имеет
+    осмысленных умолчаний (ни хоста, ни удалённого каталога угадать нельзя),
+    поэтому ``type: ssh`` без настроек — ошибка «хост ssh не задан», а не
+    бэкенд с пустым адресом.
     """
     if not data:
         return BackendConfig()
@@ -114,6 +135,19 @@ def backend_config_from_dict(data: dict | None) -> BackendConfig:
     else:
         docker = None
 
+    ssh_raw = data.get("ssh")
+    ssh: Optional[SSHOptions]
+    if ssh_raw is not None:
+        if not isinstance(ssh_raw, dict):
+            raise InfrastructureError("секция backends.ssh должна быть словарём")
+        ssh = SSHOptions.from_dict(ssh_raw)
+    elif backend_type == "ssh":
+        # Обязательные host и remote_workdir проверит сам SSHOptions: тихого
+        # бэкенда с пустым адресом не бывает.
+        ssh = SSHOptions.from_dict({})
+    else:
+        ssh = None
+
     return BackendConfig(
         type=backend_type,
         enabled=_enabled(data.get("enabled"), True),
@@ -122,9 +156,11 @@ def backend_config_from_dict(data: dict | None) -> BackendConfig:
         extra={
             key: value
             for key, value in data.items()
-            if key not in ("type", "enabled", "workdir", "timeout", "docker")
+            if key
+            not in ("type", "enabled", "workdir", "timeout", "docker", "ssh")
         },
         docker=docker,
+        ssh=ssh,
     )
 
 

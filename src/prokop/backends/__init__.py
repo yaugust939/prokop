@@ -9,6 +9,11 @@ from prokop.backends.docker import (
     DockerOptions,
     build_docker_argv,
 )
+from prokop.backends.ssh import (
+    SSHBackend,
+    SSHOptions,
+    build_ssh_argv,
+)
 from prokop.backends.result import CommandResult
 from prokop.backends.snapshot import SessionSnapshot
 from prokop.backends.config import (
@@ -25,6 +30,9 @@ __all__ = [
     "DockerMount",
     "DockerOptions",
     "build_docker_argv",
+    "SSHBackend",
+    "SSHOptions",
+    "build_ssh_argv",
     "CommandResult",
     "SessionSnapshot",
     "BackendConfig",

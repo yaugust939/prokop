@@ -45,7 +45,7 @@ def test_docker_disabled_is_infra_error():
 
 def test_unknown_type_is_still_infra_error():
     with pytest.raises(InfrastructureError) as exc:
-        resolve_backend(BackendConfig(type="ssh"))
+        resolve_backend(BackendConfig(type="singularity"))
 
     assert "Неизвестный тип бэкенда" in str(exc.value)
 
