@@ -84,6 +84,25 @@ def _parse_backends(data: Any) -> dict[str, Any]:
     return dict(data)
 
 
+def _parse_gateway(data: Any) -> dict[str, Any]:
+    """Разобрать секцию гейтвея (``gateway``).
+
+    Отсутствие секции — выключенный гейтвей (пустой словарь): это долгоживущий
+    процесс, который ходит в сеть и тратит токены модели, поэтому включается
+    явно. Любая другая форма, кроме словаря, — ошибка конфигурации: скаляр
+    молча включил бы опрос платформ. Строгая проверка ключей — в
+    :mod:`prokop.gateway.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция gateway должна быть словарём, получено "
+            f"{type(data).__name__}: задайте gateway: {{enabled: true, platforms: ...}}"
+        )
+    return dict(data)
+
+
 @dataclass
 class ModelConfig:
     """Конфигурация основной модели."""
@@ -309,6 +328,10 @@ class Config:
     #: в :mod:`prokop.backends.config`, чтобы схема не тянула зависимость на
     #: docker-бэкенд.
     backends: dict[str, Any] = field(default_factory=dict)
+    #: Секция гейтвея (``gateway``): платформы обмена сообщениями, доступ,
+    #: режим хода. Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.gateway.config`, чтобы схема не тянула адаптеры платформ.
+    gateway: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -339,6 +362,7 @@ class Config:
         runs = RunsConfig.from_dict(data.get("runs"))
         subagents = _parse_subagents(data.get("subagents"))
         backends = _parse_backends(data.get("backends"))
+        gateway = _parse_gateway(data.get("gateway"))
         return cls(
             model=model,
             memory=memory,
@@ -354,6 +378,7 @@ class Config:
             runs=runs,
             subagents=subagents,
             backends=backends,
+            gateway=gateway,
         )
 
 
