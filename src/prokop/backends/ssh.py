@@ -318,6 +318,13 @@ class SSHOptions:
             )
         object.__setattr__(self, "host", host)
 
+        # Дробный или булев порт — ошибка, а не молчаливое округление до
+        # целого: `22.5` исполнялось бы на порту `22` без единого сообщения.
+        if isinstance(self.port, bool) or (
+            isinstance(self.port, float) and not self.port.is_integer()
+        ):
+            raise InfrastructureError(f"некорректный порт ssh: {self.port!r}")
+
         try:
             port = int(self.port)
         except (TypeError, ValueError) as exc:
@@ -417,7 +424,14 @@ def _normalize_ssh_options(value: Any) -> tuple[tuple[str, str], ...]:
     elif isinstance(value, str):
         items = [value]
     else:
-        items = list(value)
+        try:
+            items = list(value)
+        except TypeError as exc:
+            # Число/объект вместо списка: иначе получился бы TypeError из
+            # недр разбора, а не ошибка конфигурации с понятным текстом.
+            raise InfrastructureError(
+                f"опция ssh должна быть словарём, строкой или списком пар: {value!r}"
+            ) from exc
 
     pairs: list[tuple[str, str]] = []
     for item in items:
