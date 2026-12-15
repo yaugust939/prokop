@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Callable, Iterable
 
 #: Чем заменяется скрытое значение.
 MASK = "***"
@@ -45,6 +45,72 @@ _SECRET_REPLACERS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 #: Граница camelCase: ``apiKey`` → ``api_Key`` перед разбором на части.
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+#: Заголовок Authorization целиком (сохраняем слово Bearer/Basic, значение — ``***``).
+_AUTHORIZATION_RE = re.compile(
+    r"""(?ix)(\bauthorization\b\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?)([^"'\r\n,;}]+)"""
+)
+
+#: ``sk-***`` после mask_text приводим к полному ``***``.
+_SK_MASKED_RE = re.compile(r"\bsk-\*{3}\b")
+
+#: Поля с именами *key*/*token*/*secret*/*password* в тексте (в т.ч. JSON).
+_SECRET_FIELD_RE = re.compile(
+    r"""(?ix)(["']?[A-Za-z0-9_.-]*(?:key|token|secret|password)[A-Za-z0-9_.-]*["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)"""
+)
+
+
+def _secret_values(secrets: Any) -> list[str]:
+    """Развернуть аргумент ``secrets`` в список непустых строк (длинные первыми)."""
+    if secrets is None:
+        return []
+    if isinstance(secrets, (str, bytes)):
+        items: Iterable[Any] = [secrets]
+    else:
+        try:
+            items = list(secrets)
+        except TypeError:
+            items = [secrets]
+    values: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, (bytes, bytearray)):
+            text = item.decode("utf-8", errors="ignore")
+        else:
+            text = str(item)
+        if text:
+            values.append(text)
+    return sorted(set(values), key=len, reverse=True)
+
+
+def make_scrubber(secrets: Iterable[str] = ()) -> Callable[[Any], str]:
+    """Собрать функцию редакции для известных значений секретов и шаблонов.
+
+    Возвращаемая функция принимает текст (или любое значение, приводимое к
+    строке) и возвращает строку, где:
+
+    - значения из ``secrets`` заменены на ``***``;
+    - шаблоны ``sk-...``, ``Bearer ...``, ``Authorization: ...``,
+      ``ghp_...``, флаги/присваивания ``--token``/``KEY=`` и поля с именами
+      ``*key*``, ``*token*``, ``*secret*``, ``*password*`` замаскированы.
+
+    Пустой ``secrets`` допустим: шаблоны всё равно применяются.
+    """
+    values = _secret_values(secrets)
+
+    def scrub(text: Any) -> str:
+        if text is None:
+            return ""
+        result = mask_text(str(text))
+        result = _SK_MASKED_RE.sub(MASK, result)
+        result = _AUTHORIZATION_RE.sub(r"\1" + MASK, result)
+        result = _SECRET_FIELD_RE.sub(r"\1" + MASK, result)
+        for secret in values:
+            result = result.replace(secret, MASK)
+        return result
+
+    return scrub
 
 
 def mask_text(text: str) -> str:
@@ -93,6 +159,7 @@ __all__ = [
     "MASK",
     "SECRET_KEY_PARTS",
     "is_secret_key",
+    "make_scrubber",
     "mask_payload",
     "mask_text",
 ]

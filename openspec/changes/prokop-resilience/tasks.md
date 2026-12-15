@@ -21,19 +21,19 @@
 - [x] T01.3 `parse_retry_after` (секунды, строка, HTTP-date, mapping заголовков), `key_id_of = sha256[:8]`, `scrub_secret`
 - [x] T01.4 `str`/`repr` ошибки не содержат значений ключей; тесты без сети (`test_provider_errors.py`)
 
-## T02 — Пул ключей (M)
+## T02 — Транспорт (M) — выполнено
 
-- [ ] T02.1 `providers/keypool.py`: пул поверх `profile.env_vars` и `providers.<имя>.keys` (ссылки `env:ИМЯ`), стратегии `fill_first`/`round_robin`
-- [ ] T02.2 429: ключ на кулдаун (по `Retry-After` или экспоненциально от 30 с), немедленный следующий ключ без смены провайдера
-- [ ] T02.3 401/403: ключ помечается нерабочим до перезапуска/`doctor`, событие в трассу и health
-- [ ] T02.4 Совместимость: одиночный `*_API_KEY` и `src/.env` — пул из одного ключа; `key_id` вместо значений; тесты без сети
+- [x] T02.1 `transport/http_transport.py`: при статусе ≥400 и сетевых ошибках `httpx` поднимать `ProviderError` через `classify_status`/`classify_exception`/`parse_retry_after`; `Retry-After` пробрасывается в `retry_after`; значения ключа не попадают в `str(exc)`
+- [x] T02.2 `transport/base.py` + `http_transport.py`: аддитивное `ModelResponse.usage_present: bool = False`; HTTP ставит `True`, когда в JSON есть `usage`; токены остаются `int`
+- [x] T02.3 Одна попытка на вызов модели (никаких ретраев в транспорте); строковые ошибки `RuntimeError("429: ...")` в `loop/errors.py` не ломаются — маппинг `ProviderError` в `ErrorKind` делает T08
+- [x] T02.4 Тесты без сети (`test_http_transport_errors.py`): 503 → 1 запрос и `transient/503`, 429 + `Retry-After: 7`, 401/403 `auth`, 400 `invalid`, `usage_present`, секрет не в `str(exc)`
 
-## T03 — Здоровье провайдеров (M)
+## T03 — Пул ключей (M) — выполнено
 
-- [ ] T03.1 `providers/health.py`: состояние провайдеров/ключей в памяти (кулдауны с удвоением до `max_cooldown_s`, нерабочие ключи, пробный запрос)
-- [ ] T03.2 Best-effort атомарная запись `state/health.json` (без создания `state/` без нужды); чтение из другого процесса
-- [ ] T03.3 Повреждённый/недоступный файл не прерывает ход (ошибка в лог, состояние в памяти)
-- [ ] T03.4 Тесты: кулдаун и удвоение, пробный запрос, отсутствие значений ключей в файле
+- [x] T03.1 `providers/keypool.py`: `KeyPool` поверх `profile.env_vars`, `ProviderSettings.env_vars`/`keys` и явных аргументов; ссылки `env:ИМЯ` нормализуются; значения читаются из переданного `env` (пустой env не падает); стратегии `fill_first`/`round_robin`
+- [x] T03.2 `acquire()/next()`, `mark_rate_limited(key_id, retry_after)` (кулдаун до `now+retry_after` с потолком `retry_after_cap_s`, без `Retry-After` — от 30 с с удвоением), `mark_auth_failed` (disable до `reset`), `mark_ok`; если все ключи недоступны — `acquire()` возвращает `None`; инъекция часов `now_fn`
+- [x] T03.3 `snapshot()`/`repr`/логи/ошибки содержат только `key_id`, состояние и `cooldown_until`; канареечные значения ключей не встречаются
+- [x] T03.4 Тесты без сети (`test_keypool.py`): 429 → следующий ключ без ожидания, `Retry-After` и потолок, 401 → disable, `fill_first` vs `round_robin`, одиночный ключ, пустой env
 
 ## T04 — Конфиг и пути (M) — выполнено
 
@@ -44,23 +44,24 @@
 - [x] T04.5 `paths.py`: `TRACES_DIR`, `STATE_DIR`, `HEALTH_FILENAME`, `resolve_traces_path`/`resolve_state_path`/`resolve_health_path` по профилю (без создания каталогов)
 - [x] T04.6 Тесты `test_resilience_config.py`: дефолты, строгий разбор, round-trip YAML, пути по профилю различаются
 
-## T05 — `ResilientTransport` и ретраи (M)
+## T05 — `ResilientTransport`, здоровье и фабрика (M)
 
 - [ ] T05.1 `providers/resilient.py`: декоратор над `ModelTransport`, политика `max_attempts`, полный jitter `random(0, min(cap, base*2^n))`, `Retry-After` с потолком `retry_after_cap_s`
 - [ ] T05.2 Учёт задержек в бюджете настенных часов хода; `max_wait_s` на фолбэк внутри хода
-- [ ] T05.3 Ротация ключей и фолбэк по `triggers`; залипание запасного провайдера до конца хода; возврат к первичному в следующем ходе
+- [ ] T05.3 Ротация ключей через `KeyPool` и фолбэк по `triggers`; залипание запасного провайдера до конца хода; возврат к первичному в следующем ходе
 - [ ] T05.4 Понятная финальная ошибка исчерпания цепочки: статус `failed`, категория, сессия освобождена, секреты вырезаны
-- [ ] T05.5 Фабрика транспорта по конфигу: без секций возвращает прежний транспорт (байт-идентичные запросы, без побочных эффектов)
-- [ ] T05.6 Тесты: число HTTP-запросов ≤ `max_attempts` (без перемножения), задержки/`Retry-After`, сценарии фолбэка без сети
+- [ ] T05.5 `providers/health.py`: состояние провайдеров/ключей в памяти (кулдауны с удвоением до `max_cooldown_s`, нерабочие ключи, пробный запрос); best-effort атомарная запись `state/health.json` без создания `state/` без нужды; чтение из другого процесса; повреждённый файл не прерывает ход
+- [ ] T05.6 `providers/factory.py`: фабрика транспорта по конфигу; без секций возвращает прежний транспорт (байт-идентичные запросы, без побочных эффектов)
+- [ ] T05.7 Тесты: число HTTP-запросов ≤ `max_attempts` (без перемножения), задержки/`Retry-After`, сценарии фолбэка, health без значений ключей
 
-## T06 — Трасса хода (L)
+## T06 — Трасса хода и `make_scrubber` (L) — выполнено
 
-- [ ] T06.1 `trace/` (кроме `config.py`): схема `v1`, JSONL append-only, сброс после каждого события, общие поля событий, `traces/<session_id>.jsonl`
-- [ ] T06.2 Включение только при `trace.enabled: true`; без секции каталог `traces/` не создаётся; `trace_path=null`
-- [ ] T06.3 Режимы `metadata|redacted|full`; редакция секретов на записи (`sk-...`, `Bearer`, `*key*/*token*/*secret*/password`, значения env ключей)
-- [ ] T06.4 Усечение больших значений по `max_value_bytes` с длиной и sha256 полного; ретеншн по `retention_days` и `max_mb` (активная сессия не затрагивается)
-- [ ] T06.5 Ошибка записи не прерывает ход; счётчик `trace_write_errors`; подагенты (`parent_turn_id`, `depth`)
-- [ ] T06.6 Тесты: полный ход, все типы событий, `seq` растёт, секреты отсутствуют в любом режиме, диск недоступен, ретеншн
+- [x] T06.1 `trace/schema.py`: `TRACE_VERSION=1`, типы событий, общие поля, `REQUIRED_FIELDS_BY_TYPE`, `TraceVersionError`/`TraceValidationError`, `validate_event`/`make_event`
+- [x] T06.2 `trace/writer.py`: `TraceWriter` append-only JSONL (`ensure_ascii=False`, `\n`), растущий `seq`, flush на запись, файл `<traces_dir>/<session_id>.jsonl` и `turn-<turn_id>.jsonl`, `close()`; ошибка записи не прерывает ход (warning + `trace_write_errors`)
+- [x] T06.3 `security/redact.py`: `make_scrubber(secrets)` (значения ключей + `sk-...`/`Bearer`/`Authorization`/`*key*/*token*/*secret*/*password*`); режимы `metadata|redacted|full`, редакция на записи во всех режимах включая `full`
+- [x] T06.4 Усечение значений > `max_value_bytes` с `len`/`sha256`/`preview`; `trace/retention.py`: удаление по `retention_days` и `max_mb`, активный файл не трогается; каталог без трассы не создаётся
+- [x] T06.5 `trace/reader.py`: чтение событий (`TraceVersionError` при `v != 1`), фильтры по типу/`turn_id`, `export_trace` в `jsonl|md`
+- [x] T06.6 Тесты (`test_trace_schema.py`, `test_trace_writer.py`, `test_trace_retention.py`): `seq` растёт, `v=2` → ошибка, канарейка отсутствует во всех режимах, усечение 1 МБ, ретеншн и активный файл, ошибка записи
 
 ## T07 — Hooks (M)
 
@@ -70,12 +71,10 @@
 - [ ] T07.4 Слив очереди в разовых запусках (`drain_timeout_s`), `hook_error: drain_timeout`; без наблюдателей фоновых задач нет
 - [ ] T07.5 Тесты: зависший hook не задерживает ход, исключение не ломает ход и других наблюдателей, очередь переполняется без блокировки
 
-## T08 — Транспорт (M)
+## T08 — Обработка ошибок в цикле (M)
 
-- [ ] T08.1 `transport/http_transport.py`: при сбое поднимать `ProviderError` (категория, статус, `retry_after`, провайдер, `key_id`) через `classify_status`/`parse_retry_after`, вместо `RuntimeError`
-- [ ] T08.2 Ровно одна попытка на вызов модели; повтор — только в `ResilientTransport`
-- [ ] T08.3 Статистика: `prompt_tokens`/`completion_tokens` в `ModelResponse`; при отсутствии `usage` — `null` (`None`), а не `0`; совместимость существующих фикстур
-- [ ] T08.4 Тесты без сети: 429 с `Retry-After`, 5xx, сетевая ошибка `httpx`, отсутствие повторов в транспорте, `null`-токены
+- [ ] T08.1 `loop/errors.py`: маппинг `ProviderError` в `ErrorKind` (категории `rate_limit`/`transient`/`network` → retryable, `auth`/`invalid`/`context` → неретраемые), сохраняя разбор строк `RuntimeError("429: ...")` для старых тестов
+- [ ] T08.2 `loop/errors.py`: `backoff_delay`/`retry_transient` не дублируют политику `ResilientTransport`; тесты маппинга и старых строк
 
 ## T09 — Цикл хода и хранилище (M)
 
