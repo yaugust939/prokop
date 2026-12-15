@@ -103,6 +103,8 @@ class RoutedTransport(ModelTransport):
         self.transport_timeout = (
             180.0 if transport_timeout is None else float(transport_timeout)
         )
+        #: Остаток настенного бюджета, переданный циклом на время вызова.
+        self._max_wait_s: Optional[float] = None
 
         self._candidates: tuple[ModelRef, ...] = decision.refs()
         if not self._candidates:
@@ -114,6 +116,7 @@ class RoutedTransport(ModelTransport):
         # Кеш транспортов по имени провайдера (ленивая сборка).
         self._transports: dict[str, Any] = {}
         self._factory_calls = 0
+        self._handles_retries_override: Optional[bool] = None
         #: Одноразовый даунгрейд-вызов при исчерпанном бюджете.
         self._downgrade_used = False
         self._budget_downgrade_active = False
@@ -130,6 +133,80 @@ class RoutedTransport(ModelTransport):
         self._fallbacks: list[dict[str, str]] = []
 
     # --- служебное ---------------------------------------------------------
+
+    @property
+    def handles_retries(self) -> bool:
+        """Владеет ли роутер ретраями кандидатов (фабрика пометила их resilient).
+
+        Когда кандидаты собраны через устойчивую фабрику (``ResilientTransport``
+        с ``max_attempts``), цикл хода не должен оборачивать вызов в старую
+        тройку повторов: иначе попытки перемножаются. Источники признака:
+        явный override, атрибут фабрики (или её связанного объекта), уже
+        собранные транспорты-кандидаты.
+        """
+        if self._handles_retries_override is not None:
+            return bool(self._handles_retries_override)
+        marker = getattr(self._transport_factory, "handles_retries", None)
+        if marker is not None:
+            return bool(marker)
+        owner = getattr(self._transport_factory, "__self__", None)
+        if owner is not None:
+            owner_marker = getattr(owner, "handles_retries", None)
+            if owner_marker is not None:
+                return bool(owner_marker)
+        for transport in self._transports.values():
+            if bool(getattr(transport, "handles_retries", False)):
+                return True
+        return False
+
+    @handles_retries.setter
+    def handles_retries(self, value: Any) -> None:
+        self._handles_retries_override = bool(value)
+
+    def begin_turn(self) -> None:
+        """Начать новый ход: снова первый кандидат маршрута."""
+        self._index = 0
+        self._refresh_profile()
+
+    def _apply_wait_cap(self, transport: Any) -> list[tuple[Any, str, Any]]:
+        """Передать остаток бюджета настенных часов вложенному транспорту."""
+        cap = self._max_wait_s
+        if (
+            cap is None
+            or isinstance(cap, bool)
+            or not isinstance(cap, (int, float))
+            or cap < 0
+        ):
+            return []
+        restore: list[tuple[Any, str, Any]] = []
+        for attr in ("_max_wait_s", "max_wait_s"):
+            if not hasattr(transport, attr):
+                continue
+            try:
+                old = getattr(transport, attr)
+            except Exception:  # noqa: BLE001
+                continue
+            if old is not None and (
+                isinstance(old, bool) or not isinstance(old, (int, float))
+            ):
+                continue
+            new = float(cap) if old is None else min(float(old), float(cap))
+            if old is not None and float(old) == new:
+                continue
+            try:
+                setattr(transport, attr, new)
+                restore.append((transport, attr, old))
+            except Exception:  # noqa: BLE001 — атрибут только для чтения
+                pass
+        return restore
+
+    @staticmethod
+    def _restore_wait_cap(restore: list[tuple[Any, str, Any]]) -> None:
+        for transport, attr, old in restore:
+            try:
+                setattr(transport, attr, old)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _profile_for(self, ref: ModelRef) -> ProviderProfile:
         getter = getattr(self.registry, "get", None)
@@ -256,6 +333,7 @@ class RoutedTransport(ModelTransport):
                 ):
                     call_config.reasoning_effort = spec.reasoning_effort
 
+            wait_restore = self._apply_wait_cap(transport)
             try:
                 response = await transport.call(call_config)
             except BudgetExhaustedError:
@@ -285,6 +363,8 @@ class RoutedTransport(ModelTransport):
                     self._refresh_profile()
                     continue
                 raise
+            finally:
+                self._restore_wait_cap(wait_restore)
 
             return self._accept(ref, spec, response, entry)
 

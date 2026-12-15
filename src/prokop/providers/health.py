@@ -223,7 +223,7 @@ class HealthState:
         if self.path is None:
             return
         if not self.path.exists():
-            log.warning("health: файл состояния %s не найден; пустое состояние", self.path)
+            log.debug("health: файл состояния %s не найден; пустое состояние", self.path)
             self.providers = {}
             return
         try:

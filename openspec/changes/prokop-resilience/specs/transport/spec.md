@@ -32,12 +32,12 @@
 
 ### Requirement: Разбор статистики использования
 
-Транспорт SHALL разбирать `prompt_tokens` и `completion_tokens` из ответа провайдера и SHALL передавать их в `ModelResponse`; при отсутствии статистики значения SHALL быть `null`, а не нулём.
+Транспорт SHALL разбирать `prompt_tokens` и `completion_tokens` из ответа провайдера и SHALL передавать их в `ModelResponse` как целые числа; отсутствие блока `usage` обозначается флагом `ModelResponse.usage_present == False`, при этом `tokens_in` и `tokens_out` остаются `0` (контракт T02.2, не `None`). В трассе (`model_call`) и сводке `usage` недоступные значения SHALL отображаться как `null` (`None`).
 
 #### Scenario: Обычный ответ с токенами
 - **WHEN** провайдер вернул `usage` с `prompt_tokens` и `completion_tokens`
-- **THEN** `ModelResponse` содержит эти значения и они доступны сводке `usage`
+- **THEN** `ModelResponse` содержит эти значения, `usage_present == True`, и они доступны сводке `usage`
 
 #### Scenario: Статистики нет
 - **WHEN** провайдер не вернул `usage`
-- **THEN** `tokens_in` и `tokens_out` равны `null` (`None`), а не нулю
+- **THEN** `ModelResponse.usage_present == False`, `tokens_in == 0` и `tokens_out == 0`; в трассе `model_call` `tokens_in`/`tokens_out` равны `null`, а не нулю

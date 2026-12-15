@@ -15,8 +15,9 @@
 
 from __future__ import annotations
 
+import os
 import re
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 #: Чем заменяется скрытое значение.
 MASK = "***"
@@ -24,6 +25,23 @@ MASK = "***"
 #: Части имени ключа, значение которого скрывается целиком.
 SECRET_KEY_PARTS = frozenset(
     {"token", "key", "secret", "password", "authorization", "apikey"}
+)
+
+#: Диагностические поля, которые не являются секретами, хотя содержат «key»/«token».
+NON_SECRET_KEYS = frozenset(
+    {
+        "key_id",
+        "keyid",
+        "key_ids",
+        "keyids",
+        "api_key_id",
+        "apikey_id",
+        "token_id",
+        "tokens_in",
+        "tokens_out",
+        "tokens_count",
+        "max_tokens",
+    }
 )
 
 #: Замены для значений секретов внутри текста (флаги, переменные, токены).
@@ -55,9 +73,39 @@ _AUTHORIZATION_RE = re.compile(
 _SK_MASKED_RE = re.compile(r"\bsk-\*{3}")
 
 #: Поля с именами *key*/*token*/*secret*/*password* в тексте (в т.ч. JSON).
+#: Имя поля сопоставляется целиком и проверяется :func:`is_secret_key` в
+#: обработчике: диагностические поля (``key_id``, ``tokens_in``) не трогаются,
+#: а кавычки JSON сохраняются, чтобы строка оставалась валидным JSON.
 _SECRET_FIELD_RE = re.compile(
-    r"""(?ix)(["']?[A-Za-z0-9_.-]*(?:key|token|secret|password)[A-Za-z0-9_.-]*["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)"""
+    r"""(?ix)
+    (?P<prefix>(?P<q>["']?)(?P<name>[A-Za-z0-9_.-]+)(?P=q)\s*[:=]\s*)
+    (?:
+        "(?P<dq>[^"\\]*(?:\\.[^"\\]*)*)"
+      | '(?P<sq>[^'\\]*(?:\\.[^'\\]*)*)'
+      | (?P<bare>[^\s"',;}\]]+)
+    )
+    """
 )
+
+
+def _mask_secret_field(match: "re.Match[str]") -> str:
+    """Заменить значение секретного поля, сохранив кавычки префикса/JSON."""
+    name = match.group("name")
+    if not is_secret_key(name):
+        return match.group(0)
+    prefix = match.group("prefix")
+    quote = match.group("q") or ""
+    if match.group("dq") is not None:
+        return f'{prefix}"{MASK}"'
+    if match.group("sq") is not None:
+        return f"{prefix}'{MASK}'"
+    if quote == '"':
+        return f'{prefix}"{MASK}"'
+    if quote == "'":
+        return f"{prefix}'{MASK}'"
+    if match.group("bare") == MASK:
+        return match.group(0)
+    return prefix + MASK
 
 
 def _secret_values(secrets: Any) -> list[str]:
@@ -105,7 +153,7 @@ def make_scrubber(secrets: Iterable[str] = ()) -> Callable[[Any], str]:
         result = mask_text(str(text))
         result = _SK_MASKED_RE.sub(MASK, result)
         result = _AUTHORIZATION_RE.sub(r"\1" + MASK, result)
-        result = _SECRET_FIELD_RE.sub(r"\1" + MASK, result)
+        result = _SECRET_FIELD_RE.sub(_mask_secret_field, result)
         for secret in values:
             result = result.replace(secret, MASK)
         return result
@@ -131,7 +179,62 @@ def is_secret_key(key: Any) -> bool:
     """Указывает ли имя ключа на секрет (тогда значение скрывается целиком)."""
     if not isinstance(key, str):
         return False
+    normalized = key.strip().lower().replace("-", "_")
+    if normalized in NON_SECRET_KEYS:
+        return False
     return any(part in SECRET_KEY_PARTS for part in _key_parts(key))
+
+
+def env_secret_values(
+    env: Optional[Mapping[str, Any]] = None,
+    names: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Значения секретов из окружения: явные имена + эвристика по суффиксу.
+
+    ``names`` — явно настроенные имена переменных (например, из
+    ``providers.<имя>.keys`` или ``profile.env_vars``); они берутся независимо
+    от того, как называется переменная. Дополнительно собираются значения
+    переменных с суффиксами ``KEY``/``TOKEN``/``SECRET``/``PASSWORD``.
+    """
+    source: Mapping[str, Any] = os.environ if env is None else env
+    values: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: Any) -> None:
+        text = str(name or "").strip()
+        if text.lower().startswith("env:"):
+            text = text[4:].strip()
+        if not text:
+            return
+        value = source.get(text)
+        if value and isinstance(value, (str, bytes, bytearray)):
+            value_text = (
+                value.decode("utf-8", "ignore")
+                if isinstance(value, (bytes, bytearray))
+                else str(value)
+            )
+            if value_text and value_text not in seen:
+                seen.add(value_text)
+                values.append(value_text)
+
+    if names is not None:
+        for name in names:
+            _add(name)
+    for name, value in source.items():
+        if not isinstance(value, (str, bytes, bytearray)):
+            continue
+        value_text = (
+            value.decode("utf-8", "ignore")
+            if isinstance(value, (bytes, bytearray))
+            else str(value)
+        )
+        if len(value_text) < 6 or value_text in seen:
+            continue
+        upper = str(name).upper()
+        if upper.endswith(("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            seen.add(value_text)
+            values.append(value_text)
+    return sorted(values, key=len, reverse=True)
 
 
 def mask_payload(obj: Any) -> Any:
@@ -157,7 +260,9 @@ def mask_payload(obj: Any) -> Any:
 
 __all__ = [
     "MASK",
+    "NON_SECRET_KEYS",
     "SECRET_KEY_PARTS",
+    "env_secret_values",
     "is_secret_key",
     "make_scrubber",
     "mask_payload",

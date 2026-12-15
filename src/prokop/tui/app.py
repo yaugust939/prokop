@@ -20,7 +20,9 @@ from prokop.cli.commands import (
     EXIT_USAGE,
     CliError,
     Context,
+    _cli_hooks,
     build_session_runtime,
+    prepare_trace_writer,
     resolve_credentials,
     run_turn_once,
 )
@@ -214,7 +216,13 @@ async def _loop_async(
     ходами после ответа.
     """
     reader = read_line if read_line is not None else _prompt_toolkit_reader()
+    config = ctx.config_loader(ctx.home)
     hook_sink = _resolve_hooks(ctx, hooks, lifecycle_hooks)
+    own_hooks: Any = None
+    own_hooks_cfg: Any = None
+    if hook_sink is None:
+        own_hooks, own_hooks_cfg = _cli_hooks(config)
+        hook_sink = own_hooks
 
     registry = ctx.registry_factory()
     registry.discover()
@@ -227,9 +235,43 @@ async def _loop_async(
     current_key = api_key
     current_model = model_name
 
-    config = ctx.config_loader(ctx.home)
+    trace_writer: Optional[Any] = None
+    trace_session_id: Optional[str] = None
+
+    def _ensure_trace(session_id: Optional[str]) -> Optional[Any]:
+        nonlocal trace_writer, trace_session_id
+        if not session_id:
+            return trace_writer
+        if trace_writer is not None and trace_session_id == session_id:
+            return trace_writer
+        if trace_writer is not None:
+            try:
+                trace_writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+            trace_writer = None
+        writer, _, _ = prepare_trace_writer(ctx, config, session_id=session_id)
+        trace_writer = writer
+        trace_session_id = session_id if writer is not None else None
+        return trace_writer
+
+    def _close_trace() -> None:
+        nonlocal trace_writer, trace_session_id
+        if trace_writer is not None:
+            try:
+                trace_writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        trace_writer = None
+        trace_session_id = None
+
     runtime = build_session_runtime(
-        ctx, config, current_profile, current_key, current_model
+        ctx,
+        config,
+        current_profile,
+        current_key,
+        current_model,
+        hooks=hook_sink,
     )
 
     try:
@@ -253,6 +295,7 @@ async def _loop_async(
 
             if outcome.action == ACTION_HANDLED:
                 if previous_session is not None and state.session_id is None:
+                    _close_trace()
                     await _emit_lifecycle(
                         hook_sink,
                         SessionEndEvent(
@@ -287,6 +330,7 @@ async def _loop_async(
             _ensure_session(store, state)
             if state.session_id:
                 store.add_message(state.session_id, "user", outcome.text)
+            writer = _ensure_trace(state.session_id)
 
             streamed: list[str] = []
 
@@ -303,6 +347,9 @@ async def _loop_async(
                 history=state.history,
                 callbacks=StreamCallbacks(on_text=on_text),
                 runtime=runtime,
+                session_id=state.session_id,
+                trace_writer=writer,
+                hooks=hook_sink,
             )
 
             if result.failed:
@@ -320,7 +367,16 @@ async def _loop_async(
 
             state.history = list(result.messages or [])
             if runtime is not None:
-                await _deliver_ready(ctx, runtime, current_profile, current_key, current_model, state)
+                await _deliver_ready(
+                    ctx,
+                    runtime,
+                    current_profile,
+                    current_key,
+                    current_model,
+                    state,
+                    trace_writer=writer,
+                    hooks=hook_sink,
+                )
         if state.session_id is not None:
             await _emit_lifecycle(
                 hook_sink,
@@ -332,9 +388,19 @@ async def _loop_async(
                 ),
             )
     finally:
+        _close_trace()
         if runtime is not None:
             await runtime.aclose()
         store.close()
+        if own_hooks is not None and own_hooks_cfg is not None:
+            try:
+                own_hooks.drain(own_hooks_cfg.drain_timeout_s)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                own_hooks.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def _deliver_ready(
@@ -344,6 +410,9 @@ async def _deliver_ready(
     api_key: str,
     model_name: str,
     state: TuiState,
+    *,
+    trace_writer: Optional[Any] = None,
+    hooks: Optional[Any] = None,
 ) -> None:
     """Доставить готовые сводки субагентов отдельными ходами."""
 
@@ -356,6 +425,9 @@ async def _deliver_ready(
             prompt,
             history=hist,
             runtime=runtime,
+            session_id=state.session_id,
+            trace_writer=trace_writer,
+            hooks=hooks,
         )
 
     delivered = await deliver_pending(

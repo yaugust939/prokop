@@ -49,6 +49,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -143,6 +144,7 @@ class GatewayRuntime:
         voice_ingest: Any = None,
         lifecycle_hooks: Optional[Any] = None,
         hooks: Optional[Any] = None,
+        trace_retention: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.adapters: list[PollingAdapter] = self._polling_adapters(adapters)
         self.run_turn = run_turn
@@ -171,6 +173,9 @@ class GatewayRuntime:
         if lifecycle_hooks is None and hooks is not None and seam_hooks is None:
             lifecycle_hooks = hooks
         self.lifecycle_hooks = lifecycle_hooks
+        #: Ретеншн трасс (opt-in): синхронный/асинхронный вызов на старте и раз в сутки.
+        self.trace_retention = trace_retention
+        self._trace_retention_at: Optional[float] = None
         self.gateway = Gateway(
             self._tracked_turn,
             authorizer=authorizer,
@@ -231,6 +236,26 @@ class GatewayRuntime:
 
     # --- запуск цикла -------------------------------------------------------
 
+    async def _maybe_trace_retention(self, *, force: bool = False) -> None:
+        """Запустить ретеншн трасс при старте и не чаще раза в сутки."""
+        callback = self.trace_retention
+        if callback is None:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and self._trace_retention_at is not None
+            and now - self._trace_retention_at < 86400.0
+        ):
+            return
+        self._trace_retention_at = now
+        try:
+            result = callback()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001 — ретеншн не роняет гейтвей
+            self.log.warning("trace retention: ошибка обслуживания: %s", exc)
+
     async def run(self, once: bool = False) -> None:
         """Подключиться, опрашивать платформы до остановки (``once`` — проход)."""
         self._acquire_lock()
@@ -239,11 +264,13 @@ class GatewayRuntime:
         self._drain_task = None
         self._mark_started()
         self._save_state()
+        await self._maybe_trace_retention(force=True)
         try:
             await self._connect_all()
             self._restore_cursors()
             await self.resume_pending()
             while not self._stopping:
+                await self._maybe_trace_retention()
                 await self._poll_round()
                 if once:
                     break
@@ -688,6 +715,22 @@ class GatewayRuntime:
                 await self.gateway.emit_session_end_all("stop")
             except Exception as exc:  # noqa: BLE001 — hooks не мешают остановке
                 self.log.warning("lifecycle hooks: session_end не отправлен: %s", exc)
+            drain = getattr(self.lifecycle_hooks, "drain", None)
+            if callable(drain):
+                try:
+                    drained = drain()
+                    if inspect.isawaitable(drained):
+                        await drained
+                except Exception as exc:  # noqa: BLE001 — слив hooks не мешает остановке
+                    self.log.warning("lifecycle hooks: drain не выполнен: %s", exc)
+            close_hooks = getattr(self.lifecycle_hooks, "close", None)
+            if callable(close_hooks):
+                try:
+                    closed = close_hooks()
+                    if inspect.isawaitable(closed):
+                        await closed
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("lifecycle hooks: close не выполнен: %s", exc)
             await self._disconnect_all()
             self._save_state()
         finally:

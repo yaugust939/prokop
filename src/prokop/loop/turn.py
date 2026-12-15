@@ -51,6 +51,7 @@ from prokop.logging_setup import get_logger
 from prokop.memory.injection import inject_into_user_message
 from prokop.memory.manager import MemoryManager
 from prokop.providers.errors import ProviderError
+from prokop.security.redact import env_secret_values, make_scrubber
 from prokop.tools.dispatcher import (
     TOOL_ERROR_MARKER,
     handle_function_call,
@@ -181,6 +182,7 @@ class AgentTurn:
         parent_turn_id: Optional[str] = None,
         depth: int = 0,
         profile: Optional[str] = None,
+        secrets: Optional[Any] = None,
     ) -> None:
         self.transport = transport
         self.tool_registry = tool_registry
@@ -233,6 +235,8 @@ class AgentTurn:
         except (TypeError, ValueError):
             self.depth = 0
         self.profile_name = profile or provider or ""
+        #: Явные секреты для редакции ответа в hooks (дополняют env/ключи).
+        self._extra_secrets = list(secrets or ()) if not isinstance(secrets, str) else [secrets]
         #: Диспетчер hooks (наблюдатели) и opt-in писатель трассы.
         self.hooks = hooks or hook_dispatcher or lifecycle_hooks
         self._trace_writer = self._resolve_trace_writer(trace_writer, trace, trace_factory)
@@ -601,11 +605,22 @@ class AgentTurn:
 
     # --- основной цикл ----------------------------------------------------
 
+    def _begin_transport_turn(self) -> None:
+        """Сообщить транспорту о начале нового хода (сброс индекса/счётчиков)."""
+        begin = getattr(self.transport, "begin_turn", None)
+        if not callable(begin):
+            return
+        try:
+            begin()
+        except Exception as exc:  # noqa: BLE001 — сброс не отменяет ход
+            log.warning("транспорт: begin_turn не выполнен: %s", exc)
+
     async def run(self, user_input: str) -> TurnResult:
         """Выполнить ход до финального ответа или остановки."""
         result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
         self.budgets.start()
+        self._begin_transport_turn()
         self._journal("turn.start", turn_id=self.turn_id, session_id=self.session_id)
         self._trace_turn_start()
 
@@ -668,6 +683,7 @@ class AgentTurn:
         result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
         self.budgets.start()
+        self._begin_transport_turn()
         self._ensure_system_prompt()
         self._journal(
             "turn.resume",
@@ -853,8 +869,6 @@ class AgentTurn:
         return result
 
     def _turn_status(self, result: TurnResult) -> str:
-        if result.failed:
-            return "failed"
         if result.interrupted or result.paused:
             return "aborted"
         try:
@@ -862,11 +876,59 @@ class AgentTurn:
                 return "budget"
         except Exception:  # noqa: BLE001
             pass
+        if result.failed:
+            return "failed"
         return "ok"
+
+    def _response_scrubber(self):
+        """Редактор известных секретов для текста ответа в hook-событии."""
+        values = list(self._extra_secrets)
+        values.extend(env_secret_values())
+
+        def _collect(obj: Any, seen: set[int]) -> None:
+            if obj is None:
+                return
+            ident = id(obj)
+            if ident in seen:
+                return
+            seen.add(ident)
+            if isinstance(obj, str):
+                if len(obj) >= 6:
+                    values.append(obj)
+                return
+            if isinstance(obj, (list, tuple)):
+                for item in obj:
+                    _collect(item, seen)
+                return
+            if isinstance(obj, dict):
+                for item in obj.values():
+                    _collect(item, seen)
+                return
+            for attr in (
+                "api_key",
+                "inner",
+                "_inner",
+                "targets",
+                "_transports",
+                "transport",
+                "_cached_transports",
+            ):
+                try:
+                    value = getattr(obj, attr, None)
+                except Exception:  # noqa: BLE001
+                    value = None
+                if value is not None:
+                    _collect(value, seen)
+
+        _collect(self.transport, set())
+        return make_scrubber(values)
 
     async def _emit_turn_end_hook(self, result: TurnResult) -> None:
         if self.hooks is None:
             return
+        scrubber = self._response_scrubber()
+        raw_response = result.final_response
+        response = scrubber(raw_response) if raw_response is not None else None
         event = TurnEndEvent(
             session_id=self.session_id or "",
             turn_id=self.turn_id,
@@ -882,10 +944,14 @@ class AgentTurn:
             parent_turn_id=self.parent_turn_id,
             depth=self.depth,
             source=self.source,
-            response=result.final_response,
-            final_response=result.final_response,
+            response=response,
+            final_response=response,
             profile=self.profile_name,
         )
+        try:
+            result._turn_end_hook_emitted = True
+        except Exception:  # noqa: BLE001
+            pass
         await self._emit_hook(event)
 
     # --- гейты и журнал -----------------------------------------------------
@@ -1099,10 +1165,15 @@ class AgentTurn:
             for attr in ("_max_wait_s", "max_wait_s"):
                 if hasattr(transport, attr):
                     old = getattr(transport, attr)
-                    if isinstance(old, (int, float)) and not isinstance(old, bool):
+                    if old is None or (
+                        isinstance(old, (int, float)) and not isinstance(old, bool)
+                    ):
                         try:
                             restore.append((attr, old))
-                            setattr(transport, attr, min(float(old), max(0.0, remaining)))
+                            value = max(0.0, remaining)
+                            if isinstance(old, (int, float)) and not isinstance(old, bool):
+                                value = min(float(old), value)
+                            setattr(transport, attr, value)
                         except Exception:  # noqa: BLE001
                             pass
         try:
@@ -1187,18 +1258,34 @@ class AgentTurn:
             if getattr(response, "usage_present", False):
                 tokens_in = getattr(response, "tokens_in", None)
                 tokens_out = getattr(response, "tokens_out", None)
-        self._trace_event(
-            "model_call",
-            provider=provider,
-            model=model,
-            key_id=self._current_key_id(),
-            attempt=1 + retries_delta,
-            latency_ms=round(duration_ms, 3),
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            finish_reason=finish_reason,
-            error_category=error_category,
-        )
+        trace_fields: dict[str, Any] = {
+            "provider": provider,
+            "model": model,
+            "key_id": self._current_key_id(),
+            "attempt": 1 + retries_delta,
+            "latency_ms": round(duration_ms, 3),
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "finish_reason": finish_reason,
+            "error_category": error_category,
+        }
+        # В режиме capture: full пишем ответ модели — этого достаточно для
+        # ReplayTransport; редакцию секретов выполняет TraceWriter на записи.
+        writer = self._trace_writer
+        capture = str(getattr(writer, "capture", "") or "").lower()
+        if writer is not None and capture == "full" and response is not None:
+            trace_fields["response"] = {
+                "content": response.content,
+                "tool_calls": list(response.tool_calls or ()),
+                "reasoning": response.reasoning,
+                "finish_reason": response.finish_reason,
+                "tokens_in": response.tokens_in,
+                "tokens_out": response.tokens_out,
+                "model": getattr(response, "model", None),
+                "provider": getattr(response, "provider", None),
+                "usage_present": bool(getattr(response, "usage_present", False)),
+            }
+        self._trace_event("model_call", **trace_fields)
         return response, error
 
     def _response_cost(self, response: ModelResponse) -> float:

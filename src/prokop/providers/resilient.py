@@ -305,6 +305,20 @@ class ResilientTransport(ModelTransport):
         self.attempts = 0
         self._last_error: Optional[ProviderError] = None
 
+    def begin_turn(self) -> None:
+        """Начать новый ход: снова первичный провайдер и счётчики хода с нуля.
+
+        Внутри хода запасной провайдер остаётся залипшим (``_current_index``
+        меняется только в ``_switch``); вызов ``begin_turn`` перед каждым ходом
+        возвращает старт с первичного и обнуляет счётчики ``retries``/
+        ``provider_switches``/``attempts``, чтобы они относились к одному ходу.
+        """
+        self._current_index = 0
+        self.retries = 0
+        self.provider_switches = 0
+        self.attempts = 0
+        self._last_error = None
+
     # --- построение целей -------------------------------------------------
 
     def _coerce_target(self, entry: Any, primary_profile: Any) -> Optional[ProviderTarget]:

@@ -117,7 +117,7 @@ from prokop.runs import state as turn_state
 from prokop.runs.store import RunStore
 from prokop.security.audit import DEFAULT_TAIL, AuditLog
 from prokop.security.policy import SCOPE_NOTICE, Decision, SecurityPolicy
-from prokop.security.redact import mask_text
+from prokop.security.redact import env_secret_values, mask_text
 from prokop.skills import metrics as skill_metrics
 from prokop.skills.curator import Curator
 from prokop.skills.discovery import SkillStore, discover_skills
@@ -315,6 +315,18 @@ def _cli_providers_config(config: Config) -> Optional[ProvidersConfig]:
     return None
 
 
+def _cli_health_path(ctx: Context) -> Path:
+    """Путь ``state/health.json`` профиля контекста (без создания каталогов)."""
+    return Path(ctx.home) / STATE_DIR / HEALTH_FILENAME
+
+
+def _new_cli_health_state(ctx: Context, config: Config) -> Optional[HealthState]:
+    """Общее на процесс состояние здоровья, только если секция ``providers`` задана."""
+    if _cli_providers_config(config) is None:
+        return None
+    return HealthState(path=_cli_health_path(ctx))
+
+
 def _build_cli_resilient_transport(
     ctx: Context,
     config: Config,
@@ -325,6 +337,8 @@ def _build_cli_resilient_transport(
     registry: Optional[Any] = None,
     pconfig: Optional[ProvidersConfig] = None,
     chain: bool = True,
+    health: Optional[Any] = None,
+    health_path: Optional[Path] = None,
 ) -> Any:
     """Собрать ``ResilientTransport`` для CLI-хода; без секции ``providers`` — ``None``."""
     cfg = pconfig if pconfig is not None else _cli_providers_config(config)
@@ -343,15 +357,24 @@ def _build_cli_resilient_transport(
         transport_factory=ctx.transport_factory,
         timeout=180.0,
         chain=None if chain else [],
+        health=health,
+        health_path=None if health is not None else (health_path or _cli_health_path(ctx)),
     )
 
 
-def _router_transport_factory(ctx: Context, pconfig: ProvidersConfig) -> Any:
+def _router_transport_factory(
+    ctx: Context,
+    pconfig: ProvidersConfig,
+    *,
+    health: Optional[Any] = None,
+) -> Any:
     """Фабрика кандидатов роутера: оборачивает транспорт в ``ResilientTransport``.
 
     Цепочка ``providers.fallback`` не используется (``chain=[]``): при
     включённом роутере переключением владеет ``RoutedTransport``. Исходный
-    ``ctx.transport_factory`` не подменяется.
+    ``ctx.transport_factory`` не подменяется. Фабрика помечается
+    ``handles_retries=True``: роутер владеет повторами кандидатов, и цикл хода
+    не оборачивает вызов в старую тройку попыток.
     """
     base_factory = ctx.transport_factory
 
@@ -364,8 +387,11 @@ def _router_transport_factory(ctx: Context, pconfig: ProvidersConfig) -> Any:
             transport_factory=base_factory,
             timeout=180.0 if timeout is None else timeout,
             chain=[],
+            health=health,
+            health_path=None if health is not None else _cli_health_path(ctx),
         )
 
+    factory.handles_retries = True  # type: ignore[attr-defined]
     return factory
 
 
@@ -380,12 +406,80 @@ def _trace_secrets_from_env(env: Mapping[str, Any]) -> list[str]:
     return values
 
 
+def _configured_secret_names(config: Config, registry: Optional[Any] = None) -> list[str]:
+    """Имена переменных-секретов из явной конфигурации (без эвристики имени)."""
+    names: list[str] = []
+
+    def _add(raw: Any) -> None:
+        text = str(raw or "").strip()
+        if text.lower().startswith("env:"):
+            text = text[4:].strip()
+        if text and text not in names:
+            names.append(text)
+
+    try:
+        pconfig = _cli_providers_config(config)
+    except Exception:  # noqa: BLE001 — битая секция не мешает собрать имена
+        pconfig = None
+    if pconfig is not None:
+        for settings in pconfig.providers.values():
+            for item in settings.keys:
+                _add(item)
+            for item in settings.env_vars:
+                _add(item)
+    raw_section = getattr(config, "providers", None)
+    if isinstance(raw_section, dict):
+        for value in raw_section.values():
+            if not isinstance(value, dict):
+                continue
+            for field in ("keys", "env_vars"):
+                items = value.get(field)
+                if isinstance(items, (list, tuple)):
+                    for item in items:
+                        _add(item)
+    try:
+        model_section = getattr(config, "model", None)
+        _add(getattr(model_section, "api_key_env", None))
+    except Exception:  # noqa: BLE001
+        pass
+    if registry is not None:
+        try:
+            for profile in registry.list():
+                for item in getattr(profile, "env_vars", None) or ():
+                    _add(item)
+        except Exception:  # noqa: BLE001 — реестр только обогащает список
+            pass
+    return names
+
+
+def _trace_secrets(
+    ctx: Context,
+    config: Config,
+    registry: Optional[Any] = None,
+) -> list[str]:
+    """Значения секретов для редакции: явно настроенные имена + эвристика env."""
+    if registry is None:
+        try:
+            registry = ctx.registry_factory()
+            if hasattr(registry, "discover"):
+                registry.discover()
+        except Exception:  # noqa: BLE001 — редакция не зависит от реестра
+            registry = None
+    names = _configured_secret_names(config, registry)
+    values = env_secret_values(ctx.env, names=names)
+    for value in _trace_secrets_from_env(ctx.env):
+        if value not in values:
+            values.append(value)
+    return sorted(set(values), key=len, reverse=True)
+
+
 def _prepare_trace_writer(
     ctx: Context,
     config: Config,
     *,
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
+    registry: Optional[Any] = None,
 ) -> tuple[Optional[TraceWriter], TraceConfig, Optional[str]]:
     """Создать opt-in писатель трассы и применить ретеншн (best-effort)."""
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
@@ -394,7 +488,7 @@ def _prepare_trace_writer(
     if turn_id is None:
         turn_id = uuid4().hex
     traces_dir = Path(ctx.home) / TRACES_DIR
-    secrets = _trace_secrets_from_env(ctx.env)
+    secrets = _trace_secrets(ctx, config, registry)
     if session_id:
         writer = TraceWriter(
             traces_dir,
@@ -415,6 +509,10 @@ def _prepare_trace_writer(
     except Exception as exc:  # noqa: BLE001 — ретеншн не роняет CLI
         log.warning("Ретеншн трасс не выполнен: %s", exc)
     return writer, trace_cfg, turn_id
+
+
+#: Публичный псевдоним единой фабрики трассы для TUI/источников ходов.
+prepare_trace_writer = _prepare_trace_writer
 
 
 def _cli_hooks(config: Config) -> tuple[HookDispatcher, HooksConfig]:
@@ -578,6 +676,38 @@ def _target_from_routing(routing: Any, request: TaskRequest) -> TurnTarget:
     )
 
 
+def _fresh_transport_for_target(
+    ctx: Context,
+    config: Config,
+    target: Optional[TurnTarget],
+    *,
+    health: Optional[Any] = None,
+) -> Any:
+    """Транспорт на один ход для не-роутерной цели.
+
+    При заданной секции ``providers`` каждый ход получает свежий
+    ``ResilientTransport`` (свой индекс провайдера, счётчики и ключи пула) —
+    общий экземпляр между ходами/сессиями не переиспользуется. Для роутера
+    ``RoutedTransport`` уже создаётся свежим в :func:`_target_from_routing`.
+    """
+    if target is None:
+        return None
+    if getattr(target, "routing", None) is not None:
+        return target.transport
+    pconfig = _cli_providers_config(config)
+    if pconfig is not None:
+        return _build_cli_resilient_transport(
+            ctx,
+            config,
+            target.profile,
+            target.api_key,
+            target.model_name,
+            pconfig=pconfig,
+            health=health,
+        )
+    return target.transport
+
+
 def resolve_turn_target(
     ctx: Context,
     config: Config,
@@ -585,6 +715,7 @@ def resolve_turn_target(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     request: Optional[TaskRequest] = None,
+    health: Optional[Any] = None,
 ) -> TurnTarget:
     """Определить модель, ключ и транспорт хода.
 
@@ -599,7 +730,13 @@ def resolve_turn_target(
         )
         transport = (
             _build_cli_resilient_transport(
-                ctx, config, profile, api_key, model_name, pconfig=pconfig
+                ctx,
+                config,
+                profile,
+                api_key,
+                model_name,
+                pconfig=pconfig,
+                health=health,
             )
             if pconfig is not None
             else None
@@ -614,7 +751,7 @@ def resolve_turn_target(
     registry = ctx.registry_factory()
     registry.discover()
     routing_factory = (
-        _router_transport_factory(ctx, pconfig)
+        _router_transport_factory(ctx, pconfig, health=health)
         if pconfig is not None
         else ctx.transport_factory
     )
@@ -637,6 +774,7 @@ def resolve_turn_target(
                 model_name,
                 registry=registry,
                 pconfig=pconfig,
+                health=health,
             )
             if pconfig is not None
             else None
@@ -649,13 +787,7 @@ def resolve_turn_target(
         )
 
     req = request if request is not None else TaskRequest(text="")
-    target = _target_from_routing(routing, req)
-    if pconfig is not None and target.transport is not None:
-        try:
-            target.transport.handles_retries = True
-        except Exception:  # noqa: BLE001
-            pass
-    return target
+    return _target_from_routing(routing, req)
 
 
 def build_turn_memory(ctx: Context, config: Config) -> Optional[MemoryManager]:
@@ -692,6 +824,12 @@ def build_session_runtime(
     cost_per_1k_in: float = 0.0,
     cost_per_1k_out: float = 0.0,
     routing: Any = None,
+    trace_writer: Optional[Any] = None,
+    trace_factory: Optional[Any] = None,
+    hooks: Optional[Any] = None,
+    parent_turn_id: Optional[str] = None,
+    health: Optional[Any] = None,
+    health_path: Optional[Any] = None,
 ) -> Optional[SessionRuntime]:
     """Сессионный runtime делегирования; ``None`` — делегирование выключено."""
     if not _subagents_enabled(config):
@@ -705,6 +843,12 @@ def build_session_runtime(
         cost_per_1k_out=cost_per_1k_out,
         transport_factory=ctx.subagents_transport_factory,
         routing=routing,
+        trace_writer=trace_writer,
+        trace_factory=trace_factory,
+        hooks=hooks,
+        parent_turn_id=parent_turn_id,
+        health=health,
+        health_path=health_path,
     )
 
 
@@ -820,6 +964,10 @@ async def run_turn_once(
     routing: Any = None,
     trace_writer: Optional[Any] = None,
     hooks: Optional[Any] = None,
+    source: str = "cli",
+    parent_turn_id: Optional[str] = None,
+    depth: int = 0,
+    health: Optional[Any] = None,
 ) -> Any:
     """Один ход через транспорт ядра с памятью и инструментами профиля.
 
@@ -833,6 +981,8 @@ async def run_turn_once(
     привязывается к контексту только на время ``turn.run``.
     """
     config = ctx.config_loader(ctx.home)
+    pconfig = _cli_providers_config(config)
+    turn_id = turn_id or uuid4().hex
 
     # Корень навыков привязывается ДО сборки наборов: от него зависят
     # обработчики навыков (чтение/запись профиля хода), а не включение
@@ -858,7 +1008,6 @@ async def run_turn_once(
                 log.warning("Схемы инструментов памяти недоступны: %s", exc)
 
         if transport is None:
-            pconfig = _cli_providers_config(config)
             if pconfig is not None:
                 transport = _build_cli_resilient_transport(
                     ctx,
@@ -867,6 +1016,7 @@ async def run_turn_once(
                     api_key,
                     model_name,
                     pconfig=pconfig,
+                    health=health,
                 )
             if transport is None:
                 transport = ctx.transport_factory(
@@ -893,6 +1043,7 @@ async def run_turn_once(
         else:
             cost_per_1k_in = cost_per_1k_out = 0.0
         # Runtime делегирования: сессионный (передан) или на один ход.
+        runtime_parent_turn_id = parent_turn_id or turn_id
         if runtime is None:
             runtime = build_session_runtime(
                 ctx,
@@ -903,6 +1054,11 @@ async def run_turn_once(
                 cost_per_1k_in=cost_per_1k_in,
                 cost_per_1k_out=cost_per_1k_out,
                 routing=routing,
+                trace_writer=trace_writer,
+                hooks=hooks,
+                parent_turn_id=runtime_parent_turn_id,
+                health=health,
+                health_path=_cli_health_path(ctx) if pconfig is not None else None,
             )
         else:
             runtime.update_credentials(
@@ -910,6 +1066,11 @@ async def run_turn_once(
             )
             runtime.cost_per_1k_in = cost_per_1k_in
             runtime.cost_per_1k_out = cost_per_1k_out
+            if trace_writer is not None:
+                runtime.trace_writer = trace_writer
+            if hooks is not None:
+                runtime.hooks = hooks
+            runtime.parent_turn_id = runtime_parent_turn_id
         if runtime is not None:
             # Схема делегирования — последней: порядок стабилен для кэша.
             schemas = _delegation_last(schemas)
@@ -930,7 +1091,9 @@ async def run_turn_once(
         if gate is not None:
             turn_kwargs["gate"] = gate
             turn_kwargs["journal"] = journal
-        if turn_id is not None and (gate is not None or trace_writer is not None):
+        if turn_id is not None and (
+            gate is not None or trace_writer is not None or runtime is not None
+        ):
             turn_kwargs["turn_id"] = turn_id
         if session_id is not None:
             turn_kwargs["session_id"] = session_id
@@ -938,6 +1101,16 @@ async def run_turn_once(
             turn_kwargs["trace_writer"] = trace_writer
         if hooks is not None:
             turn_kwargs["hooks"] = hooks
+            try:
+                turn_kwargs["secrets"] = _trace_secrets(ctx, config)
+            except Exception:  # noqa: BLE001 — редакция hooks не отменяет ход
+                pass
+        if source and source != "cli":
+            turn_kwargs["source"] = source
+        if parent_turn_id is not None:
+            turn_kwargs["parent_turn_id"] = parent_turn_id
+        if depth:
+            turn_kwargs["depth"] = depth
         learning_hook = build_learning_hook(config)
         if learning_hook is not None:
             turn_kwargs["learning"] = learning_hook
@@ -1406,6 +1579,7 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
     add("router", *_router_check(ctx, config, registry))
 
     missing_key_vars: list[str] = []
+    unknown_chain: list[str] = []
     try:
         pconfig = _cli_providers_config(config)
     except ConfigError as exc:
@@ -1460,6 +1634,24 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
                     f"цепочка: {len(pconfig.fallback.chain)}; "
                     f"триггеры: {', '.join(pconfig.fallback.triggers) or '—'}",
                 )
+            for entry in pconfig.fallback.chain:
+                if registry.get(entry.provider) is None and entry.provider not in unknown_chain:
+                    unknown_chain.append(entry.provider)
+            if pconfig.fallback.chain:
+                if unknown_chain:
+                    add(
+                        "цепочка провайдеров",
+                        False,
+                        "предупреждение: провайдеры providers.fallback.chain "
+                        "не найдены в реестре: " + ", ".join(unknown_chain),
+                    )
+                else:
+                    add(
+                        "цепочка провайдеров",
+                        True,
+                        "провайдеры цепочки известны реестру: "
+                        + ", ".join(f"{e.provider}/{e.model}" for e in pconfig.fallback.chain),
+                    )
 
     try:
         hcfg = hooks_config_from_dict(getattr(config, "hooks", None))
@@ -1505,40 +1697,75 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
         add(
             "live-проверка",
             True,
-            "предупреждение: --live выполняет пробный запрос к провайдеру "
+            "предупреждение: --live выполняет пробный запрос к каждому провайдеру "
             "и расходует токены",
         )
+        live_targets: list[tuple[str, str, Any, str]] = []
+        seen_live: set[str] = set()
         try:
             live_profile, live_key, live_model = resolve_credentials(ctx)
-            live_transport = ctx.transport_factory(
-                live_profile, api_key=live_key, timeout=30.0
+            live_targets.append(
+                (live_profile.name, live_model, live_profile, live_key)
             )
-            try:
-                checker = getattr(live_transport, "health_check", None)
-                if callable(checker):
-                    check_result = checker()
-                    if inspect.isawaitable(check_result):
-                        check_result = asyncio.run(check_result)
-                    live_ok = bool(check_result)
-                    live_detail = (
-                        f"{live_profile.name}/{live_model}: "
-                        + ("доступен" if live_ok else "проверка не прошла")
-                    )
-                else:
-                    live_ok = True
-                    live_detail = f"{live_profile.name}/{live_model}: без health_check"
-            finally:
-                close_fn = getattr(live_transport, "close", None)
-                if callable(close_fn):
-                    try:
-                        closed = close_fn()
-                        if inspect.isawaitable(closed):
-                            asyncio.run(closed)
-                    except Exception:  # noqa: BLE001
-                        pass
-            add("провайдер (live)", live_ok, live_detail)
+            seen_live.add(live_profile.name)
         except Exception as exc:  # noqa: BLE001 — live-проба не роняет doctor
-            add("провайдер (live)", False, f"проверка не выполнена: {exc}")
+            add(
+                "провайдер (live)",
+                False,
+                f"проверка не выполнена: {mask_text(str(exc))}",
+            )
+        if pconfig is not None:
+            for entry in pconfig.fallback.chain:
+                if entry.provider in seen_live:
+                    continue
+                seen_live.add(entry.provider)
+                try:
+                    prof, key, mdl = resolve_credentials(
+                        ctx, provider=entry.provider, model=entry.model
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    add(
+                        f"провайдер {entry.provider} (live)",
+                        False,
+                        f"проверка не выполнена: {mask_text(str(exc))}",
+                    )
+                    continue
+                live_targets.append((entry.provider, mdl, prof, key))
+        for name, model, prof, key in live_targets:
+            try:
+                live_transport = ctx.transport_factory(
+                    prof, api_key=key, timeout=30.0
+                )
+                try:
+                    checker = getattr(live_transport, "health_check", None)
+                    if callable(checker):
+                        check_result = checker()
+                        if inspect.isawaitable(check_result):
+                            check_result = asyncio.run(check_result)
+                        live_ok = bool(check_result)
+                        live_detail = (
+                            f"{name}/{model}: "
+                            + ("доступен" if live_ok else "проверка не прошла")
+                        )
+                    else:
+                        live_ok = True
+                        live_detail = f"{name}/{model}: без health_check"
+                finally:
+                    close_fn = getattr(live_transport, "close", None)
+                    if callable(close_fn):
+                        try:
+                            closed = close_fn()
+                            if inspect.isawaitable(closed):
+                                asyncio.run(closed)
+                        except Exception:  # noqa: BLE001
+                            pass
+                add("провайдер (live)", live_ok, live_detail)
+            except Exception as exc:  # noqa: BLE001 — live-проба не роняет doctor
+                add(
+                    "провайдер (live)",
+                    False,
+                    f"{name}: проверка не выполнена: {mask_text(str(exc))}",
+                )
 
     key_vars: list[str] = []
     for profile in registry.list():
@@ -1568,7 +1795,7 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
     return Result(
         data={"checks": checks},
         text="\n".join(text_lines),
-        code=EXIT_USAGE if missing_key_vars else 0,
+        code=EXIT_USAGE if (missing_key_vars or unknown_chain) else 0,
     )
 
 
@@ -2726,12 +2953,14 @@ async def _turn_async(
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
+    health_state = _new_cli_health_state(ctx, config)
     target = resolve_turn_target(
         ctx,
         config,
         provider=provider,
         model=model,
         request=_turn_request(config, prompt),
+        health=health_state,
     )
     profile, api_key, model_name = target.profile, target.api_key, target.model_name
     gated = _gates_effective(config, gate)
@@ -2785,6 +3014,7 @@ async def _turn_async(
             routing=target.routing,
             trace_writer=trace_writer,
             hooks=hooks_dispatcher,
+            health=health_state,
         )
         usage_snapshot = (
             _transport_usage(target.transport) if target.route_info is not None else None
@@ -2796,7 +3026,17 @@ async def _turn_async(
             try:
                 if not getattr(result, "paused", False):
                     delivered = await _deliver_tree(
-                        ctx, runtime, profile, api_key, model_name, history, target=target
+                        ctx,
+                        runtime,
+                        profile,
+                        api_key,
+                        model_name,
+                        history,
+                        target=target,
+                        trace_writer=trace_writer,
+                        hooks=hooks_dispatcher,
+                        session_id=session_id,
+                        health=health_state,
                     )
             finally:
                 await runtime.aclose()
@@ -2985,6 +3225,7 @@ async def run_turn_resume(
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
+    health_state = _new_cli_health_state(ctx, config)
     store = ctx.session_store_factory(ctx.home)
     run_store: Optional[RunStore] = None
     trace_writer: Optional[TraceWriter] = None
@@ -3007,6 +3248,7 @@ async def run_turn_resume(
             provider=provider,
             model=model,
             request=_turn_request(config, last_user),
+            health=health_state,
         )
         profile, api_key, model_name = (
             target.profile,
@@ -3064,6 +3306,7 @@ async def run_turn_resume(
             routing=target.routing,
             trace_writer=trace_writer,
             hooks=hooks_dispatcher,
+            health=health_state,
         )
         usage_snapshot = (
             _transport_usage(target.transport) if target.route_info is not None else None
@@ -3693,8 +3936,13 @@ async def _deliver_tree(
     history: list[Any],
     *,
     target: Optional[TurnTarget] = None,
+    trace_writer: Optional[Any] = None,
+    hooks: Optional[Any] = None,
+    session_id: Optional[str] = None,
+    health: Optional[Any] = None,
 ) -> list[Any]:
     """Дождаться дерева в рамках бюджетов сессии и доставить сводки."""
+    current_config = ctx.config_loader(ctx.home)
 
     async def run_turn(prompt: str, hist: list[Any]) -> Any:
         turn_target = target
@@ -3705,8 +3953,11 @@ async def _deliver_tree(
         ):
             turn_target = _target_from_routing(
                 turn_target.routing,
-                _turn_request(ctx.config_loader(ctx.home), prompt),
+                _turn_request(current_config, prompt),
             )
+        transport = _fresh_transport_for_target(
+            ctx, current_config, turn_target, health=health
+        )
         return await run_turn_once(
             ctx,
             turn_target.profile if turn_target is not None else profile,
@@ -3715,9 +3966,13 @@ async def _deliver_tree(
             prompt,
             history=hist,
             runtime=runtime,
-            transport=turn_target.transport if turn_target is not None else None,
+            transport=transport,
             route_info=turn_target.route_info if turn_target is not None else None,
             routing=turn_target.routing if turn_target is not None else None,
+            trace_writer=trace_writer,
+            hooks=hooks,
+            session_id=session_id,
+            health=health,
         )
 
     section = runtime.subagents
@@ -3758,7 +4013,10 @@ def chat(
 ) -> Result:
     """Линейный цикл «запрос → ход → ответ» в рамках одной сессии."""
     config = ctx.config_loader(ctx.home)
-    target = resolve_turn_target(ctx, config, provider=provider, model=model)
+    health_state = _new_cli_health_state(ctx, config)
+    target = resolve_turn_target(
+        ctx, config, provider=provider, model=model, health=health_state
+    )
     return asyncio.run(
         _chat_async(
             ctx,
@@ -3768,6 +4026,7 @@ def chat(
             target=target,
             provider=provider,
             model=model,
+            health=health_state,
         )
     )
 
@@ -3781,6 +4040,7 @@ async def _chat_async(
     target: Optional[TurnTarget] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    health: Optional[Any] = None,
 ) -> Result:
     """Сессия чата: один событийный цикл на всю сессию.
 
@@ -3790,15 +4050,36 @@ async def _chat_async(
     чтобы цикл не блокировался.
     """
     config = ctx.config_loader(ctx.home)
+    trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
+    hooks_dispatcher, hooks_cfg = _cli_hooks(config)
+    chat_session_id = uuid4().hex
+    trace_writer: Optional[TraceWriter] = None
+    if trace_cfg.enabled:
+        trace_writer, _, _ = _prepare_trace_writer(
+            ctx, config, session_id=chat_session_id
+        )
     if target is None:
         target = TurnTarget(profile=profile, api_key=api_key, model_name=model_name)
+    if health is None:
+        health = _new_cli_health_state(ctx, config)
     runtime = build_session_runtime(
-        ctx, config, profile, api_key, model_name, routing=target.routing
+        ctx,
+        config,
+        profile,
+        api_key,
+        model_name,
+        routing=target.routing,
+        trace_writer=trace_writer,
+        hooks=hooks_dispatcher,
+        parent_turn_id=None,
+        health=health,
+        health_path=_cli_health_path(ctx) if _cli_providers_config(config) else None,
     )
     history: Optional[list[Any]] = None
     turns = 0
     delivered_total = 0
     last_model = model_name
+    finish_reason = "completed"
     try:
         while True:
             line = await asyncio.to_thread(_read_line, ctx)
@@ -3819,6 +4100,9 @@ async def _chat_async(
                     target.routing, _turn_request(config, text)
                 )
             last_model = turn_target.model_name
+            transport = _fresh_transport_for_target(
+                ctx, config, turn_target, health=health
+            )
             result = await run_turn_once(
                 ctx,
                 turn_target.profile,
@@ -3827,9 +4111,13 @@ async def _chat_async(
                 text,
                 history=history,
                 runtime=runtime,
-                transport=turn_target.transport,
+                transport=transport,
                 route_info=turn_target.route_info,
                 routing=turn_target.routing,
+                session_id=chat_session_id,
+                trace_writer=trace_writer,
+                hooks=hooks_dispatcher,
+                health=health,
             )
             if result.failed:
                 raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
@@ -3845,6 +4133,10 @@ async def _chat_async(
                     turn_target.model_name,
                     history,
                     target=target,
+                    trace_writer=trace_writer,
+                    hooks=hooks_dispatcher,
+                    session_id=chat_session_id,
+                    health=health,
                 )
                 delivered_total += len(delivered)
                 for item in delivered:
@@ -3856,9 +4148,24 @@ async def _chat_async(
                         )
                     elif getattr(item, "final_response", None):
                         print(item.final_response, file=ctx.stdout, flush=True)
+    except BaseException:
+        finish_reason = "failed"
+        raise
     finally:
         if runtime is not None:
             await runtime.aclose()
+        if trace_writer is not None:
+            try:
+                trace_writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _finish_cli_hooks(
+            hooks_dispatcher,
+            hooks_cfg,
+            session_id=chat_session_id,
+            reason=finish_reason,
+            turns=turns,
+        )
 
     return Result(
         data={"turns": turns, "delivered": delivered_total, "model": last_model},
@@ -3875,8 +4182,13 @@ async def _deliver_pending_turns(
     history: list[Any],
     *,
     target: Optional[TurnTarget] = None,
+    trace_writer: Optional[Any] = None,
+    hooks: Optional[Any] = None,
+    session_id: Optional[str] = None,
+    health: Optional[Any] = None,
 ) -> list[Any]:
     """Доставить готовые сводки ходами, пока сессия свободна."""
+    current_config = ctx.config_loader(ctx.home)
 
     async def run_turn(prompt: str, hist: list[Any]) -> Any:
         turn_target = target
@@ -3887,8 +4199,11 @@ async def _deliver_pending_turns(
         ):
             turn_target = _target_from_routing(
                 turn_target.routing,
-                _turn_request(ctx.config_loader(ctx.home), prompt),
+                _turn_request(current_config, prompt),
             )
+        transport = _fresh_transport_for_target(
+            ctx, current_config, turn_target, health=health
+        )
         return await run_turn_once(
             ctx,
             turn_target.profile if turn_target is not None else profile,
@@ -3897,9 +4212,13 @@ async def _deliver_pending_turns(
             prompt,
             history=hist,
             runtime=runtime,
-            transport=turn_target.transport if turn_target is not None else None,
+            transport=transport,
             route_info=turn_target.route_info if turn_target is not None else None,
             routing=turn_target.routing if turn_target is not None else None,
+            trace_writer=trace_writer,
+            hooks=hooks,
+            session_id=session_id,
+            health=health,
         )
 
     return await deliver_pending(
@@ -3920,8 +4239,29 @@ class _GatewaySession:
     кэша просто отпускает историю — освобождать нечего.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, active_paths: Optional[set] = None) -> None:
         self.history: Optional[list[Any]] = None
+        #: Писатель трассы сессии (открывается при первом ходе, если trace включён).
+        self.trace_writer: Optional[Any] = None
+        self._active_paths = active_paths
+
+    def close(self) -> None:
+        writer = self.trace_writer
+        self.trace_writer = None
+        if writer is None:
+            return
+        if self._active_paths is not None:
+            try:
+                self._active_paths.discard(getattr(writer, "path", None))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001 — закрытие трассы не роняет гейтвей
+            pass
+
+    #: Псевдоним для AgentCache._unload (проверяет unload/close).
+    unload = close
 
 
 def _voice_cli_error(exc: VoiceError) -> CliError:
@@ -4123,23 +4463,40 @@ def _gateway_run_turn(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     config: Optional[Config] = None,
+    hooks: Optional[Any] = None,
+    health_state: Optional[Any] = None,
+    active_trace_paths: Optional[set] = None,
 ) -> Callable[[str, str], Any]:
     """Ход гейтвея: история сессии из кэша агентов, текст — байт-в-байт.
 
     Возвращается объект хода целиком: движок гейтвея сам различает успех и
     сбой (``failed``/``final_response``) и решает, что отправить в чат.
+    Каждый ход получает свежий транспорт (при секции ``providers``) и свой
+    ``turn_id``; трасса и hooks прокидываются в ход и подагентов.
     """
     if target is None:
         target = TurnTarget(
             profile=profile, api_key=api_key or "", model_name=model_name or ""
         )
     gateway_config = config if config is not None else ctx.config_loader(ctx.home)
+    trace_cfg = trace_config_from_dict(getattr(gateway_config, "trace", None))
 
     async def run_turn(session: str, text: str) -> Any:
         holder = cache.get(session)
         if holder is None:
-            holder = _GatewaySession()
+            holder = _GatewaySession(active_trace_paths)
             cache.put(session, holder)
+        writer = holder.trace_writer
+        if trace_cfg.enabled and writer is None:
+            writer, _, _ = _prepare_trace_writer(
+                ctx, gateway_config, session_id=session
+            )
+            holder.trace_writer = writer
+            if writer is not None and active_trace_paths is not None:
+                try:
+                    active_trace_paths.add(writer.path)
+                except Exception:  # noqa: BLE001
+                    pass
         turn_target = target
         if (
             target.routing is not None
@@ -4149,6 +4506,9 @@ def _gateway_run_turn(
             turn_target = _target_from_routing(
                 target.routing, _turn_request(gateway_config, text)
             )
+        transport = _fresh_transport_for_target(
+            ctx, gateway_config, turn_target, health=health_state
+        )
         result = await run_turn_once(
             ctx,
             turn_target.profile,
@@ -4156,9 +4516,14 @@ def _gateway_run_turn(
             turn_target.model_name,
             text,
             history=holder.history,
-            transport=turn_target.transport,
+            transport=transport,
             route_info=turn_target.route_info,
             routing=turn_target.routing,
+            session_id=session,
+            trace_writer=writer,
+            hooks=hooks,
+            source="gateway",
+            health=health_state,
         )
         holder.history = list(getattr(result, "messages", None) or [])
         return result
@@ -4191,6 +4556,19 @@ def _build_gateway_runtime(
             EXIT_USAGE,
         )
     config = ctx.config_loader(ctx.home)
+    trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
+    hooks_dispatcher, hooks_cfg = _cli_hooks(config)
+    health_state = _new_cli_health_state(ctx, config)
+    trace_retention: Optional[Callable[[], Any]] = None
+    active_trace_paths: set[Path] = set()
+    if trace_cfg.enabled:
+        traces_dir = Path(ctx.home) / TRACES_DIR
+
+        def _retention() -> Any:
+            active = next(iter(active_trace_paths), traces_dir / ".active")
+            return apply_retention(traces_dir, trace_cfg, active_path=active)
+
+        trace_retention = _retention
     voice_cfg = voice_config_from_dict(getattr(config, "voice", None))
     voice_ingest = None
     if voice_cfg.enabled and voice_cfg.stt is not None:
@@ -4199,9 +4577,9 @@ def _build_gateway_runtime(
         except VoiceError as exc:
             raise _voice_cli_error(exc) from exc
         voice_ingest = VoiceIngest(voice_service)
-    target = resolve_turn_target(ctx, config)
+    target = resolve_turn_target(ctx, config, health=health_state)
     cache = AgentCache()
-    return GatewayRuntime(
+    runtime = GatewayRuntime(
         adapters,
         run_turn=_gateway_run_turn(
             ctx,
@@ -4211,6 +4589,9 @@ def _build_gateway_runtime(
             target.model_name,
             target=target,
             config=config,
+            hooks=hooks_dispatcher,
+            health_state=health_state,
+            active_trace_paths=active_trace_paths,
         ),
         state=GatewayState.load(_gateway_state_file(ctx)),
         # Пишем туда же, откуда читает `gateway status`.
@@ -4224,7 +4605,12 @@ def _build_gateway_runtime(
         resume_prompt=gw.resume_prompt,
         lock=FileLock(_gateway_lock_file(ctx), timeout=0.0),
         voice_ingest=voice_ingest,
+        lifecycle_hooks=hooks_dispatcher,
+        trace_retention=trace_retention,
     )
+    # Для слива/закрытия dispatcher в gateway_run (вне конструктора runtime).
+    runtime._prokop_cli_hooks = (hooks_dispatcher, hooks_cfg)  # type: ignore[attr-defined]
+    return runtime
 
 
 def gateway_run(
@@ -4248,6 +4634,18 @@ def gateway_run(
         # Отказ входа в платформу — сбой исполнения (код 2), не конфигурации:
         # токен может быть верным, а доступа/сети нет.
         raise CliError(str(exc), EXIT_RUNTIME) from exc
+    finally:
+        pair = getattr(runtime, "_prokop_cli_hooks", None)
+        if pair is not None:
+            dispatcher, hooks_cfg = pair
+            try:
+                dispatcher.drain(hooks_cfg.drain_timeout_s)
+            except Exception:  # noqa: BLE001 — слив hooks не роняет остановку
+                pass
+            try:
+                dispatcher.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     state = getattr(runtime, "state", None)
     platforms = [adapter.platform for adapter in getattr(runtime, "adapters", [])]

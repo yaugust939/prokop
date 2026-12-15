@@ -38,15 +38,15 @@
 
 ### Requirement: События вызова модели и инструментов
 
-`model_call` SHALL содержать `provider`, `model`, `key_id`, `attempt`, `latency_ms`, `tokens_in`, `tokens_out`, `finish_reason`, `error_category`. `tool_call` SHALL содержать имя инструмента, решение слоя безопасности, длительность, исход (`ok`, `error`, `denied`), размер и sha256 результата и ссылку на сообщение в хранилище сессий.
+`model_call` SHALL содержать `provider`, `model`, `key_id`, `attempt`, `latency_ms`, `tokens_in`, `tokens_out`, `finish_reason`, `error_category`; при `trace.capture: full` `model_call` дополнительно содержит словарь `response` (`content`, `tool_calls`, `reasoning`, `finish_reason`, токены, `model`, `provider`, `usage_present`) для `ReplayTransport` (секреты маскируются на записи). `tool_call` SHALL содержать имя инструмента, решение слоя безопасности, длительность, исход (`ok`, `error`, `denied`), размер и sha256 результата и ссылку на сообщение; в 0.14 ссылка `message_id`/`message_ref` — позиция (индекс) сообщения в истории хода `AgentTurn`, стабильный идентификатор записи `SessionStore` не вводится.
 
 #### Scenario: Отказ политики
 - **WHEN** слой безопасности запретил вызов инструмента
 - **THEN** `tool_call` имеет исход `denied` и содержит решение политики
 
 #### Scenario: Токены недоступны
-- **WHEN** провайдер не вернул статистику использования
-- **THEN** `tokens_in` и `tokens_out` равны `null`, а не нулю
+- **WHEN** провайдер не вернул статистику использования (`usage_present == False`)
+- **THEN** в событии `model_call` трассы `tokens_in` и `tokens_out` равны `null`, а не нулю (в `ModelResponse` — `0` + `usage_present=False`)
 
 ### Requirement: Запись не влияет на ход
 

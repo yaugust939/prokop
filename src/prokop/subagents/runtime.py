@@ -90,6 +90,12 @@ class CountingTransport(ModelTransport):
         snapshot.setdefault("provider_switches", self.provider_switches)
         return snapshot
 
+    def begin_turn(self) -> None:
+        """Прозрачно начать новый ход вложенного устойчивого транспорта."""
+        begin = getattr(self._inner, "begin_turn", None)
+        if callable(begin):
+            begin()
+
     async def call(self, config: TransportConfig) -> ModelResponse:
         response = await self._inner.call(config)
         self.tokens_in += max(0, int(getattr(response, "tokens_in", 0) or 0))
@@ -127,6 +133,8 @@ class SessionRuntime:
         hooks: Optional[Any] = None,
         hook_dispatcher: Optional[Any] = None,
         parent_turn_id: Optional[str] = None,
+        health: Optional[Any] = None,
+        health_path: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.profile = profile
@@ -153,6 +161,9 @@ class SessionRuntime:
         self.trace_factory = trace_factory
         self.hooks = hooks or hook_dispatcher
         self.parent_turn_id = parent_turn_id
+        #: Общее здоровье провайдеров/путь health-файла для дочерних транспортов.
+        self.health = health
+        self.health_path = health_path
         self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
         self.cost_per_1k_out = max(0.0, float(cost_per_1k_out))
         self.clock = clock
@@ -249,6 +260,8 @@ class SessionRuntime:
                 api_key=api_key,
                 providers_config=self.providers_config,
                 model=model,
+                health=self.health,
+                health_path=self.health_path,
             )
         try:
             params = inspect.signature(factory).parameters
@@ -259,6 +272,10 @@ class SessionRuntime:
             kwargs["providers_config"] = self.providers_config
         if "model" in params:
             kwargs["model"] = model
+        if "health" in params:
+            kwargs["health"] = self.health
+        if "health_path" in params:
+            kwargs["health_path"] = self.health_path
         try:
             return factory(profile, **kwargs)
         except TypeError:

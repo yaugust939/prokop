@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
+from prokop.security.redact import env_secret_values, make_scrubber
+
 from prokop.gateway.adapters import PlatformAdapter
 from prokop.gateway.auth import SenderGate, UnauthorizedPolicy
 from prokop.gateway.cache import AgentCache, ResponseCache
@@ -109,6 +111,8 @@ class _TurnFacts:
     provider_switches: int = 0
     wall_s: float = 0.0
     trace_path: Optional[str] = None
+    #: Ход сам опубликовал on_turn_end (через AgentTurn.hooks) — не дублируем.
+    hook_emitted: bool = False
 
 
 def _turn_facts(raw: Any) -> _TurnFacts:
@@ -132,6 +136,7 @@ def _turn_facts(raw: Any) -> _TurnFacts:
         provider_switches=int(getattr(raw, "provider_switches", 0) or 0),
         wall_s=float(getattr(raw, "wall_s", 0.0) or 0.0),
         trace_path=getattr(raw, "trace_path", None),
+        hook_emitted=bool(getattr(raw, "_turn_end_hook_emitted", False)),
     )
 
 
@@ -266,6 +271,9 @@ class Gateway:
     async def _emit_turn_end(
         self, session: str, turn_id: str, facts: _TurnFacts, status: str
     ) -> None:
+        response = None
+        if not facts.failed and facts.text is not None:
+            response = make_scrubber(env_secret_values())(facts.text)
         await self._emit_lifecycle(
             TurnEndEvent(
                 session_id=session,
@@ -280,7 +288,8 @@ class Gateway:
                 wall_s=facts.wall_s,
                 trace_path=facts.trace_path,
                 source="gateway",
-                response=facts.text if not facts.failed else None,
+                response=response,
+                final_response=response,
             )
         )
 
@@ -362,7 +371,8 @@ class Gateway:
             if facts.failed:
                 # Таймаут/сбой провайдера — ход не состоялся, шов отменяет его.
                 self._abort_turn(ctx)
-                await self._emit_turn_end(session, turn_id, facts, "failed")
+                if not facts.hook_emitted:
+                    await self._emit_turn_end(session, turn_id, facts, "failed")
                 return HandleResult(
                     HandleOutcome.FAILED,
                     session,
@@ -383,7 +393,8 @@ class Gateway:
             self.response_cache.put(event.text, prepared, user_key=user_key)
         if notes:
             prepared = f"{prepared}\n\n" + "\n\n".join(notes)
-        await self._emit_turn_end(session, turn_id, facts, "ok")
+        if not facts.hook_emitted:
+            await self._emit_turn_end(session, turn_id, facts, "ok")
         return HandleResult(
             HandleOutcome.RESPONDED, session, prepared, turn_note=turn_note
         )
