@@ -513,6 +513,83 @@ def test_build_gateway_runtime_wires_trace_retention_and_hooks(tmp_path):
     assert not old.exists(), "ретеншн трасс вызывается в гейтвее"
 
 
+def test_run_turn_once_without_trace_and_observers_does_not_discover_registry(tmp_path):
+    from types import SimpleNamespace
+
+    calls: list[str] = []
+
+    def registry_factory():
+        calls.append("registry")
+        raise AssertionError("на горячем пути реестр провайдеров не создаётся")
+
+    class Turn:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        async def run(self, prompt: str) -> Any:
+            return SimpleNamespace(failed=False, final_response="ok", messages=[])
+
+    cfg = _base_config()
+    dispatcher, _ = commands._cli_hooks(cfg)
+    assert dispatcher.registry.has_hooks() is False
+    ctx = Context(
+        home=tmp_path / "home",
+        profile="test",
+        env={"DEEPSEEK_API_KEY": KEY},
+        stdin=io.StringIO(""),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        config_loader=lambda _home: cfg,
+        registry_factory=registry_factory,
+        turn_factory=Turn,
+        transport_factory=lambda profile, api_key=None, timeout=0.0, **kw: FakeTransport(profile),
+    )
+    asyncio.run(
+        commands.run_turn_once(
+            ctx,
+            _registry("deepseek").get("deepseek"),
+            KEY,
+            "deepseek-chat",
+            "привет",
+            hooks=dispatcher,
+        )
+    )
+    asyncio.run(
+        commands.run_turn_once(
+            ctx,
+            _registry("deepseek").get("deepseek"),
+            KEY,
+            "deepseek-chat",
+            "второй",
+        )
+    )
+    assert calls == [], "секреты/реестр не должны собираться без trace и наблюдателей"
+    dispatcher.close()
+
+
+def test_usage_tokens_zero_without_usage_but_trace_model_call_null(tmp_path):
+    from prokop.trace.reader import read_events
+
+    cfg = _base_config(trace={"enabled": True, "capture": "redacted"})
+    transport = FakeTransport(
+        _registry("deepseek").get("deepseek"),
+        [ModelResponse(content="ok", usage_present=False, tokens_in=0, tokens_out=0)],
+    )
+    ctx = _ctx(tmp_path, cfg, factory=lambda *a, **kw: transport)
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    payload = _payload(ctx)
+    usage = payload["usage"]
+    assert usage["tokens_in"] == 0
+    assert usage["tokens_out"] == 0
+    assert "usage_present" not in usage
+    trace_path = usage["trace_path"]
+    events = read_events(trace_path)
+    model_calls = [event for event in events if event["type"] == "model_call"]
+    assert model_calls
+    assert model_calls[0]["tokens_in"] is None
+    assert model_calls[0]["tokens_out"] is None
+
+
 def test_gateway_runtime_shared_health_and_trace_on_turn(tmp_path):
     from prokop.trace.reader import read_events
 

@@ -556,6 +556,41 @@ def test_explicit_provider_bypasses_router_and_uses_providers_fallback(tmp_path)
     assert payload["usage"]["provider_switches"] == 1
 
 
+def test_routed_transport_begin_turn_resets_candidates_recursively(tmp_path):
+    cfg = _config()
+    starts: list[str] = []
+
+    def factory(profile, api_key=None, timeout=0.0, **kwargs):
+        class Candidate(ModelTransport):
+            def __init__(self, p):
+                super().__init__(p)
+                self.api_key = api_key
+                self.begin_calls = 0
+
+            def begin_turn(self):
+                self.begin_calls += 1
+                starts.append(self.profile.name)
+
+            async def call(self, config):
+                return ModelResponse(
+                    content="ok", usage_present=True, tokens_in=1, tokens_out=1
+                )
+
+            async def close(self):
+                return None
+
+        return Candidate(profile)
+
+    ctx, _, _ = _ctx(tmp_path, cfg, factory=factory)
+    target = commands.resolve_turn_target(ctx, cfg)
+    routed = target.transport
+    assert routed.handles_retries is True
+    asyncio.run(routed.call(TransportConfig(model="primary-model", messages=[])))
+    routed.begin_turn()
+    assert starts == ["deepseek"], "begin_turn должен дойти до кандидата роутера"
+    assert routed._index == 0
+
+
 def test_provider_error_classification_for_routing():
     assert classify_error(ProviderError("rate_limit", status=429)).kind is ErrorKind.TRANSIENT
     assert classify_error(ProviderError("transient", status=503)).kind is ErrorKind.TRANSIENT

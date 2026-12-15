@@ -94,3 +94,16 @@ def test_retention_accepts_keep_path_and_active_aliases(tmp_path):
     deleted = apply_retention(tmp_path, config, now=now, active=active2)
     assert old2 in deleted
     assert active2.exists()
+
+
+def test_retention_protects_all_active_paths(tmp_path):
+    now = 2_000_000_000.0
+    active_one = _make(tmp_path / "active-1.jsonl", mtime=now - 60 * DAY)
+    active_two = _make(tmp_path / "active-2.jsonl", mtime=now - 61 * DAY)
+    old = _make(tmp_path / "old.jsonl", mtime=now - 62 * DAY)
+    config = TraceConfig(enabled=True, retention_days=30, max_mb=1000)
+    deleted = apply_retention(
+        tmp_path, config, now=now, active_paths={active_one, active_two}
+    )
+    assert deleted == [old]
+    assert active_one.exists() and active_two.exists()
