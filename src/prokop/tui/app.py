@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import sys
 from typing import Any, Optional, TextIO
 
 from prokop.cli.commands import (
@@ -22,6 +24,7 @@ from prokop.cli.commands import (
     resolve_credentials,
     run_turn_once,
 )
+from prokop.hooks.events import SessionEndEvent
 from prokop.loop.streaming import StreamCallbacks
 from prokop.store.sessions import SessionStore
 from prokop.subagents.pump import deliver_pending
@@ -81,11 +84,40 @@ def _ensure_session(store: SessionStore, state: TuiState) -> None:
     )
 
 
+def _resolve_hooks(ctx: Context, hooks: Any = None, lifecycle_hooks: Any = None) -> Any:
+    """Выбрать диспетчер hooks: явный аргумент или источник на контексте."""
+    candidate = hooks if hooks is not None else lifecycle_hooks
+    if candidate is None:
+        candidate = getattr(ctx, "lifecycle_hooks", None)
+    if candidate is None:
+        maybe = getattr(ctx, "hooks", None)
+        if maybe is not None and callable(getattr(maybe, "emit", None)):
+            candidate = maybe
+    return candidate
+
+
+async def _emit_lifecycle(hooks: Any, event: Any) -> None:
+    """Отправить событие жизненного цикла; ошибка hooks не влияет на TUI."""
+    if hooks is None:
+        return
+    try:
+        emit = getattr(hooks, "emit", None)
+        if not callable(emit):
+            return
+        result = emit(event)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # noqa: BLE001 — hooks не роняют TUI
+        print(f"hooks: событие не доставлено: {exc}", file=sys.stderr)
+
+
 def run_tui(
     ctx: Context,
     *,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    hooks: Any = None,
+    lifecycle_hooks: Any = None,
 ) -> None:
     """Запустить интерактивный интерфейс.
 
@@ -112,7 +144,14 @@ def run_tui(
     profile, api_key, model_name = resolve_credentials(
         ctx, provider=provider, model=model
     )
-    _loop(ctx, profile, api_key, model_name)
+    _loop(
+        ctx,
+        profile,
+        api_key,
+        model_name,
+        hooks=hooks,
+        lifecycle_hooks=lifecycle_hooks,
+    )
 
 
 def _prompt_toolkit_reader():
@@ -135,6 +174,8 @@ def _loop(
     model_name: str,
     *,
     read_line: Any = None,
+    hooks: Any = None,
+    lifecycle_hooks: Any = None,
 ) -> None:
     """Цикл интерфейса: один событийный цикл на всю сессию.
 
@@ -144,7 +185,15 @@ def _loop(
     проверяется без терминала и без `prompt_toolkit`.
     """
     asyncio.run(
-        _loop_async(ctx, profile, api_key, model_name, read_line=read_line)
+        _loop_async(
+            ctx,
+            profile,
+            api_key,
+            model_name,
+            read_line=read_line,
+            hooks=hooks,
+            lifecycle_hooks=lifecycle_hooks,
+        )
     )
 
 
@@ -155,6 +204,8 @@ async def _loop_async(
     model_name: str,
     *,
     read_line: Any = None,
+    hooks: Any = None,
+    lifecycle_hooks: Any = None,
 ) -> None:
     """Тело TUI-цикла: ввод в рабочем потоке, ход и доставка — в одном цикле.
 
@@ -163,6 +214,7 @@ async def _loop_async(
     ходами после ответа.
     """
     reader = read_line if read_line is not None else _prompt_toolkit_reader()
+    hook_sink = _resolve_hooks(ctx, hooks, lifecycle_hooks)
 
     registry = ctx.registry_factory()
     registry.discover()
@@ -187,6 +239,8 @@ async def _loop_async(
             except (EOFError, KeyboardInterrupt):
                 break
 
+            previous_session = state.session_id
+            previous_turns = state.turns
             outcome = handle_command(
                 line,
                 state,
@@ -198,6 +252,16 @@ async def _loop_async(
                 break
 
             if outcome.action == ACTION_HANDLED:
+                if previous_session is not None and state.session_id is None:
+                    await _emit_lifecycle(
+                        hook_sink,
+                        SessionEndEvent(
+                            session_id=previous_session,
+                            reason="new",
+                            turns=previous_turns,
+                            source="tui",
+                        ),
+                    )
                 if outcome.text:
                     _print(ctx, outcome.text)
                 if state.provider != current_profile.name or state.model != current_model:
@@ -257,6 +321,16 @@ async def _loop_async(
             state.history = list(result.messages or [])
             if runtime is not None:
                 await _deliver_ready(ctx, runtime, current_profile, current_key, current_model, state)
+        if state.session_id is not None:
+            await _emit_lifecycle(
+                hook_sink,
+                SessionEndEvent(
+                    session_id=state.session_id,
+                    reason="exit",
+                    turns=state.turns,
+                    source="tui",
+                ),
+            )
     finally:
         if runtime is not None:
             await runtime.aclose()

@@ -141,6 +141,8 @@ class GatewayRuntime:
         logger: Any = log,
         lock: Optional[FileLock] = None,
         voice_ingest: Any = None,
+        lifecycle_hooks: Optional[Any] = None,
+        hooks: Optional[Any] = None,
     ) -> None:
         self.adapters: list[PollingAdapter] = self._polling_adapters(adapters)
         self.run_turn = run_turn
@@ -161,12 +163,22 @@ class GatewayRuntime:
         self.log = logger
         #: Блокировка единственного писателя профиля; ``None`` — без блокировки.
         self.lock = lock
+        #: Наблюдатели жизненного цикла (``HookDispatcher``); ``None`` — нет.
+        seam_hooks = hooks if hooks is not None and any(
+            callable(getattr(hooks, name, None))
+            for name in ("before_turn", "after_turn", "abort_turn", "keepalive")
+        ) else None
+        if lifecycle_hooks is None and hooks is not None and seam_hooks is None:
+            lifecycle_hooks = hooks
+        self.lifecycle_hooks = lifecycle_hooks
         self.gateway = Gateway(
             self._tracked_turn,
             authorizer=authorizer,
             guard=self.guard,
             agent_factory=agent_factory,
             max_response_length=max_response_length,
+            hooks=seam_hooks,
+            lifecycle_hooks=lifecycle_hooks,
         )
         self._semaphore: Optional[asyncio.Semaphore] = None
         #: Хвост задач по сессии (сериализация и порядок ответов).
@@ -672,6 +684,10 @@ class GatewayRuntime:
         self._stopping = True
         try:
             await self._wait_turns()
+            try:
+                await self.gateway.emit_session_end_all("stop")
+            except Exception as exc:  # noqa: BLE001 — hooks не мешают остановке
+                self.log.warning("lifecycle hooks: session_end не отправлен: %s", exc)
             await self._disconnect_all()
             self._save_state()
         finally:

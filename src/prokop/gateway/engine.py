@@ -37,10 +37,19 @@ from prokop.gateway.events import (
 from prokop.gateway.guard import Admit, SessionGuard, TurnMode
 from prokop.gateway.hooks import TurnContext, TurnVerdict
 from prokop.gateway.response import prepare_response
+from prokop.hooks.events import SessionEndEvent, TurnEndEvent
 from prokop.logging_setup import get_logger
 from prokop.loop.budgets import Budgets
 
 log = get_logger("gateway.engine")
+
+
+async def _await_hook_result(value: Any) -> None:
+    """Дождаться awaitable-результата emit в фоновой задаче."""
+    try:
+        await value
+    except Exception:  # noqa: BLE001 — hooks не роняют гейтвей
+        pass
 
 #: Текст отказа, если ``before_turn`` запретил ход без своего текста.
 TURN_DENIED_TEXT = "Ход отклонён."
@@ -94,6 +103,12 @@ class _TurnFacts:
     tokens_in: int = 0
     tokens_out: int = 0
     error: Optional[str] = None
+    iterations: int = 0
+    tool_calls: int = 0
+    retries: int = 0
+    provider_switches: int = 0
+    wall_s: float = 0.0
+    trace_path: Optional[str] = None
 
 
 def _turn_facts(raw: Any) -> _TurnFacts:
@@ -111,6 +126,12 @@ def _turn_facts(raw: Any) -> _TurnFacts:
         tokens_in=int(getattr(raw, "tokens_in", 0) or 0),
         tokens_out=int(getattr(raw, "tokens_out", 0) or 0),
         error=str(error) if error else None,
+        iterations=int(getattr(raw, "api_calls", 0) or 0),
+        tool_calls=int(getattr(raw, "tool_calls", 0) or 0),
+        retries=int(getattr(raw, "retries", 0) or 0),
+        provider_switches=int(getattr(raw, "provider_switches", 0) or 0),
+        wall_s=float(getattr(raw, "wall_s", 0.0) or 0.0),
+        trace_path=getattr(raw, "trace_path", None),
     )
 
 
@@ -130,6 +151,7 @@ class Gateway:
         command_handler: Optional[Callable[[str, str, str], Optional[str]]] = None,
         response_cache: Optional[ResponseCache] = None,
         hooks: Optional[object] = None,
+        lifecycle_hooks: Optional[object] = None,
         budget_factory: Optional[Callable[[str], Optional[Budgets]]] = None,
     ) -> None:
         self.run_turn = run_turn
@@ -147,8 +169,127 @@ class Gateway:
         self._turn_accepts_budgets = _accepts_budgets(run_turn)
         #: Шов ограничений хода (см. ``prokop.gateway.hooks``); ``None`` — нет.
         self.hooks = hooks
+        #: Наблюдатели жизненного цикла (``HookDispatcher``); ``None`` — нет.
+        if (
+            lifecycle_hooks is None
+            and hooks is not None
+            and callable(getattr(hooks, "emit", None))
+            and not any(
+                callable(getattr(hooks, name, None))
+                for name in ("before_turn", "after_turn", "abort_turn", "keepalive")
+            )
+        ):
+            lifecycle_hooks = hooks
+        self.lifecycle_hooks = lifecycle_hooks
         #: Фабрика бюджетов по ``user_key``; ``None`` — бюджеты не задаются.
         self.budget_factory = budget_factory
+        self._session_turns: dict[str, int] = {}
+        self._known_sessions: set[str] = set()
+        self._evicting_control: set[str] = set()
+        self._wrap_cache_evict()
+
+    # --- hooks жизненного цикла -------------------------------------------
+
+    def _wrap_cache_evict(self) -> None:
+        cache = self.cache
+        if not hasattr(cache, "on_evict"):
+            return
+        original = getattr(cache, "on_evict", None)
+
+        def _on_evict(session: str, agent: Any) -> None:
+            if callable(original):
+                original(session, agent)
+            else:
+                unload = getattr(agent, "unload", None) or getattr(agent, "close", None)
+                if callable(unload):
+                    unload()
+            if session not in self._evicting_control:
+                self._emit_lifecycle_nowait(
+                    SessionEndEvent(
+                        session_id=session,
+                        reason="evicted",
+                        turns=self._session_turns.get(session, 0),
+                        source="gateway",
+                    )
+                )
+
+        try:
+            cache.on_evict = _on_evict
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _emit_lifecycle(self, event: Any) -> None:
+        hooks = self.lifecycle_hooks
+        if hooks is None:
+            return
+        try:
+            emit = getattr(hooks, "emit", None)
+            if not callable(emit):
+                return
+            result = emit(event)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001 — hooks не влияют на ход
+            log.warning("lifecycle hooks: событие не доставлено: %s", exc)
+
+    def _emit_lifecycle_nowait(self, event: Any) -> None:
+        hooks = self.lifecycle_hooks
+        if hooks is None:
+            return
+        try:
+            emit = getattr(hooks, "emit", None)
+            if not callable(emit):
+                return
+            result = emit(event)
+            if inspect.isawaitable(result):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(_await_hook_result(result))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("lifecycle hooks: событие не доставлено: %s", exc)
+
+    async def _session_end(self, session: str, reason: str) -> None:
+        turns = self._session_turns.get(session, 0)
+        self._session_turns[session] = 0
+        await self._emit_lifecycle(
+            SessionEndEvent(
+                session_id=session,
+                reason=reason,
+                turns=turns,
+                source="gateway",
+            )
+        )
+
+    async def _emit_turn_end(
+        self, session: str, turn_id: str, facts: _TurnFacts, status: str
+    ) -> None:
+        await self._emit_lifecycle(
+            TurnEndEvent(
+                session_id=session,
+                turn_id=turn_id,
+                status=status,
+                iterations=facts.iterations,
+                tool_calls=facts.tool_calls,
+                tokens_in=facts.tokens_in,
+                tokens_out=facts.tokens_out,
+                retries=facts.retries,
+                provider_switches=facts.provider_switches,
+                wall_s=facts.wall_s,
+                trace_path=facts.trace_path,
+                source="gateway",
+                response=facts.text if not facts.failed else None,
+            )
+        )
+
+    async def emit_session_end_all(self, reason: str = "stop") -> None:
+        """Закрыть все известные сессии (остановка/вытеснение гейтвея)."""
+        sessions = sorted(self._known_sessions)
+        self._known_sessions.clear()
+        for session in sessions:
+            await self._session_end(session, reason)
 
     async def handle(self, event: InboundEvent) -> HandleResult:
         """Обработать одно входящее событие."""
@@ -165,9 +306,14 @@ class Gateway:
 
         control = event.control
         admit = self.guard.admit(session, control=control is not None)
+        self._known_sessions.add(session)
 
         if control is not None:
             text = self._handle_control(session, control)
+            if control == CONTROL_NEW:
+                await self._session_end(session, "new")
+            elif control == CONTROL_RESET:
+                await self._session_end(session, "reset")
             return HandleResult(HandleOutcome.CONTROL, session, text)
 
         if event.is_command and self.command_handler is not None:
@@ -210,11 +356,13 @@ class Gateway:
             if verdict is not None and verdict.notes:
                 notes.extend(str(note) for note in verdict.notes if note)
 
+            self._session_turns[session] = self._session_turns.get(session, 0) + 1
             raw = await self._run(session, event.text, user_key)
             facts = _turn_facts(raw)
             if facts.failed:
                 # Таймаут/сбой провайдера — ход не состоялся, шов отменяет его.
                 self._abort_turn(ctx)
+                await self._emit_turn_end(session, turn_id, facts, "failed")
                 return HandleResult(
                     HandleOutcome.FAILED,
                     session,
@@ -235,6 +383,7 @@ class Gateway:
             self.response_cache.put(event.text, prepared, user_key=user_key)
         if notes:
             prepared = f"{prepared}\n\n" + "\n\n".join(notes)
+        await self._emit_turn_end(session, turn_id, facts, "ok")
         return HandleResult(
             HandleOutcome.RESPONDED, session, prepared, turn_note=turn_note
         )
@@ -355,9 +504,17 @@ class Gateway:
         if command == CONTROL_STOP:
             return "Ход остановлен."
         if command == CONTROL_NEW:
-            self.cache.evict(session)
+            self._evicting_control.add(session)
+            try:
+                self.cache.evict(session)
+            finally:
+                self._evicting_control.discard(session)
             return "Начат новый разговор."
         if command == CONTROL_RESET:
-            self.cache.evict(session)
+            self._evicting_control.add(session)
+            try:
+                self.cache.evict(session)
+            finally:
+                self._evicting_control.discard(session)
             return "Разговор сброшен."
         return "Команда обработана."
