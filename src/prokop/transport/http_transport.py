@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
+from prokop.providers.errors import (
+    ProviderError,
+    classify_exception,
+    classify_status,
+    key_id_of,
+    parse_retry_after,
+    scrub_secret,
+)
 from prokop.providers.profile import ProviderProfile
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
@@ -49,21 +57,64 @@ class ChatCompletionsTransport(ModelTransport):
             self._client = httpx.AsyncClient(timeout=self.timeout)
         return self._client
 
+    def _error_message(self, text: Any) -> str:
+        """Безопасный текст ошибки: тело ответа усечено и очищено от ключа."""
+        return scrub_secret(str(text)[:500], self.api_key)
+
+    def _provider_error(
+        self,
+        category: str,
+        *,
+        status: Optional[int] = None,
+        retry_after: Optional[float] = None,
+        message: str,
+    ) -> ProviderError:
+        return ProviderError(
+            category,
+            status=status,
+            retry_after=retry_after,
+            provider=self.profile.name,
+            key_id=key_id_of(self.api_key),
+            message=message,
+            secret=self.api_key,
+        )
+
     async def call(self, config: TransportConfig) -> ModelResponse:
-        """Выполнить вызов; ошибки провайдера пробрасываются для ретраев."""
+        """Выполнить ровно одну попытку вызова.
+
+        Ошибки провайдера поднимаются как :class:`ProviderError`; повторы —
+        ответственность внешнего декоратора (``ResilientTransport``), сам
+        транспорт запрос не повторяет.
+        """
         body = self.prepare_request(config)
         client = await self._get_client()
         url = f"{(self.profile.base_url or '').rstrip('/')}/chat/completions"
-        response = await client.post(url, headers=self._headers(), json=body)
+        try:
+            response = await client.post(url, headers=self._headers(), json=body)
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise self._provider_error(
+                classify_exception(exc),
+                message=self._error_message(exc),
+            ) from exc
         if response.status_code >= 400:
-            raise RuntimeError(f"{response.status_code}: {response.text[:500]}")
+            status = response.status_code
+            category = classify_status(status, response.text)
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            raise self._provider_error(
+                category,
+                status=status,
+                retry_after=retry_after,
+                message=self._error_message(f"{status}: {response.text}"),
+            )
         data = response.json()
         return self._parse(data)
 
     def _parse(self, data: dict) -> ModelResponse:
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
-        usage = data.get("usage") or {}
+        raw_usage = data.get("usage")
+        usage_present = isinstance(raw_usage, dict)
+        usage = raw_usage if usage_present else {}
         reasoning = message.get("reasoning") or message.get("reasoning_content")
         tool_calls = []
         for raw in message.get("tool_calls") or []:
@@ -80,6 +131,7 @@ class ChatCompletionsTransport(ModelTransport):
             finish_reason=choice.get("finish_reason"),
             tokens_in=int(usage.get("prompt_tokens") or 0),
             tokens_out=int(usage.get("completion_tokens") or 0),
+            usage_present=usage_present,
         )
 
     async def health_check(self) -> bool:

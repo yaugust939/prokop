@@ -46,6 +46,9 @@ class ModelResponse:
     model: Optional[str] = None
     provider: Optional[str] = None
     cost: Optional[float] = None
+    #: Признак того, что провайдер вернул блок ``usage`` (токены достоверны).
+    #: ``False`` означает, что ``tokens_in/tokens_out`` — значения по умолчанию 0.
+    usage_present: bool = False
 
     @property
     def has_tool_calls(self) -> bool:
