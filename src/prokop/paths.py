@@ -48,6 +48,15 @@ HANDOFF_DIR = "handoff"
 #: Имя подкаталога состояния гейтвея (курсоры, сессии, статистика).
 GATEWAY_DIR = "gateway"
 
+#: Имя подкаталога трасс хода (``<профиль>/traces/<session_id>.jsonl``).
+TRACES_DIR = "traces"
+
+#: Имя подкаталога состояния устойчивости провайдеров и ключей.
+STATE_DIR = "state"
+
+#: Имя файла здоровья провайдеров (``state/health.json``).
+HEALTH_FILENAME = "health.json"
+
 #: Имя файла базы состояния профиля (сессии, сообщения, мета).
 DATABASE_NAME = "state.db"
 
@@ -157,6 +166,28 @@ def resolve_gateway_path(profile: str | None = None) -> Path:
     только вычисляется путь.
     """
     return resolve_home(profile) / GATEWAY_DIR
+
+
+def resolve_traces_path(profile: str | None = None) -> Path:
+    """Возвращает каталог трасс профиля (``<дом>/traces``).
+
+    Каталог не создаётся на диске — только вычисляется путь; трасса opt-in и
+    создаёт каталог лишь при ``trace.enabled: true``.
+    """
+    return resolve_home(profile) / TRACES_DIR
+
+
+def resolve_state_path(profile: str | None = None) -> Path:
+    """Возвращает каталог состояния устойчивости профиля (``<дом>/state``).
+
+    Каталог не создаётся на диске — только вычисляется путь.
+    """
+    return resolve_home(profile) / STATE_DIR
+
+
+def resolve_health_path(profile: str | None = None) -> Path:
+    """Возвращает путь к файлу здоровья провайдеров (``<дом>/state/health.json``)."""
+    return resolve_state_path(profile) / HEALTH_FILENAME
 
 
 def ensure_home(profile: str | None = None) -> Path:

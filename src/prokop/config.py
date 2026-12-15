@@ -6,7 +6,9 @@
 (компрессия, зрение, заголовки, поиск по сессиям, переписывание запросов памяти),
 ``subagents.*`` — делегирование (по умолчанию выключено), ``gates.*`` — паузы на
 подтверждение (по умолчанию выключены), ``runs.*`` — журнал прогонов,
-``backends.*`` — терминальный бэкенд (по умолчанию локальный).
+``backends.*`` — терминальный бэкенд (по умолчанию локальный),
+``providers.*`` — пул ключей и фолбэк, ``trace.*`` — трасса хода (opt-in),
+``hooks.*`` — наблюдатели жизненного цикла.
 
 Секция ``backends`` проверяется формой, а не только содержимым: скаляр или
 список вместо словаря — ошибка конфигурации (:class:`ConfigError`), потому что
@@ -136,6 +138,58 @@ def _parse_router(data: Any) -> dict[str, Any]:
         raise ConfigError(
             "секция router должна быть словарём, получено "
             f"{type(data).__name__}: задайте router: {{enabled: true, models: ..., routes: ...}}"
+        )
+    return dict(data)
+
+
+def _parse_providers(data: Any) -> dict[str, Any]:
+    """Разобрать секцию провайдеров (``providers``).
+
+    Отсутствие секции — поведение 0.13.0 (пустой словарь): пул ключей, ретраи
+    и фолбэк по умолчанию не меняют запросы. Любая другая форма, кроме
+    словаря, — ошибка конфигурации. Строгий разбор — в
+    :mod:`prokop.providers.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция providers должна быть словарём, получено "
+            f"{type(data).__name__}: задайте providers: {{retry: ..., fallback: ..., <имя>: ...}}"
+        )
+    return dict(data)
+
+
+def _parse_trace(data: Any) -> dict[str, Any]:
+    """Разобрать секцию трассы (``trace``).
+
+    Отсутствие секции — трасса выключена (пустой словарь), каталог ``traces/``
+    не создаётся. Любая другая форма, кроме словаря, — ошибка конфигурации.
+    Строгий разбор — в :mod:`prokop.trace.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция trace должна быть словарём, получено "
+            f"{type(data).__name__}: задайте trace: {{enabled: true, capture: redacted}}"
+        )
+    return dict(data)
+
+
+def _parse_hooks(data: Any) -> dict[str, Any]:
+    """Разобрать секцию hooks (``hooks``).
+
+    Отсутствие секции — наблюдатели не зарегистрированы и накладных расходов
+    нет (пустой словарь). Любая другая форма, кроме словаря, — ошибка
+    конфигурации. Строгий разбор — в :mod:`prokop.hooks.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция hooks должна быть словарём, получено "
+            f"{type(data).__name__}: задайте hooks: {{queue_size: 1000, timeout_s: 30}}"
         )
     return dict(data)
 
@@ -377,6 +431,17 @@ class Config:
     #: Хранится сырым словарём из YAML; строгий разбор — в
     #: :mod:`prokop.voice.config`, чтобы схема не тянула движки голоса.
     voice: dict[str, Any] = field(default_factory=dict)
+    #: Секция устойчивости провайдеров (``providers``): пул ключей, ретраи,
+    #: фолбэк-цепочка. Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.providers.config`.
+    providers: dict[str, Any] = field(default_factory=dict)
+    #: Секция трассы хода (``trace``): opt-in запись JSONL. Хранится сырым
+    #: словарём из YAML; строгий разбор — в :mod:`prokop.trace.config`.
+    trace: dict[str, Any] = field(default_factory=dict)
+    #: Секция наблюдателей жизненного цикла (``hooks``): очередь, таймауты.
+    #: Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.hooks.config`.
+    hooks: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -410,6 +475,9 @@ class Config:
         gateway = _parse_gateway(data.get("gateway"))
         router = _parse_router(data.get("router"))
         voice = _parse_voice(data.get("voice"))
+        providers = _parse_providers(data.get("providers"))
+        trace = _parse_trace(data.get("trace"))
+        hooks = _parse_hooks(data.get("hooks"))
         return cls(
             model=model,
             memory=memory,
@@ -428,6 +496,9 @@ class Config:
             gateway=gateway,
             router=router,
             voice=voice,
+            providers=providers,
+            trace=trace,
+            hooks=hooks,
         )
 
 
