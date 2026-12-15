@@ -86,20 +86,51 @@ result_path, error, tokens_in, tokens_out, cost, api_calls, note`.
 ## Движок (TE-03)
 
 - `executor: "turn"` — один существующий ход агента (без нового транспорта и без
-  изменения системного промпта — он байт-стабилен).
-- Запуск: `planned → running` (lease `pid`, `lease_until = now + stale_after_s`,
-  `started_at`, `attempts += 1`); лимит `max_parallel` по числу `running`; проверка
-  `deadline`/`budget`; `max_wall_s` ограничивает ход.
-- Исход хода: `completed` (результат записан), `failed` (ошибка/таймаут/бюджет),
-  `review` при `review: true` (результат на проверке человеком), `waiting` при паузе на
-  гейте (`gate_id`), `running → waiting → running` при `resume`.
-- Идемпотентность: одна активная аренда на задачу; повторный `run` при живой аренде не
-  запускает второй ход (код `3`); lease продлевается на ходе; после падения процесса
-  аренда истекает по `lease_until` / мёртвому `pid`, `recover` переводит `running → failed`
-  (`error: lease_expired`), затем допустим `retry` при остатке попыток.
-- `resume`: `waiting → running` (после ответа на гейт) и `paused → planned → running`.
-- Токены/стоимость/вызовы API из итога хода пишутся в `tokens_in`, `tokens_out`,
-  `cost`, `api_calls`; `session_id`/`turn_id`/`run_id` — ссылки на итог хода.
+  изменения системного промпта — он байт-стабилен). Движок `TaskEngine(store,
+  config: TasksConfig | dict, runner: TaskRunner, *, now_fn=None)` не зависит от
+  CLI и `prokop_access`; время берётся из `now_fn` (по умолчанию UTC-сейчас).
+- `TaskRunOutcome`: `status` (`done|failed|paused`), `response`, `error`,
+  `session_id`, `turn_id`, `run_id`, `gate_id`, `tokens_in`, `tokens_out`, `cost`,
+  `api_calls`; `TaskRunner` (Protocol): `run(task) -> TaskRunOutcome` и
+  `resume(task, *, approved: bool = True, note: str = "") -> TaskRunOutcome`.
+  Runner получает копию `Task` с атрибутами бюджетов: `budget`/`max_cost` (потолок
+  стоимости задачи), `max_wall_s` (из секции `tasks`), `deadline`, `prompt_path`
+  (`prompts/<id>.txt`); мутация копии не меняет реестр.
+- `RunResult` (результат `run`/`run_next`/`resume`): `ran: bool`, `reason`
+  (`None` | `"empty"` | `"limit"` | `"deadline_exceeded"`), `task`, `outcome`,
+  `status`, `to_dict()` для CLI. `enabled: false` → `TaskError` для
+  `run`/`run_next`/`resume`; `add`/`list`/`show` и локальные действия (`pause`,
+  `cancel`, `retry`, `accept`, `reject`, `recover`, `prune`) работают всегда.
+- Запуск: `run`/`run_next`/`resume` сначала вызывают `recover_stale(now)`; `run_next`
+  ещё и `promote_ready`; выбор `next_task()` — приоритет desc, затем порядок
+  добавления, только `planned` с готовыми `needs`. Лимит `max_parallel` по числу
+  `running` до захвата: при лимите — `RunResult(ran=False, reason="limit")`, при
+  пустой очереди — `reason="empty"`. Атомарный `claim` (`pid`, `lease_until = now +
+  stale_after_s`, `started_at`, `attempts += 1`).
+- `deadline < now`: задача занимается и сразу переводится в `failed`
+  (`error="deadline_exceeded"`), runner не вызывается (`ran=False`,
+  `reason="deadline_exceeded"`, `task` — итог `failed`). `attempts >= max_attempts`
+  → `TaskError`.
+- Исход хода: `done` → `store.complete` (`review` при `task.review`, иначе
+  `completed`; `result` в `results/<id>.txt`), `failed` → `store.fail` (`error`
+  маскируется и усекается до 500), `paused` → `store.mark_waiting` (`gate_id`,
+  `turn_id`, `session_id`, `run_id`). Токены/стоимость/вызовы API пишутся в
+  `tokens_in`, `tokens_out`, `cost`, `api_calls`; `session_id`/`turn_id`/`run_id` —
+  ссылки на итог хода.
+- Изоляция ошибок: исключение (или мусорный исход) runner'а не вылетает из `run`/
+  `run_next`/`resume` — задача становится `failed` с `error = "Класс: сообщение"`
+  (секреты маскируются, ≤500), `run_next` продолжает со следующей задачи; зависимые
+  остаются `created`, пока задача не `completed`.
+- Идемпотентность: одна активная аренда на задачу; повторный `run` при живой аренде
+  или статус `waiting`/`review` → `TaskBusyError` (подкласс `TaskError`, у CLI код
+  `3`), второй ход не запускается; терминальная задача → `TaskError`; `claim`
+  конкурентно выигрывает ровно один экземпляр. После падения процесса `recover`
+  переводит `running` с истёкшей арендой в `failed` (`error: interrupted`) без
+  автоповтора; `retry` допустим при остатке попыток.
+- `resume`: только `waiting` (иначе `TaskError`), `store.resume_to_running` (без
+  роста `attempts`), `runner.resume(task, approved=..., note=...)`; исходы как у
+  `run`, повторная пауза снова даёт `waiting`; лимит `max_parallel` действует и при
+  `resume`.
 
 ## CLI (TE-04)
 

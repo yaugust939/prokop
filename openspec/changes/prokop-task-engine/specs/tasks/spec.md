@@ -205,17 +205,31 @@ MUST оставаться неизменной; новых зависимост�
 
 ### Requirement: Движок одного хода, аренда и восстановление
 
-Движок SHALL исполнять задачу ровно одним существующим ходом агента (`executor:
-"turn"`), не меняя системный промпт (байт-стабильность). Запуск MUST переводить
-`planned → running`, записывать `pid`, `lease_until`, `started_at` и увеличивать
-`attempts`, соблюдать `max_parallel` (число `running` не больше лимита), `max_wall_s`,
-`deadline` и `budget`. Итог хода SHALL переводить задачу в `completed` (результат в
-`results/<task_id>.txt`, путь в `result_path`), `failed` (ошибка/таймаут/бюджет),
-`review` (при `review: true`) или `waiting` (пауза на гейте, `gate_id`). Повторный
-`run` при живой аренде MUST NOT запускать второй ход. `resume` SHALL продолжать
-`waiting → running` и `paused → planned → running`. `recover` SHALL переводить
-`running` с истёкшей арендой в `failed`, после чего `retry` допустим при остатке
-попыток. Токены, стоимость и число вызовов API MUST записываться в запись задачи.
+Движок `TaskEngine` SHALL исполнять задачу ровно одним существующим ходом агента
+(`executor: "turn"`), не меняя системный промпт (байт-стабильность), через
+`TaskRunner`: `run(task) -> TaskRunOutcome` и `resume(task, *, approved=True,
+note="") -> TaskRunOutcome` (исход `done|failed|paused`). Runner MUST получать копию
+`Task` с бюджетами `budget`/`max_cost`, `max_wall_s` (из секции `tasks`), `deadline`
+и `prompt_path`. `run`/`run_next`/`resume` MUST требовать `tasks.enabled: true`
+(иначе `TaskError`), сначала вызывать `recover_stale`, а `run_next` — ещё и
+`promote_ready`. Запуск MUST переводить `planned → running` атомарным `claim`
+(`pid`, `lease_until = now + stale_after_s`, `started_at`, `attempts += 1`), соблюдать
+`max_parallel` (число `running` не больше лимита) и возвращать `RunResult`
+(`ran`, `reason`, `task`, `outcome`; `reason="limit"|"empty"` без запуска runner'а).
+Задача с `deadline < now` MUST переводиться в `failed` (`error="deadline_exceeded"`)
+без вызова runner'а; `attempts >= max_attempts` → `TaskError`. Итог хода SHALL
+переводить задачу в `completed` (результат в `results/<task_id>.txt`, путь в
+`result_path`), `failed` (ошибка/таймаут/бюджет), `review` (при `review: true`) или
+`waiting` (пауза на гейте, `gate_id`/`turn_id`/`session_id`/`run_id`). Исключение
+или мусорный исход runner'а MUST NOT вылетать из движка: задача становится `failed`
+с `error = "Класс: сообщение"` (секреты маскируются, ≤500), `run_next` продолжает
+со следующей задачи. Повторный `run` при живой аренде или статус `waiting`/`review`
+MUST NOT запускать второй ход (`TaskBusyError` — у CLI код `3`). `resume` SHALL
+продолжать только `waiting → running` (без роста `attempts`), повторная пауза снова
+даёт `waiting`; лимит `max_parallel` действует и при `resume`. `recover` SHALL
+переводить `running` с истёкшей арендой в `failed` (`error="interrupted"`) без
+автоповтора, после чего `retry` допустим при остатке попыток. Токены, стоимость и
+число вызовов API MUST записываться в запись задачи.
 
 #### Scenario: Успешный ход
 - **WHEN** задача `planned`, `tasks.enabled: true`, ход завершён
@@ -235,11 +249,27 @@ MUST оставаться неизменной; новых зависимост�
 
 #### Scenario: Зависшая задача
 - **WHEN** задача осталась `running`, а `lease_until` истёк
-- **THEN** `recover` переводит её в `failed` с диагностикой в `error`; повторный запуск возможен только через `retry` при `attempts < max_attempts`
+- **THEN** `recover` переводит её в `failed` (`error="interrupted"`) без автоповтора; повторный запуск возможен только через `retry` при `attempts < max_attempts`
 
 #### Scenario: Лимит параллельности
 - **WHEN** число `running` задач равно `max_parallel` и запускается ещё одна
-- **THEN** новый ход не стартует (код `1` или `3` по контракту CLI), реестр не переходит в `running`
+- **THEN** `run`/`run_next`/`resume` возвращают `RunResult(ran=False, reason="limit")`, runner не вызывается, реестр не переходит в `running`
+
+#### Scenario: Дедлайн истёк
+- **WHEN** `deadline` задачи в прошлом и выполняется `run` или `run_next`
+- **THEN** задача становится `failed` с `error="deadline_exceeded"`, `RunResult.reason == "deadline_exceeded"`, runner не вызывается
+
+#### Scenario: Исключение runner'а
+- **WHEN** `runner.run` или `runner.resume` поднимает исключение (в т.ч. с секретом в тексте)
+- **THEN** задача становится `failed` с `error` вида `Класс: сообщение` (секреты замаскированы, ≤500), исключение не вылетает, `run_next` исполняет следующую независимую задачу
+
+#### Scenario: Движок выключен
+- **WHEN** `tasks.enabled` равен `false` и выполняется `run`, `run_next` или `resume`
+- **THEN** движок поднимает `TaskError`, runner не вызывается; `add`/`list`/`show` при этом работают
+
+#### Scenario: Бюджеты в runner
+- **WHEN** задача имеет `budget` и `deadline`, а секция `tasks` — `max_wall_s`
+- **THEN** runner получает копию задачи с `budget`, `max_cost`, `max_wall_s`, `deadline` и `prompt_path`
 
 ### Requirement: CLI `prokop tasks` и коды возврата
 

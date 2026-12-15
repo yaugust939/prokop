@@ -35,13 +35,21 @@
 
 ## 3. Движок — TE-03
 
-- [ ] TE-03 `src/prokop/tasks/engine.py`: `run`/`resume` только при `tasks.enabled: true`
-  и `executor: "turn"`; переходы по `TRANSITIONS`/`validate_transition`; lease
-  (`pid`, `lease_until`, `stale_after_s`) и `recover` `running(stale) → failed`;
-  идемпотентность (повторный `run` при живой аренде не запускает второй ход);
-  `max_parallel` (1..3), `max_wall_s`, `max_attempts`, `deadline`, `budget`, `review`;
-  запись `session_id`/`turn_id`/`run_id`/`gate_id`, токенов, стоимости, `api_calls`,
-  `result_path`; тесты `tests/test_tasks_engine.py` с фейковым ходом (без сети).
+- [x] TE-03 `src/prokop/tasks/engine.py`: `TaskRunOutcome` (`status` `done|failed|paused`,
+  `response`, `error`, `session_id`, `turn_id`, `run_id`, `gate_id`, токены, `cost`,
+  `api_calls`), `TaskRunner` (Protocol: `run(task)`, `resume(task, *, approved=True,
+  note="")`), `TaskEngine(store, config, runner, *, now_fn=None)` с `add/list/show/
+  next_task/run/run_next/resume/pause/cancel/retry/accept/reject/recover/prune` и
+  `RunResult` (`ran`, `reason` `limit|empty|deadline_exceeded`, `task`, `outcome`);
+  `enabled: false` → `TaskError` для `run`/`run_next`/`resume`; `recover_stale` перед
+  запуском; лимит `max_parallel`; `deadline < now` → `failed`/`deadline_exceeded` без
+  runner'а; атомарный `claim` с арендой `now + stale_after_s` и `TaskBusyError` на
+  живой аренде/`waiting`/`review`; изоляция исключений runner'а (`failed`, маска,
+  ≤500, `run_next` продолжает); бюджеты в копии задачи (`budget`/`max_cost`,
+  `max_wall_s`, `deadline`, `prompt_path`); `resume` только из `waiting`; тесты
+  `tests/test_tasks_engine.py` (37 тестов, фейковый runner и часы, без сети) — факт:
+  целевой прогон 191 passed (`engine` 37 + `store` 43 + model/config 111), полный
+  прогон 3159 passed, 3 skipped, 0 failed.
 
 ## 4. CLI — TE-04
 
