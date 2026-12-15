@@ -12,7 +12,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from prokop.logging_setup import get_logger
 from prokop.trace.config import (
@@ -67,14 +67,17 @@ def apply_retention(
     active: Optional[Path | str] = None,
     keep: Optional[Path | str] = None,
     active_file: Optional[Path | str] = None,
+    active_paths: Optional[Iterable[Path | str]] = None,
+    keep_paths: Optional[Iterable[Path | str]] = None,
 ) -> list[Path]:
     """Удалить старые/лишние трассы; вернуть список удалённых файлов.
 
     - файлы старше ``config.retention_days`` (по умолчанию 30) удаляются;
     - если суммарный размер больше ``config.max_mb`` (по умолчанию 500 МБ),
       удаляются самые старые файлы, пока сумма не уложится в лимит;
-    - активный файл не затрагивается (если не передан — защищается самый
-      новый по ``mtime`` файл).
+    - активные файлы не затрагиваются: защищаются все переданные пути
+      (``active_path``/``active_paths``/``keep_*``); если ни один путь не
+      передан явно — защищается самый новый по ``mtime`` файл.
     """
     directory = Path(traces_dir)
     if not directory.exists() or not directory.is_dir():
@@ -94,12 +97,21 @@ def apply_retention(
         except OSError:
             return None
 
-    protected: Optional[Path] = None
+    protected: list[Path] = []
+    explicit_protection = (
+        active_paths is not None or keep_paths is not None
+    )
     for raw in (active_path, keep_path, active, keep, active_file):
         if raw is not None:
-            protected = Path(raw)
-            break
-    if protected is None:
+            explicit_protection = True
+            protected.append(Path(raw))
+    for group in (active_paths, keep_paths):
+        if group is None:
+            continue
+        for raw in group:
+            if raw is not None:
+                protected.append(Path(raw))
+    if not explicit_protection:
         # Активный файл обычно самый свежий — не трогаем его по умолчанию.
         newest: Optional[tuple[float, str, Path]] = None
         for item in candidates:
@@ -110,7 +122,10 @@ def apply_retention(
             if newest is None or key > newest:
                 newest = key
         if newest is not None:
-            protected = newest[2]
+            protected.append(newest[2])
+
+    def is_protected(path: Path) -> bool:
+        return any(_same_path(path, item) for item in protected)
 
     deleted: list[Path] = []
 
@@ -127,7 +142,7 @@ def apply_retention(
     max_age = retention_days * 86400.0
     remaining: list[Path] = []
     for item in candidates:
-        if _same_path(item, protected):
+        if is_protected(item):
             remaining.append(item)
             continue
         st = stat_of(item)
@@ -157,7 +172,7 @@ def apply_retention(
             for _mtime, _name, size, item in entries:
                 if total <= max_bytes:
                     break
-                if _same_path(item, protected):
+                if is_protected(item):
                     continue
                 if remove(item):
                     total -= size

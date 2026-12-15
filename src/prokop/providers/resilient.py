@@ -318,6 +318,16 @@ class ResilientTransport(ModelTransport):
         self.provider_switches = 0
         self.attempts = 0
         self._last_error = None
+        for target in self.targets:
+            for transport in target.all_transports():
+                if transport is None or transport is self:
+                    continue
+                begin = getattr(transport, "begin_turn", None)
+                if callable(begin):
+                    try:
+                        begin()
+                    except Exception:  # noqa: BLE001 — сброс вложенного не отменяет ход
+                        pass
 
     # --- построение целей -------------------------------------------------
 

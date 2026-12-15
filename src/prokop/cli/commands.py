@@ -452,25 +452,62 @@ def _configured_secret_names(config: Config, registry: Optional[Any] = None) -> 
     return names
 
 
+def _trace_registry_for_secrets(ctx: Context, config: Config) -> Optional[Any]:
+    """Реестр для имён env-секретов: кеш на контексте/конфиге, discover один раз."""
+    cached = getattr(ctx, "_trace_registry_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is config:
+        return cached[1]
+    registry: Optional[Any] = None
+    try:
+        registry = ctx.registry_factory()
+        if hasattr(registry, "discover"):
+            registry.discover()
+    except Exception:  # noqa: BLE001 — редакция не зависит от реестра
+        registry = None
+    try:
+        setattr(ctx, "_trace_registry_cache", (config, registry))
+    except Exception:  # noqa: BLE001 — кеш не обязателен
+        pass
+    return registry
+
+
 def _trace_secrets(
     ctx: Context,
     config: Config,
     registry: Optional[Any] = None,
+    *,
+    discover: bool = False,
 ) -> list[str]:
-    """Значения секретов для редакции: явно настроенные имена + эвристика env."""
-    if registry is None:
-        try:
-            registry = ctx.registry_factory()
-            if hasattr(registry, "discover"):
-                registry.discover()
-        except Exception:  # noqa: BLE001 — редакция не зависит от реестра
-            registry = None
+    """Значения секретов для редакции: явно настроенные имена + эвристика env.
+
+    На горячем пути (``discover=False`` по умолчанию) реестр провайдеров не
+    создаётся и ``discover()`` не вызывается: используются имена из конфигурации
+    профиля и эвристика env. ``discover=True`` — только холодный путь создания
+    писателя трассы; реестр кешируется на контексте по объекту конфигурации.
+    """
+    if registry is None and discover:
+        registry = _trace_registry_for_secrets(ctx, config)
     names = _configured_secret_names(config, registry)
     values = env_secret_values(ctx.env, names=names)
     for value in _trace_secrets_from_env(ctx.env):
         if value not in values:
             values.append(value)
     return sorted(set(values), key=len, reverse=True)
+
+
+def _hooks_have_observers(hooks: Any) -> bool:
+    """Есть ли у hooks зарегистрированные наблюдатели (дешёвая проверка)."""
+    if hooks is None:
+        return False
+    registry = getattr(hooks, "registry", None)
+    if registry is not None and callable(getattr(registry, "has_hooks", None)):
+        try:
+            return bool(registry.has_hooks())
+        except Exception:  # noqa: BLE001
+            return False
+    # Нестандартный приёмник (например, тестовый Recorder) — считаем, что может
+    # читать response, и редакцию текста делаем без discover.
+    return True
 
 
 def _prepare_trace_writer(
@@ -488,7 +525,7 @@ def _prepare_trace_writer(
     if turn_id is None:
         turn_id = uuid4().hex
     traces_dir = Path(ctx.home) / TRACES_DIR
-    secrets = _trace_secrets(ctx, config, registry)
+    secrets = _trace_secrets(ctx, config, registry, discover=True)
     if session_id:
         writer = TraceWriter(
             traces_dir,
@@ -504,6 +541,10 @@ def _prepare_trace_writer(
             config=trace_cfg,
             secrets=secrets,
         )
+    try:
+        writer._prokop_secrets = list(secrets)  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
     try:
         apply_retention(traces_dir, trace_cfg, active_path=writer.path)
     except Exception as exc:  # noqa: BLE001 — ретеншн не роняет CLI
@@ -1101,10 +1142,15 @@ async def run_turn_once(
             turn_kwargs["trace_writer"] = trace_writer
         if hooks is not None:
             turn_kwargs["hooks"] = hooks
-            try:
-                turn_kwargs["secrets"] = _trace_secrets(ctx, config)
-            except Exception:  # noqa: BLE001 — редакция hooks не отменяет ход
-                pass
+            if _hooks_have_observers(hooks):
+                try:
+                    cached_secrets = getattr(trace_writer, "_prokop_secrets", None)
+                    if cached_secrets is not None:
+                        turn_kwargs["secrets"] = list(cached_secrets)
+                    else:
+                        turn_kwargs["secrets"] = _trace_secrets(ctx, config)
+                except Exception:  # noqa: BLE001 — редакция hooks не отменяет ход
+                    pass
         if source and source != "cli":
             turn_kwargs["source"] = source
         if parent_turn_id is not None:
@@ -4565,8 +4611,10 @@ def _build_gateway_runtime(
         traces_dir = Path(ctx.home) / TRACES_DIR
 
         def _retention() -> Any:
-            active = next(iter(active_trace_paths), traces_dir / ".active")
-            return apply_retention(traces_dir, trace_cfg, active_path=active)
+            # Защищаем все активные трассы сессий, а не только одну.
+            return apply_retention(
+                traces_dir, trace_cfg, active_paths=set(active_trace_paths)
+            )
 
         trace_retention = _retention
     voice_cfg = voice_config_from_dict(getattr(config, "voice", None))

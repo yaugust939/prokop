@@ -32,7 +32,7 @@
 
 ### Requirement: Разбор статистики использования
 
-Транспорт SHALL разбирать `prompt_tokens` и `completion_tokens` из ответа провайдера и SHALL передавать их в `ModelResponse` как целые числа; отсутствие блока `usage` обозначается флагом `ModelResponse.usage_present == False`, при этом `tokens_in` и `tokens_out` остаются `0` (контракт T02.2, не `None`). В трассе (`model_call`) и сводке `usage` недоступные значения SHALL отображаться как `null` (`None`).
+Транспорт SHALL разбирать `prompt_tokens` и `completion_tokens` из ответа провайдера и SHALL передавать их в `ModelResponse` как целые числа; отсутствие блока `usage` обозначается флагом `ModelResponse.usage_present == False`, при этом `tokens_in` и `tokens_out` остаются `0` (контракт T02.2, не `None`). В трассе (`model_call`) недоступные значения SHALL отображаться как `null` (`None`); в сводке `usage` старые поля `tokens_in`/`tokens_out` не меняются и остаются целыми числами (`0`), решение владельца — не менять контракт 0.13.0.
 
 #### Scenario: Обычный ответ с токенами
 - **WHEN** провайдер вернул `usage` с `prompt_tokens` и `completion_tokens`
@@ -40,4 +40,4 @@
 
 #### Scenario: Статистики нет
 - **WHEN** провайдер не вернул `usage`
-- **THEN** `ModelResponse.usage_present == False`, `tokens_in == 0` и `tokens_out == 0`; в трассе `model_call` `tokens_in`/`tokens_out` равны `null`, а не нулю
+- **THEN** `ModelResponse.usage_present == False`, `tokens_in == 0` и `tokens_out == 0`; в трассе `model_call` `tokens_in`/`tokens_out` равны `null`, а не нулю; в `prokop turn --json` старые поля `usage.tokens_in`/`usage.tokens_out` остаются `0`

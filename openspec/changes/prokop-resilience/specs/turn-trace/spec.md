@@ -122,7 +122,7 @@
 
 ### Requirement: Сводка использования в результате хода
 
-`prokop turn --json` SHALL включать блок `usage` с полями `iterations`, `tool_calls`, `tokens_in`, `tokens_out`, `retries`, `provider_switches`, `wall_s`, `trace_path`. Поля `retries`, `provider_switches`, `trace_path` SHALL присутствовать всегда (`0`, `0`, `null` без новых секций). Значения токенов SHALL браться из уже разобранной транспортом статистики (`prompt_tokens`/`completion_tokens`), а недоступные значения SHALL быть `null`. Добавление блока SHALL NOT ломать существующих потребителей вывода; старые поля `usage` не меняются. Без новых секций запросы к модели байт-идентичны, побочных эффектов нет.
+`prokop turn --json` SHALL включать блок `usage` с полями `iterations`, `tool_calls`, `tokens_in`, `tokens_out`, `retries`, `provider_switches`, `wall_s`, `trace_path`. Поля `retries`, `provider_switches`, `trace_path` SHALL присутствовать всегда (`0`, `0`, `null` без новых секций). Старые поля `usage.tokens_in`/`usage.tokens_out` SHALL оставаться целыми числами в контракте 0.13.0 (`0` без статистики провайдера) — решение владельца: не менять старые поля `usage`; недоступные токены отображаются как `null` только в событии `model_call` трассы. Добавление блока SHALL NOT ломать существующих потребителей вывода. Без новых секций запросы к модели байт-идентичны, побочных эффектов нет.
 
 #### Scenario: Потребитель бенчмарка
 - **WHEN** адаптер `prokop` в бенчмарке читает вывод хода

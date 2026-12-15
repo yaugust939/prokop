@@ -164,9 +164,16 @@ class RoutedTransport(ModelTransport):
         self._handles_retries_override = bool(value)
 
     def begin_turn(self) -> None:
-        """Начать новый ход: снова первый кандидат маршрута."""
+        """Начать новый ход: снова первый кандидат и сброс вложенных кандидатов."""
         self._index = 0
         self._refresh_profile()
+        for transport in self._transports.values():
+            begin = getattr(transport, "begin_turn", None)
+            if callable(begin):
+                try:
+                    begin()
+                except Exception:  # noqa: BLE001 — сброс кандидата не отменяет ход
+                    pass
 
     def _apply_wait_cap(self, transport: Any) -> list[tuple[Any, str, Any]]:
         """Передать остаток бюджета настенных часов вложенному транспорту."""
