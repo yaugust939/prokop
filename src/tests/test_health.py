@@ -125,7 +125,8 @@ def test_corrupt_or_missing_file_gives_empty_state_with_warning(tmp_path, caplog
     missing = tmp_path / "missing.json"
     state = HealthState(path=missing, now_fn=lambda: 1.0)
     assert state.providers == {}
-    assert any("health" in rec.message.lower() for rec in caplog.records)
+    # Отсутствие файла — штатное состояние (debug, без warning на каждый запуск).
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
 
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{не json", encoding="utf-8")

@@ -614,3 +614,49 @@ def test_messages_remain_byte_identical_without_new_sections():
     assert config.messages[0]["role"] == "system"
     assert config.messages[-1] == {"role": "user", "content": "вопрос"}
     assert turn._trace_writer is None
+
+
+def test_hook_turn_end_scrubs_secret_from_final_response():
+    transport = FakeTransport(
+        [ModelResponse(content=f"ответ с секретом {CANARY}")],
+        handles_retries=True,
+    )
+    hooks = RecordingHooks()
+    turn = AgentTurn(
+        transport=transport,
+        hooks=hooks,
+        model="fake-model",
+        provider="fake",
+    )
+    result = _run(turn)
+    assert result.completed is True
+    events = [event for event in hooks.events if isinstance(event, TurnEndEvent)]
+    assert len(events) == 1
+    assert CANARY not in (events[0].response or "")
+    assert CANARY not in (events[0].final_response or "")
+    assert "***" in (events[0].response or "")
+
+
+def test_budget_exhausted_turn_end_status_is_budget():
+    class SlowTransport(ModelTransport):
+        def __init__(self):
+            super().__init__(PROFILE)
+            self.handles_retries = True
+
+        async def call(self, config):
+            await asyncio.sleep(0.02)
+            return ModelResponse(content="ok", usage_present=True, tokens_in=1, tokens_out=1)
+
+    hooks = RecordingHooks()
+    turn = AgentTurn(
+        transport=SlowTransport(),
+        budgets=Budgets(run_budget_seconds=0.001),
+        hooks=hooks,
+        model="fake-model",
+        provider="fake",
+    )
+    result = _run(turn)
+    assert result.completed is True
+    events = [event for event in hooks.events if isinstance(event, TurnEndEvent)]
+    assert len(events) == 1
+    assert events[0].status == "budget"

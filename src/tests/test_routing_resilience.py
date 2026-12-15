@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from pathlib import Path
 from typing import Any, Optional
 
+from prokop.cli import commands
 from prokop.cli.commands import Context
 from prokop.cli.main import EXIT_OK, EXIT_RUNTIME, main
 from prokop.config import Config
+from prokop.gateway.cache import AgentCache
 from prokop.loop.errors import ErrorKind, classify_error
 from prokop.providers.errors import ProviderError, key_id_of
 from prokop.providers.profile import ProviderProfile
 from prokop.providers.registry import ProviderRegistry
+from prokop.subagents.model import ChildSpec
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
 KEY1 = "sk-routing-key-one-111111"
@@ -225,6 +229,277 @@ def test_router_429_rotates_key_without_provider_switch(tmp_path):
     assert created == ["deepseek"], "провайдер не менялся"
     assert payload["usage"]["provider_switches"] == 0
     assert payload["usage"]["retries"] == 1
+
+
+class _RouterScriptTransport(ModelTransport):
+    """503 на primary-model, успех на fallback-model; пишет все HTTP-вызовы."""
+
+    def __init__(self, profile, log):
+        super().__init__(profile)
+        self.log = log
+        self.api_key = None
+
+    async def call(self, config: TransportConfig) -> ModelResponse:
+        self.log.append((self.profile.name, config.model, self.api_key))
+        if config.model == "primary-model":
+            raise ProviderError("transient", status=503, provider=self.profile.name, message="down")
+        return ModelResponse(
+            content=f"router ok:{config.model}",
+            usage_present=True,
+            tokens_in=1,
+            tokens_out=1,
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+def _router_factory(log: list[Any], created: Optional[list[str]] = None):
+    def factory(profile, api_key=None, timeout=0.0, **kwargs):
+        if created is not None:
+            created.append(profile.name)
+        return _RouterScriptTransport(profile, log)
+
+    return factory
+
+
+def test_gateway_router_503_exactly_max_attempts_per_candidate(tmp_path):
+    cfg = _config(
+        fallback={"chain": [{"provider": "backup", "model": "backup-model"}]},
+    )
+    log: list[Any] = []
+    created: list[str] = []
+    ctx, _, _ = _ctx(
+        tmp_path, cfg, factory=_router_factory(log, created)
+    )
+    target = commands.resolve_turn_target(ctx, cfg)
+    assert target.routing is not None
+    assert target.transport.handles_retries is True
+    run_turn = commands._gateway_run_turn(
+        ctx,
+        AgentCache(),
+        target.profile,
+        target.api_key,
+        target.model_name,
+        target=target,
+        config=cfg,
+    )
+    result = asyncio.run(run_turn("telegram:dm:1", "привет"))
+    assert result.final_response == "router ok:fallback-model"
+    primary_calls = [row for row in log if row[1] == "primary-model"]
+    fallback_calls = [row for row in log if row[1] == "fallback-model"]
+    assert len(primary_calls) == 3, "ровно max_attempts, без умножения попыток"
+    assert len(fallback_calls) == 1
+    assert "backup" not in created, "providers.fallback при роутере игнорируется"
+
+
+def test_chat_router_503_exactly_max_attempts_per_candidate(tmp_path):
+    cfg = _config()
+    log: list[Any] = []
+    ctx, _, _ = _ctx(
+        tmp_path,
+        cfg,
+        factory=_router_factory(log),
+    )
+    ctx.stdin = io.StringIO("привет\nexit\n")
+    result = commands.chat(ctx)
+    assert "router ok:fallback-model" in ctx.stdout.getvalue()
+    assert result.data["turns"] == 1
+    primary_calls = [row for row in log if row[1] == "primary-model"]
+    fallback_calls = [row for row in log if row[1] == "fallback-model"]
+    assert len(primary_calls) == 3
+    assert len(fallback_calls) == 1
+
+
+def test_subagent_router_503_exactly_max_attempts_per_candidate(tmp_path):
+    cfg = _config()
+    cfg.subagents.enabled = True
+    log: list[Any] = []
+    ctx, _, _ = _ctx(
+        tmp_path, cfg, factory=_router_factory(log)
+    )
+    target = commands.resolve_turn_target(ctx, cfg)
+    runtime = commands.build_session_runtime(
+        ctx,
+        cfg,
+        target.profile,
+        target.api_key,
+        target.model_name,
+        routing=target.routing,
+    )
+    assert runtime is not None
+    spec = ChildSpec(goal="сделай", config=cfg.subagents, depth=1)
+    result = asyncio.run(runtime._spawn(spec))
+    assert result.summary == "router ok:fallback-model"
+    primary_calls = [row for row in log if row[1] == "primary-model"]
+    fallback_calls = [row for row in log if row[1] == "fallback-model"]
+    assert len(primary_calls) == 3
+    assert len(fallback_calls) == 1
+
+
+def _non_router_config(**providers: Any) -> Config:
+    data: dict[str, Any] = {
+        "model": {"provider": "deepseek", "model": "deepseek-chat"},
+        "toolsets": {"enabled": []},
+        "providers": {
+            "retry": {"max_attempts": 1, "base_s": 0.001, "cap_s": 0.002},
+            **providers,
+        },
+    }
+    return Config.from_dict(data)
+
+
+def _failover_factory(calls: list[tuple[str, int]]):
+    state = {"primary": 0}
+
+    def factory(profile, api_key=None, timeout=0.0, **kwargs):
+        if profile.name == "deepseek":
+            class Primary(ModelTransport):
+                def __init__(self, p):
+                    super().__init__(p)
+                    self.api_key = api_key
+
+                async def call(self, config):
+                    state["primary"] += 1
+                    calls.append(("deepseek", state["primary"]))
+                    if state["primary"] == 1:
+                        raise ProviderError(
+                            "transient", status=500, provider="deepseek", message="500"
+                        )
+                    return ModelResponse(
+                        content="primary ok", usage_present=True, tokens_in=1, tokens_out=1
+                    )
+
+                async def close(self):
+                    return None
+
+            return Primary(profile)
+
+        class Backup(ModelTransport):
+            def __init__(self, p):
+                super().__init__(p)
+                self.api_key = api_key
+
+            async def call(self, config):
+                calls.append(("backup", 1))
+                return ModelResponse(
+                    content="backup ok", usage_present=True, tokens_in=1, tokens_out=1
+                )
+
+            async def close(self):
+                return None
+
+        return Backup(profile)
+
+    return factory
+
+
+def test_gateway_second_turn_returns_to_primary_and_counters_per_turn(tmp_path):
+    cfg = _non_router_config(
+        fallback={"chain": [{"provider": "backup", "model": "backup-model"}]}
+    )
+    calls: list[tuple[str, int]] = []
+    ctx, _, _ = _ctx(
+        tmp_path,
+        cfg,
+        env={"DEEPSEEK_API_KEY": KEY1, "BACKUP_KEY": KEY2},
+        factory=_failover_factory(calls),
+    )
+    target = commands.resolve_turn_target(ctx, cfg)
+    assert target.routing is None
+    run_turn = commands._gateway_run_turn(
+        ctx,
+        AgentCache(),
+        target.profile,
+        target.api_key,
+        target.model_name,
+        target=target,
+        config=cfg,
+    )
+    first = asyncio.run(run_turn("telegram:dm:1", "раз"))
+    assert first.final_response == "backup ok"
+    assert first.provider_switches == 1
+    second = asyncio.run(run_turn("telegram:dm:1", "два"))
+    assert second.final_response == "primary ok"
+    assert second.provider_switches == 0
+    assert calls == [("deepseek", 1), ("backup", 1), ("deepseek", 2)]
+
+
+def test_chat_second_turn_returns_to_primary(tmp_path):
+    cfg = _non_router_config(
+        fallback={"chain": [{"provider": "backup", "model": "backup-model"}]}
+    )
+    calls: list[tuple[str, int]] = []
+    ctx, _, _ = _ctx(
+        tmp_path,
+        cfg,
+        env={"DEEPSEEK_API_KEY": KEY1, "BACKUP_KEY": KEY2},
+        factory=_failover_factory(calls),
+    )
+    ctx.stdin = io.StringIO("раз\nдва\nexit\n")
+    result = commands.chat(ctx)
+    assert result.data["turns"] == 2
+    output = ctx.stdout.getvalue()
+    assert "backup ok" in output and "primary ok" in output
+    assert calls == [("deepseek", 1), ("backup", 1), ("deepseek", 2)]
+
+
+def test_parallel_gateway_sessions_do_not_mix_transport_keys(tmp_path):
+    cfg = _non_router_config(
+        deepseek={"keys": ["env:DEEPSEEK_KEY_2"], "key_strategy": "round_robin"},
+    )
+    seen: list[tuple[int, Optional[str], Optional[str]]] = []
+
+    def factory(profile, api_key=None, timeout=0.0, **kwargs):
+        class Slow(ModelTransport):
+            def __init__(self, p):
+                super().__init__(p)
+                self.api_key = api_key
+                self.initial_key = api_key
+
+            async def call(self, config):
+                await asyncio.sleep(0)
+                seen.append((id(self), self.initial_key, self.api_key))
+                return ModelResponse(
+                    content=f"key:{self.api_key}",
+                    usage_present=True,
+                    tokens_in=1,
+                    tokens_out=1,
+                )
+
+            async def close(self):
+                return None
+
+        return Slow(profile)
+
+    ctx, _, _ = _ctx(
+        tmp_path,
+        cfg,
+        env={"DEEPSEEK_API_KEY": KEY1, "DEEPSEEK_KEY_2": KEY2},
+        factory=factory,
+    )
+    target = commands.resolve_turn_target(ctx, cfg)
+    run_turn = commands._gateway_run_turn(
+        ctx,
+        AgentCache(),
+        target.profile,
+        target.api_key,
+        target.model_name,
+        target=target,
+        config=cfg,
+    )
+
+    async def scenario():
+        return await asyncio.gather(
+            run_turn("telegram:dm:1", "а"),
+            run_turn("telegram:dm:2", "б"),
+        )
+
+    first, second = asyncio.run(scenario())
+    assert first.final_response.startswith("key:")
+    assert second.final_response.startswith("key:")
+    assert len({row[0] for row in seen}) == 2, "у сессий свои транспорты"
+    assert all(initial == current for _, initial, current in seen)
 
 
 def test_explicit_provider_bypasses_router_and_uses_providers_fallback(tmp_path):

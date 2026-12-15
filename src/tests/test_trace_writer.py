@@ -244,3 +244,36 @@ def test_write_alias_and_emit_payload(tmp_path):
     }})
     writer.close()
     assert [event["seq"] for event in read_events(tmp_path / "sess-alias.jsonl")] == [0, 1]
+
+
+def test_key_id_preserved_and_json_valid_in_all_capture_modes(tmp_path):
+    for mode in ("metadata", "redacted", "full"):
+        writer = TraceWriter(
+            tmp_path / mode,
+            f"sess-{mode}",
+            capture=mode,
+            secrets=[CANARY],
+        )
+        writer.emit("turn_start", **_turn_start())
+        writer.emit(
+            "model_call",
+            provider="deepseek",
+            model="deepseek-chat",
+            key_id="abcd1234",
+            attempt=1,
+            latency_ms=1.0,
+            tokens_in=10,
+            tokens_out=4,
+            finish_reason="stop",
+            error_category=None,
+            content=f'text with "tokens_in": 10 and key {CANARY}',
+        )
+        writer.close()
+        raw_lines = (tmp_path / mode / f"sess-{mode}.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        events = [json.loads(line) for line in raw_lines if line.strip()]
+        model_call = [item for item in events if item["type"] == "model_call"][0]
+        assert model_call["key_id"] == "abcd1234", mode
+        assert model_call["tokens_in"] == 10, mode
+        assert CANARY not in json.dumps(model_call, ensure_ascii=False)

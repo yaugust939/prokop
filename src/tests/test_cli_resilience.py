@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -71,6 +72,7 @@ def _ctx(
     *,
     env: Optional[dict[str, str]] = None,
     factory: Any = None,
+    turn_factory: Any = None,
 ) -> Context:
     calls: list[dict[str, Any]] = []
 
@@ -88,6 +90,7 @@ def _ctx(
         config_loader=lambda _home: config,
         registry_factory=lambda: _registry("deepseek", "backup"),
         transport_factory=factory or default_factory,
+        **({"turn_factory": turn_factory} if turn_factory is not None else {}),
     )
     ctx._factory_calls = calls  # type: ignore[attr-defined]
     return ctx
@@ -319,3 +322,228 @@ def test_trace_show_and_export_work_without_key_or_network(tmp_path):
     ctx2 = _ctx(tmp_path, cfg, env={})
     assert main(["trace", "export", "sess-local", "--format", "md"], context=ctx2) == EXIT_OK
     assert "tool_call" in ctx2.stdout.getvalue()
+
+
+def test_trace_scrubs_explicit_env_name_with_neutral_suffix(tmp_path):
+    canary = "canary-neutral-credential-777"
+    cfg = _base_config(
+        providers={
+            "retry": {"max_attempts": 1, "base_s": 0.001, "cap_s": 0.002},
+            "deepseek": {"keys": ["env:FOO_CRED"]},
+        },
+        trace={"enabled": True, "capture": "full"},
+    )
+    transport = FakeTransport(
+        _registry("deepseek").get("deepseek"),
+        [ModelResponse(content=f"итог содержит {canary}", usage_present=True, tokens_in=1, tokens_out=1)],
+    )
+    ctx = _ctx(
+        tmp_path,
+        cfg,
+        env={"DEEPSEEK_API_KEY": KEY, "FOO_CRED": canary},
+        factory=lambda *a, **kw: transport,
+    )
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    trace_path = _payload(ctx)["usage"]["trace_path"]
+    assert trace_path and Path(trace_path).is_file()
+    raw = Path(trace_path).read_text(encoding="utf-8")
+    assert canary not in raw
+    assert "***" in raw, "явно настроенное имя env должно попадать в редакцию"
+
+
+def test_health_file_written_by_turn_and_read_by_other_process(tmp_path):
+    cfg = _base_config(
+        providers={"retry": {"max_attempts": 1, "base_s": 0.001, "cap_s": 0.002}},
+    )
+    failing = FakeTransport(
+        _registry("deepseek").get("deepseek"),
+        [ProviderError("transient", status=500, provider="deepseek", message="500")],
+    )
+    ctx = _ctx(tmp_path, cfg, factory=lambda *a, **kw: failing)
+    assert main(["turn", "привет"], context=ctx) == EXIT_RUNTIME
+    health_file = tmp_path / "home" / "state" / "health.json"
+    assert health_file.is_file(), "рантайм обязан писать state/health.json при секции providers"
+    assert KEY not in health_file.read_text(encoding="utf-8")
+
+    reader_ctx = _ctx(tmp_path, cfg, env={})
+    assert main(["--json", "providers", "health"], context=reader_ctx) == EXIT_OK
+    data = json.loads(reader_ctx.stdout.getvalue())
+    provider = data["providers"]["deepseek"]
+    assert provider["failures"] >= 1
+    assert provider["last_category"] == "transient"
+    assert provider["state"] in {"cooldown", "ok"}
+    assert KEY not in reader_ctx.stdout.getvalue()
+
+
+def test_turn_without_providers_does_not_create_health_file(tmp_path):
+    cfg = _base_config()
+    transport = FakeTransport(_registry("deepseek").get("deepseek"), [ModelResponse(content="ok")])
+    ctx = _ctx(tmp_path, cfg, factory=lambda *a, **kw: transport)
+    assert main(["--json", "turn", "привет"], context=ctx) == EXIT_OK
+    assert not (tmp_path / "home" / "state" / "health.json").exists()
+
+
+def test_chat_writes_trace_events_for_each_turn(tmp_path):
+    from prokop.trace.reader import read_events
+
+    cfg = _base_config(trace={"enabled": True, "capture": "redacted"})
+    responses = [ModelResponse(content="раз"), ModelResponse(content="два")]
+
+    def factory(profile, api_key=None, timeout=0.0, **kwargs):
+        return FakeTransport(profile, [responses.pop(0)])
+
+    ctx = _ctx(tmp_path, cfg, factory=factory)
+    ctx.stdin = io.StringIO("раз\nдва\nexit\n")
+    result = commands.chat(ctx)
+    assert result.data["turns"] == 2
+    files = list((tmp_path / "home" / "traces").glob("*.jsonl"))
+    assert len(files) == 1
+    events = read_events(files[0])
+    model_calls = [e for e in events if e["type"] == "model_call"]
+    turn_starts = [e for e in events if e["type"] == "turn_start"]
+    assert len(model_calls) == 2 and len(turn_starts) == 2
+    assert all(e["source"] == "cli" for e in turn_starts)
+    assert len({e["turn_id"] for e in turn_starts}) == 2
+    assert [e["seq"] for e in events] == list(range(len(events)))
+
+
+def test_gateway_turn_writes_trace_with_source_gateway(tmp_path):
+    from prokop.gateway.cache import AgentCache
+    from prokop.trace.reader import read_events
+
+    cfg = _base_config(trace={"enabled": True, "capture": "redacted"})
+    ctx = _ctx(tmp_path, cfg, factory=lambda profile, api_key=None, timeout=0.0, **kw: FakeTransport(profile))
+    target = commands.resolve_turn_target(ctx, cfg)
+    run_turn = commands._gateway_run_turn(
+        ctx,
+        AgentCache(),
+        target.profile,
+        target.api_key,
+        target.model_name,
+        target=target,
+        config=cfg,
+    )
+    result = asyncio.run(run_turn("telegram:dm:1", "привет"))
+    assert result.completed is True
+    files = list((tmp_path / "home" / "traces").glob("*.jsonl"))
+    assert len(files) == 1
+    events = read_events(files[0])
+    starts = [e for e in events if e["type"] == "turn_start"]
+    assert starts and starts[0]["source"] == "gateway"
+    assert any(e["type"] == "model_call" for e in events)
+    assert any(e["type"] == "turn_end" for e in events)
+
+
+def test_run_turn_once_passes_trace_hooks_parent_turn_to_runtime(tmp_path):
+    from types import SimpleNamespace
+
+    from prokop.trace.writer import TraceWriter
+
+    class CaptureTurn:
+        last_kwargs: dict[str, Any] = {}
+
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            CaptureTurn.last_kwargs = kwargs
+
+        async def run(self, prompt: str) -> Any:
+            return SimpleNamespace(failed=False, final_response="ok", messages=[])
+
+    cfg = _base_config(
+        trace={"enabled": True, "capture": "redacted"},
+        subagents={"enabled": True, "max_depth": 1},
+    )
+    ctx = _ctx(tmp_path, cfg, turn_factory=CaptureTurn)
+    writer = TraceWriter(tmp_path / "home" / "traces", session_id="sess-parent", config=None)
+    hooks = SimpleNamespace(emit=lambda event: None)
+    result = asyncio.run(
+        commands.run_turn_once(
+            ctx,
+            _registry("deepseek").get("deepseek"),
+            KEY,
+            "deepseek-chat",
+            "привет",
+            trace_writer=writer,
+            hooks=hooks,
+            session_id="sess-parent",
+            turn_id="turn-parent",
+        )
+    )
+    writer.close()
+    runtime = result.session_runtime
+    assert runtime is not None
+    assert runtime.trace_writer is writer
+    assert runtime.hooks is hooks
+    assert runtime.parent_turn_id == "turn-parent"
+    assert CaptureTurn.last_kwargs.get("turn_id") == "turn-parent"
+    assert CaptureTurn.last_kwargs.get("hooks") is hooks
+
+
+def test_build_gateway_runtime_wires_trace_retention_and_hooks(tmp_path):
+    import os
+    import time
+
+    from prokop.gateway.config import gateway_config_from_dict
+
+    cfg = _base_config(
+        trace={"enabled": True, "retention_days": 1},
+        gateway={
+            "enabled": True,
+            "platforms": {"telegram": {"enabled": True, "allow_all": True}},
+        },
+    )
+    ctx = _ctx(
+        tmp_path,
+        cfg,
+        env={
+            "DEEPSEEK_API_KEY": KEY,
+            "PROKOP_TELEGRAM_TOKEN": "123456:canary-telegram-token",
+        },
+    )
+    gw = gateway_config_from_dict(cfg.gateway)
+    runtime = commands._build_gateway_runtime(ctx, gw)
+    assert runtime.trace_retention is not None
+    assert runtime.lifecycle_hooks is not None
+    old = tmp_path / "home" / "traces" / "old.jsonl"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text('{"type": "turn_start"}\n', encoding="utf-8")
+    old_time = time.time() - 3 * 86400
+    os.utime(old, (old_time, old_time))
+    runtime.trace_retention()
+    assert not old.exists(), "ретеншн трасс вызывается в гейтвее"
+
+
+def test_gateway_runtime_shared_health_and_trace_on_turn(tmp_path):
+    from prokop.trace.reader import read_events
+
+    cfg = _base_config(
+        providers={"retry": {"max_attempts": 1, "base_s": 0.001, "cap_s": 0.002}},
+        trace={"enabled": True, "capture": "redacted"},
+        gateway={
+            "enabled": True,
+            "platforms": {"telegram": {"enabled": True, "allow_all": True}},
+        },
+    )
+    ctx = _ctx(
+        tmp_path,
+        cfg,
+        env={
+            "DEEPSEEK_API_KEY": KEY,
+            "PROKOP_TELEGRAM_TOKEN": "123456:canary-telegram-token",
+        },
+    )
+    from prokop.gateway.config import gateway_config_from_dict
+
+    gw = gateway_config_from_dict(cfg.gateway)
+    runtime = commands._build_gateway_runtime(ctx, gw)
+    result = asyncio.run(runtime.run_turn("telegram:dm:1", "привет"))
+    assert result.failed is False
+    assert result.final_response == "ответ"
+    health_file = tmp_path / "home" / "state" / "health.json"
+    assert health_file.is_file()
+    assert KEY not in health_file.read_text(encoding="utf-8")
+    files = list((tmp_path / "home" / "traces").glob("*.jsonl"))
+    assert len(files) == 1
+    events = read_events(files[0])
+    starts = [e for e in events if e["type"] == "turn_start"]
+    assert starts and starts[0]["source"] == "gateway"

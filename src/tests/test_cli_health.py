@@ -27,6 +27,14 @@ def _registry() -> ProviderRegistry:
             base_url="https://deepseek.example.invalid/v1",
         )
     )
+    registry.register(
+        ProviderProfile(
+            name="backup",
+            api_mode="chat_completions",
+            env_vars=["BACKUP_KEY"],
+            base_url="https://backup.example.invalid/v1",
+        )
+    )
     return registry
 
 
@@ -203,3 +211,45 @@ def test_doctor_live_prints_warning_and_calls_fake_transport(tmp_path):
     assert "токен" in details.lower() or "расходует" in details.lower()
     assert "live" in details.lower() or "проверка" in details.lower()
     assert KEY not in ctx.stdout.getvalue()
+
+
+def test_doctor_reports_unknown_fallback_provider_code_one(tmp_path):
+    cfg = _config(
+        providers={
+            "fallback": {"chain": [{"provider": "ghost", "model": "m"}]},
+        }
+    )
+    ctx = _ctx(tmp_path, cfg, env={})
+    assert main(["doctor"], context=ctx) == 1
+    output = ctx.stdout.getvalue()
+    assert "ghost" in output
+    assert "не найдены в реестре" in output
+
+
+def test_doctor_live_checks_every_chain_provider(tmp_path):
+    calls: list[str] = []
+
+    def factory(profile, api_key=None, timeout=0.0, **kwargs):
+        calls.append(profile.name)
+        return SpyTransport()
+
+    cfg = _config(
+        providers={
+            "backup": {"keys": ["env:BACKUP_KEY"]},
+            "fallback": {
+                "chain": [{"provider": "backup", "model": "backup-model"}]
+            },
+        }
+    )
+    env = {"DEEPSEEK_API_KEY": KEY, "BACKUP_KEY": "sk-backup-secret-123456"}
+    ctx = _ctx(tmp_path, cfg, env=env, factory=factory)
+    assert main(["--json", "doctor", "--live"], context=ctx) == EXIT_OK
+    assert calls == ["deepseek", "backup"]
+    data = json.loads(ctx.stdout.getvalue())
+    live_checks = [
+        check for check in data["checks"] if "(live)" in check["check"]
+    ]
+    assert len(live_checks) == 2
+    assert all(check["ok"] for check in live_checks)
+    raw = ctx.stdout.getvalue()
+    assert "sk-backup-secret-123456" not in raw

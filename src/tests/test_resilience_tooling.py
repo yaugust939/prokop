@@ -20,6 +20,7 @@ from prokop.providers.factory import build_provider_transport
 from prokop.providers.profile import ProviderProfile
 from prokop.providers.registry import ProviderRegistry
 from prokop.providers.resilient import ProviderTarget, ResilientTransport
+from prokop.trace.reader import read_events
 from prokop.trace.writer import TraceWriter
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
@@ -280,19 +281,59 @@ def _write_model_trace(path: Path, *, capture: str, with_response: bool) -> None
     writer.close()
 
 
-def test_replay_transport_reproduces_turn_from_full_trace(tmp_path):
+def test_replay_transport_reproduces_turn_from_real_full_trace(tmp_path):
+    class _OneShot(ModelTransport):
+        def __init__(self, profile):
+            super().__init__(profile)
+            self.calls = 0
+
+        async def call(self, config):
+            self.calls += 1
+            return ModelResponse(
+                content="финал из трассы",
+                finish_reason="stop",
+                tokens_in=3,
+                tokens_out=2,
+                usage_present=True,
+            )
+
+    profile = ProviderProfile(name="replay")
     trace_path = tmp_path / "traces" / "sess-replay.jsonl"
-    _write_model_trace(trace_path, capture="full", with_response=True)
+    writer = TraceWriter(
+        trace_path.parent,
+        session_id="sess-replay",
+        capture="full",
+        secrets=["sk-replay-canary-123456789"],
+    )
+    original = AgentTurn(
+        transport=_OneShot(profile),
+        provider="replay",
+        model="replay-model",
+        identity="Полезный ассистент.",
+        session_id="sess-replay",
+        turn_id="turn-replay",
+        trace_writer=writer,
+    )
+    first = asyncio.run(original.run("привет"))
+    writer.close()
+    events = [
+        event for event in read_events(trace_path) if event["type"] == "model_call"
+    ]
+    assert events and isinstance(events[0].get("response"), dict)
+    assert events[0]["response"]["content"] == "финал из трассы"
+
     replay = ReplayTransport(trace_path)
-    turn = AgentTurn(
+    second_turn = AgentTurn(
         transport=replay,
         provider="replay",
         model="replay-model",
         identity="Полезный ассистент.",
     )
-    result = asyncio.run(turn.run("привет"))
-    assert result.completed is True
-    assert result.final_response == "финал из трассы"
+    second = asyncio.run(second_turn.run("привет"))
+    assert first.completed is True
+    assert second.completed is True
+    assert second.final_response == first.final_response == "финал из трассы"
+    assert second.api_calls == first.api_calls
     assert replay.calls == 1
 
 
@@ -312,3 +353,23 @@ def test_replay_transport_reports_exhausted_script(tmp_path):
     assert first.content == "финал из трассы"
     with pytest.raises(ProviderError):
         asyncio.run(replay.call(_transport_config()))
+
+
+def test_http_transport_usage_contract_zero_plus_usage_present():
+    from prokop.transport.http_transport import ChatCompletionsTransport
+
+    profile = ProviderProfile(name="contract", api_mode="chat_completions")
+    transport = ChatCompletionsTransport(profile, api_key="sk-contract-key-123456")
+    parsed = transport._parse(
+        {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+    )
+    assert parsed.usage_present is False
+    assert parsed.tokens_in == 0 and parsed.tokens_out == 0
+    with_usage = transport._parse(
+        {
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }
+    )
+    assert with_usage.usage_present is True
+    assert with_usage.tokens_in == 4 and with_usage.tokens_out == 2

@@ -297,6 +297,62 @@ def test_gateway_eviction_emits_session_end():
     gateway.cache.clear()
 
 
+def test_tui_writes_trace_and_passes_hooks_to_turn(tmp_path):
+    from prokop.trace.reader import read_events
+    from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
+
+    class AnswerTransport(ModelTransport):
+        def __init__(self, profile, api_key=None, timeout=0.0, **kwargs):
+            super().__init__(profile)
+
+        async def call(self, config: TransportConfig) -> ModelResponse:
+            return ModelResponse(
+                content="ответ tui",
+                usage_present=True,
+                tokens_in=1,
+                tokens_out=1,
+            )
+
+        async def close(self) -> None:
+            return None
+
+    def loader(home: Path) -> Config:
+        config = Config()
+        config.model.provider = "deepseek"
+        config.model.model = "deepseek-chat"
+        config.trace = {"enabled": True, "capture": "redacted"}
+        return config
+
+    ctx = Context(
+        home=tmp_path / "home",
+        profile="test",
+        env={"DEEPSEEK_API_KEY": "sk-tui-secret-123456"},
+        stdin=io.StringIO(""),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        config_loader=loader,
+        transport_factory=AnswerTransport,
+    )
+    hooks = Recorder()
+    tui_app._loop(
+        ctx,
+        _deepseek_profile(),
+        "sk-tui-secret-123456",
+        "deepseek-chat",
+        read_line=_reader(["привет", "/quit"]),
+        hooks=hooks,
+    )
+    files = list((tmp_path / "home" / "traces").glob("*.jsonl"))
+    assert len(files) == 1
+    events = read_events(files[0])
+    assert any(e["type"] == "turn_start" and e["source"] == "cli" for e in events)
+    assert any(e["type"] == "model_call" for e in events)
+    assert any(isinstance(item, TurnEndEvent) for item in hooks.events), (
+        "hooks должны прокидываться в AgentTurn из TUI"
+    )
+    assert any(isinstance(item, SessionEndEvent) for item in hooks.events)
+
+
 def test_gateway_hook_error_does_not_break_turn():
     gateway = _gateway(lifecycle_hooks=RaisingHooks())
     result = asyncio.run(gateway.handle(_event()))
