@@ -18,13 +18,20 @@
 
 ## 2. Хранилище и журнал — TE-02
 
-- [ ] TE-02 `src/prokop/tasks/store.py` + `journal.py`: реестр
-  `<профиль>/tasks/tasks.json` (атомарная запись `tmp`+`os.replace` под файловой
-  блокировкой `tasks.lock`, `add/get/list/update/remove`, лимит `max_tasks`, ретеншн
-  `retention_days`), журнал `<профиль>/tasks/journal/<task_id>.jsonl` (append-only,
-  редакция секретов), результаты `<профиль>/tasks/results/<task_id>.txt`, проверки
-  `validate_dependencies` при `add`, `TaskError` на битом файле/недопустимом id;
-  тесты `tests/test_tasks_store.py` (без сети, без модели).
+- [x] TE-02 `src/prokop/tasks/store.py` + `journal.py`: реестр
+  `<профиль>/tasks/tasks.json` (`{"version": 1, "seq": N, "tasks": [...]}`, атомарная
+  запись `mkstemp`+`fsync`+`replace_file` под `prokop.lockfile.FileLock`
+  `tasks.lock`), карантин битого реестра `tasks.json.broken-<ts>` (`strict=True` —
+  `TaskStoreError`, `strict=False` — пустой реестр), `add/get/list/claim/complete/
+  fail/mark_waiting/resume_to_running/accept/reject/pause/resume_paused/cancel/retry/
+  promote_ready/recover_stale/prune`, лимит `max_tasks`, DAG-проверка, продвижение
+  зависимых `created→planned` в транзакции `complete`/`accept`, `prompts/<id>.txt`,
+  `results/<id>.txt`, журнал `journal/<id>.jsonl` (`seq, ts, type, task_id,
+  from_status, to_status`, `mask_payload`, best-effort запись), `error`/`note` ≤500 с
+  маской; тесты `tests/test_tasks_store.py` (43 теста: атомарность, блокировка,
+  конкурентный claim, карантин, переходы, канарейка, журнал, recover/prune) — факт:
+  целевой прогон 154 passed (`test_tasks_store.py` 43 + model/config 111), полный
+  прогон 3122 passed, 3 skipped, 0 failed.
 
 ## 3. Движок — TE-03
 

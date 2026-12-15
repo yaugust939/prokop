@@ -59,15 +59,29 @@ result_path, error, tokens_in, tokens_out, cost, api_calls, note`.
 
 ## Хранилище и журнал (TE-02)
 
-- `<профиль>/tasks/tasks.json` — реестр (`version: 1`, `tasks: {id: Task}`); запись
-  атомарная (`tmp` + `os.replace`) под файловой блокировкой `tasks.lock`; битый JSON не
-  перезаписывается молча — ошибка; лимит `max_tasks` проверяется при `add`.
-- `<профиль>/tasks/journal/<task_id>.jsonl` — append-only журнал событий задачи
-  (`ts`, `event`, `from`, `to`, `attempt`, `note`); секреты маскируются.
-- `<профиль>/tasks/results/<task_id>.txt` — текст результата хода; путь пишется в
-  `result_path`.
-- Ретеншн: терминальные задачи старше `retention_days` удаляются (или помечаются на
-  удаление) при обслуживании; активные задачи не трогаются.
+- `<профиль>/tasks/tasks.json` — реестр `{"version": 1, "seq": N, "tasks": [...]}`
+  (`tasks` — список в порядке добавления, `seq` — глобальный монотонный счётчик
+  событий); запись атомарная (`mkstemp` + `fsync` + `paths.replace_file`) под файловой
+  блокировкой `prokop.lockfile.FileLock` (`tasks.lock`); лимит `max_tasks` проверяется
+  при `add`. Битый реестр (не JSON, чужая версия, неверная структура/задача, цикл)
+  перемещается в карантин `tasks.json.broken-<ts>`: при `strict=True` (по умолчанию)
+  операция отклоняется `TaskStoreError`, при `strict=False` работа продолжается с
+  пустым реестром. Текст цели в реестре не хранится — только `prompt_hash` и заголовок.
+- `<профиль>/tasks/prompts/<task_id>.txt` — текст цели (пишется при `add`, если
+  задан `goal`; в реестр и журнал не попадает).
+- `<профиль>/tasks/results/<task_id>.txt` — текст результата хода; абсолютный путь
+  пишется в `result_path`.
+- `<профиль>/tasks/journal/<task_id>.jsonl` — append-only журнал событий задачи:
+  `seq` (из реестра, растёт глобально), `ts`, `type` (`task_added`, `planned`,
+  `claimed`, `completed`, `review`, `failed`, `waiting`, `resumed`, `accepted`,
+  `rejected`, `paused`, `unpaused`, `cancelled`, `retried`, `recovered`),
+  `task_id`, `from_status`, `to_status`, `...`; значения маскируются
+  `security.redact.mask_payload`. Ошибка записи журнала best-effort: данные задачи в
+  реестре сохраняются, пишется предупреждение без секретов.
+- `error`/`note` в задаче и журнале маскируются и усекаются до 500 знаков; возврат
+  методов — копии `Task`, не мутация внутреннего состояния.
+- Ретеншн: `prune(days, now)` удаляет терминальные задачи старше `days` дней;
+  активные задачи не трогаются.
 
 ## Движок (TE-03)
 
