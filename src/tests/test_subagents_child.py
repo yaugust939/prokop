@@ -104,8 +104,11 @@ def test_build_child_turn_is_isolated_and_fresh():
 
     assert turn.messages == []
     assert turn.memory is None
-    assert isinstance(turn.transport, ChatCompletionsTransport)
-    assert turn.transport.api_key == "k"
+    from prokop.providers.resilient import ResilientTransport
+
+    inner = turn.transport.inner if isinstance(turn.transport, ResilientTransport) else turn.transport
+    assert isinstance(inner, ChatCompletionsTransport)
+    assert inner.api_key == "k"
     assert turn.model == "parent/m"  # модель родителя унаследована
     assert turn.provider == "fake"
     assert turn.platform == CHILD_PLATFORM

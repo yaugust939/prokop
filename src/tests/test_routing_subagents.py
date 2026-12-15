@@ -99,7 +99,10 @@ def test_build_child_turn_without_routing_keeps_old_behaviour():
     turn = build_child_turn(spec, profile=PARENT_PROFILE, parent_model="parent-model")
     assert turn.model == "parent-model"
     assert turn.provider == "fake"
-    assert isinstance(turn.transport, ChatCompletionsTransport)
+    from prokop.providers.resilient import ResilientTransport
+
+    inner = turn.transport.inner if isinstance(turn.transport, ResilientTransport) else turn.transport
+    assert isinstance(inner, ChatCompletionsTransport)
 
 
 def test_build_child_turn_routing_uses_subagent_route(tmp_path):
@@ -144,7 +147,10 @@ def test_child_model_beats_router(tmp_path):
     assert turn.model == "explicit-child"
     assert turn.provider == "fake"
     assert not isinstance(turn.transport, RoutedTransport)
-    assert isinstance(turn.transport, ChatCompletionsTransport)
+    from prokop.providers.resilient import ResilientTransport
+
+    inner = turn.transport.inner if isinstance(turn.transport, ResilientTransport) else turn.transport
+    assert isinstance(inner, ChatCompletionsTransport)
 
 
 def test_verify_model_beats_router(tmp_path):

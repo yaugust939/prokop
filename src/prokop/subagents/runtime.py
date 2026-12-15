@@ -14,10 +14,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from typing import Any, Callable, Optional
 
 from prokop.config import Config
+from prokop.providers.config import ProvidersConfig, providers_config_from_dict
 from prokop.providers.profile import ProviderProfile
 from prokop.subagents.child import (
     build_child_transport,
@@ -61,6 +63,33 @@ class CountingTransport(ModelTransport):
         self.tokens_in = 0
         self.tokens_out = 0
 
+    @property
+    def handles_retries(self) -> bool:
+        """Прозрачно пробрасываем признак владельца ретраев цикла."""
+        return bool(getattr(self._inner, "handles_retries", False))
+
+    @property
+    def retries(self) -> int:
+        return int(getattr(self._inner, "retries", 0) or 0)
+
+    @property
+    def provider_switches(self) -> int:
+        return int(getattr(self._inner, "provider_switches", 0) or 0)
+
+    def usage_snapshot(self) -> dict[str, Any]:
+        snapshot: dict[str, Any] = {}
+        getter = getattr(self._inner, "usage_snapshot", None)
+        if callable(getter):
+            try:
+                value = getter()
+            except Exception:  # noqa: BLE001
+                value = None
+            if isinstance(value, dict):
+                snapshot.update(value)
+        snapshot.setdefault("retries", self.retries)
+        snapshot.setdefault("provider_switches", self.provider_switches)
+        return snapshot
+
     async def call(self, config: TransportConfig) -> ModelResponse:
         response = await self._inner.call(config)
         self.tokens_in += max(0, int(getattr(response, "tokens_in", 0) or 0))
@@ -92,11 +121,38 @@ class SessionRuntime:
         transport_factory: Optional[Callable[..., ModelTransport]] = None,
         tree: Optional[DelegationTree] = None,
         routing: Optional[Any] = None,
+        providers_config: Optional[Any] = None,
+        trace_writer: Optional[Any] = None,
+        trace_factory: Optional[Any] = None,
+        hooks: Optional[Any] = None,
+        hook_dispatcher: Optional[Any] = None,
+        parent_turn_id: Optional[str] = None,
     ) -> None:
         self.config = config
         self.profile = profile
         self.api_key = api_key
         self.parent_model = parent_model
+        #: Секция устойчивости для дочернего транспорта (по умолчанию — пустая).
+        if providers_config is None:
+            try:
+                providers_config = providers_config_from_dict(
+                    getattr(config, "providers", None)
+                )
+            except Exception:  # noqa: BLE001 — некорректная секция: дефолты
+                providers_config = ProvidersConfig()
+        elif not isinstance(providers_config, ProvidersConfig):
+            if isinstance(providers_config, dict):
+                providers_config = providers_config_from_dict(providers_config)
+            elif hasattr(providers_config, "providers"):
+                providers_config = providers_config_from_dict(
+                    getattr(providers_config, "providers")
+                )
+        self.providers_config = providers_config
+        #: Трасса/hooks подагента (если переданы; иначе событий нет).
+        self.trace_writer = trace_writer
+        self.trace_factory = trace_factory
+        self.hooks = hooks or hook_dispatcher
+        self.parent_turn_id = parent_turn_id
         self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
         self.cost_per_1k_out = max(0.0, float(cost_per_1k_out))
         self.clock = clock
@@ -182,6 +238,32 @@ class SessionRuntime:
 
     # --- порождение ребёнка ---------------------------------------------------
 
+    def _build_transport(
+        self, profile: ProviderProfile, api_key: str, model: Optional[str]
+    ) -> ModelTransport:
+        """Собрать транспорт ребёнка; дефолт — устойчивый (T12), кастом — как есть."""
+        factory = self._transport_factory
+        if factory is build_child_transport:
+            return factory(
+                profile,
+                api_key=api_key,
+                providers_config=self.providers_config,
+                model=model,
+            )
+        try:
+            params = inspect.signature(factory).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs: dict[str, Any] = {"api_key": api_key}
+        if "providers_config" in params:
+            kwargs["providers_config"] = self.providers_config
+        if "model" in params:
+            kwargs["model"] = model
+        try:
+            return factory(profile, **kwargs)
+        except TypeError:
+            return factory(profile, api_key=api_key)
+
     async def _spawn(self, spec: ChildSpec) -> SubagentResult:
         """Исполнить ребёнка с изолированным движком и счётом токенов."""
         task = asyncio.current_task()
@@ -217,7 +299,9 @@ class SessionRuntime:
             child_model = decision.model
             inner_transport: Any = self.routing.build_transport(decision)
         else:
-            inner_transport = self._transport_factory(self.profile, api_key=self.api_key)
+            inner_transport = self._build_transport(
+                self.profile, self.api_key, child_model
+            )
         transport = CountingTransport(inner_transport)
         child_engine: Optional[DelegationEngine] = None
         if spec.profile.delegation and spec.config.orchestration_enabled:
@@ -242,6 +326,12 @@ class SessionRuntime:
                 iteration_budget=getattr(spec, "iteration_budget", None),
                 cost_per_1k_in=self.cost_per_1k_in,
                 cost_per_1k_out=self.cost_per_1k_out,
+                providers_config=self.providers_config,
+                trace_writer=self.trace_writer,
+                trace_factory=self.trace_factory,
+                hooks=self.hooks,
+                parent_turn_id=self.parent_turn_id,
+                depth=spec.depth,
             )
         finally:
             reset_engine(token)

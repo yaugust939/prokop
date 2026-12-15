@@ -21,6 +21,8 @@ from typing import Any, Iterable, Optional
 from prokop.loop.budgets import Budgets
 from prokop.loop.system_prompt import SystemPromptState, build_tail_part, prompt_hash
 from prokop.loop.turn import DEFAULT_MAX_ITERATIONS, AgentTurn, TurnResult
+from prokop.providers.config import ProvidersConfig, providers_config_from_dict
+from prokop.providers.factory import build_provider_transport
 from prokop.providers.profile import ProviderProfile
 from prokop.subagents.budget import IterationBudget
 from prokop.subagents.config import CHILD_MEMORY_INHERIT, SubagentsConfig
@@ -185,11 +187,54 @@ def _visible_schemas(
     return visible
 
 
+def _coerce_providers_config(value: Any) -> ProvidersConfig:
+    if value is None:
+        return ProvidersConfig()
+    if isinstance(value, ProvidersConfig):
+        return value
+    if isinstance(value, dict):
+        return providers_config_from_dict(value)
+    if hasattr(value, "providers") and not hasattr(value, "retry"):
+        return providers_config_from_dict(getattr(value, "providers"))
+    if hasattr(value, "retry") and hasattr(value, "fallback"):
+        return value  # type: ignore[return-value]
+    return ProvidersConfig()
+
+
 def build_child_transport(
-    profile: ProviderProfile, *, api_key: Optional[str] = None
+    profile: ProviderProfile,
+    *,
+    api_key: Optional[str] = None,
+    providers_config: Optional[Any] = None,
+    model: Optional[str] = None,
+    env: Optional[Any] = None,
+    transport_factory: Optional[Any] = None,
+    health: Optional[Any] = None,
+    health_path: Optional[Any] = None,
+    now_fn: Optional[Any] = None,
+    sleep_fn: Optional[Any] = None,
 ) -> ModelTransport:
-    """Свежий транспорт ребёнка под профиль провайдера (без сети до вызова)."""
-    return ChatCompletionsTransport(profile, api_key=api_key)
+    """Свежий транспорт ребёнка: ``ResilientTransport`` с пулом ключей.
+
+    Цепочка провайдеров для ребёнка не строится (``chain=[]``): повторы и
+    ротация ключей внутри своего провайдера. Без новых секций конфигурации
+    поведение прежнее (те же запросы, health-файл не создаётся).
+    """
+    factory = transport_factory or ChatCompletionsTransport
+    pconfig = _coerce_providers_config(providers_config)
+    return build_provider_transport(
+        profile,
+        model=model,
+        api_key=api_key,
+        env=env,
+        providers_config=pconfig,
+        transport_factory=factory,
+        health=health,
+        health_path=health_path,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+        chain=[],
+    )
 
 
 def build_child_turn(
@@ -208,6 +253,15 @@ def build_child_turn(
     identity: str = CHILD_IDENTITY,
     platform: str = CHILD_PLATFORM,
     routing: Optional[Any] = None,
+    providers_config: Optional[Any] = None,
+    trace_writer: Optional[Any] = None,
+    trace_factory: Optional[Any] = None,
+    hooks: Optional[Any] = None,
+    hook_dispatcher: Optional[Any] = None,
+    parent_turn_id: Optional[str] = None,
+    depth: Optional[int] = None,
+    env: Optional[Any] = None,
+    transport_factory: Optional[Any] = None,
 ) -> AgentTurn:
     """Собрать изолированный ход ребёнка по его описанию.
 
@@ -307,8 +361,16 @@ def build_child_turn(
     elif decision is not None:
         child_transport = routing.build_transport(decision)
     else:
-        child_transport = build_child_transport(profile, api_key=api_key)
+        child_transport = build_child_transport(
+            profile,
+            api_key=api_key,
+            providers_config=providers_config,
+            model=model,
+            env=env,
+            transport_factory=transport_factory,
+        )
 
+    child_depth = int(spec.depth if depth is None else max(0, int(depth)))
     return AgentTurn(
         transport=child_transport,
         tool_registry=registry,
@@ -324,6 +386,12 @@ def build_child_turn(
         history=[],
         cost_per_1k_in=cost_per_1k_in,
         cost_per_1k_out=cost_per_1k_out,
+        trace_writer=trace_writer,
+        trace_factory=trace_factory,
+        hooks=hooks or hook_dispatcher,
+        source=platform_name,
+        parent_turn_id=parent_turn_id,
+        depth=child_depth,
     )
 
 
@@ -415,6 +483,15 @@ async def run_child(
     cost_per_1k_out: float = 0.0,
     subagent_id: Optional[str] = None,
     routing: Optional[Any] = None,
+    providers_config: Optional[Any] = None,
+    trace_writer: Optional[Any] = None,
+    trace_factory: Optional[Any] = None,
+    hooks: Optional[Any] = None,
+    hook_dispatcher: Optional[Any] = None,
+    parent_turn_id: Optional[str] = None,
+    depth: Optional[int] = None,
+    env: Optional[Any] = None,
+    transport_factory: Optional[Any] = None,
 ) -> SubagentResult:
     """Выполнить дочерний ход и вернуть самодостаточный результат.
 
@@ -437,6 +514,15 @@ async def run_child(
         cost_per_1k_in=cost_per_1k_in,
         cost_per_1k_out=cost_per_1k_out,
         routing=routing,
+        providers_config=providers_config,
+        trace_writer=trace_writer,
+        trace_factory=trace_factory,
+        hooks=hooks,
+        hook_dispatcher=hook_dispatcher,
+        parent_turn_id=parent_turn_id,
+        depth=depth,
+        env=env,
+        transport_factory=transport_factory,
     )
 
     try:
