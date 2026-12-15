@@ -15,7 +15,7 @@ import sys
 from typing import Any, Optional, Sequence
 
 from prokop import __version__
-from prokop.cli import commands
+from prokop.cli import commands, tasks_cmd
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context, Result
 from prokop.cli.stdio import configure_stdio
 from prokop.config import ConfigError
@@ -394,6 +394,102 @@ def build_parser() -> argparse.ArgumentParser:
     voice_say_p.add_argument("--out", default=None, help="файл результата (обязателен)")
     _add_json_flag(voice_say_p)
 
+    # tasks: очередь задач профиля (Task Engine, opt-in)
+    tasks_p = sub.add_parser("tasks", help="задачи: очередь Task Engine")
+    tasks_sub = tasks_p.add_subparsers(dest="tasks_command", metavar="<подкоманда>")
+
+    tasks_add_p = tasks_sub.add_parser("add", help="добавить задачу")
+    tasks_add_p.add_argument("goal", help="цель задачи (текст хода)")
+    tasks_add_p.add_argument("--id", dest="task_id", default=None, help="id задачи")
+    tasks_add_p.add_argument("--title", default=None, help="заголовок задачи")
+    tasks_add_p.add_argument("--priority", type=int, default=0, help="приоритет (больше — раньше)")
+    tasks_add_p.add_argument("--needs", default=None, help="id зависимостей через запятую")
+    tasks_add_p.add_argument("--deadline", default=None, help="дедлайн (ISO 8601)")
+    tasks_add_p.add_argument(
+        "--max-attempts", dest="max_attempts", type=int, default=None, help="попыток (1..10)"
+    )
+    tasks_add_p.add_argument(
+        "--max-wall-s", dest="max_wall_s", type=int, default=None, help="потолок хода, секунд"
+    )
+    tasks_add_p.add_argument(
+        "--max-cost", "--budget", dest="max_cost", type=float, default=None,
+        help="потолок стоимости задачи",
+    )
+    tasks_add_p.add_argument(
+        "--review", action="store_true", default=None, help="результат сначала на проверку"
+    )
+    tasks_add_p.add_argument("--acceptance", default=None, help="критерий приёмки")
+    _add_json_flag(tasks_add_p)
+
+    tasks_list_p = tasks_sub.add_parser("list", help="перечислить задачи")
+    tasks_list_p.add_argument("--status", default=None, help="фильтр по статусу")
+    tasks_list_p.add_argument("--limit", type=int, default=None, help="сколько показать")
+    _add_json_flag(tasks_list_p)
+
+    tasks_show_p = tasks_sub.add_parser("show", help="показать задачу")
+    tasks_show_p.add_argument("task_id", help="идентификатор задачи")
+    _add_json_flag(tasks_show_p)
+
+    tasks_run_p = tasks_sub.add_parser("run", help="выполнить задачу одним ходом")
+    tasks_run_p.add_argument("task_id", nargs="?", help="идентификатор задачи")
+    tasks_run_p.add_argument(
+        "--next", dest="next_task", action="store_true", help="взять следующую из очереди"
+    )
+    tasks_run_p.add_argument("--provider", default=None, help="провайдер (иначе из конфигурации)")
+    tasks_run_p.add_argument("--model", default=None, help="модель (иначе из конфигурации)")
+    tasks_run_p.add_argument(
+        "--max-wall-s", dest="max_wall_s", type=int, default=None,
+        help="перекрыть tasks.max_wall_s на этот запуск",
+    )
+    _add_json_flag(tasks_run_p)
+
+    tasks_resume_p = tasks_sub.add_parser(
+        "resume", help="продолжить waiting-задачу после гейта"
+    )
+    tasks_resume_p.add_argument("task_id", help="идентификатор задачи")
+    tasks_resume_p.add_argument("--deny", action="store_true", help="отклонить ожидающий вызов")
+    tasks_resume_p.add_argument("--note", default="", help="комментарий к ответу")
+    tasks_resume_p.add_argument("--provider", default=None, help="провайдер (иначе из конфигурации)")
+    tasks_resume_p.add_argument("--model", default=None, help="модель (иначе из конфигурации)")
+    tasks_resume_p.add_argument(
+        "--max-wall-s", dest="max_wall_s", type=int, default=None,
+        help="перекрыть tasks.max_wall_s на этот запуск",
+    )
+    _add_json_flag(tasks_resume_p)
+
+    tasks_accept_p = tasks_sub.add_parser("accept", help="принять задачу из review")
+    tasks_accept_p.add_argument("task_id", help="идентификатор задачи")
+    tasks_accept_p.add_argument("--note", default="", help="комментарий")
+    _add_json_flag(tasks_accept_p)
+
+    tasks_reject_p = tasks_sub.add_parser("reject", help="отклонить задачу из review")
+    tasks_reject_p.add_argument("task_id", help="идентификатор задачи")
+    tasks_reject_p.add_argument("--reason", default="", help="причина отказа")
+    tasks_reject_p.add_argument("--note", default="", help="комментарий")
+    _add_json_flag(tasks_reject_p)
+
+    tasks_pause_p = tasks_sub.add_parser("pause", help="поставить задачу на паузу")
+    tasks_pause_p.add_argument("task_id", help="идентификатор задачи")
+    _add_json_flag(tasks_pause_p)
+
+    tasks_cancel_p = tasks_sub.add_parser("cancel", help="отменить задачу")
+    tasks_cancel_p.add_argument("task_id", help="идентификатор задачи")
+    tasks_cancel_p.add_argument("--note", default="", help="комментарий")
+    _add_json_flag(tasks_cancel_p)
+
+    tasks_retry_p = tasks_sub.add_parser("retry", help="повторить failed-задачу")
+    tasks_retry_p.add_argument("task_id", help="идентификатор задачи")
+    _add_json_flag(tasks_retry_p)
+
+    tasks_recover_p = tasks_sub.add_parser(
+        "recover", help="восстановить зависшие running-задачи"
+    )
+    _add_json_flag(tasks_recover_p)
+
+    tasks_prune_p = tasks_sub.add_parser("prune", help="удалить старые терминальные задачи")
+    tasks_prune_p.add_argument("--days", type=int, default=None, help="старше скольких дней")
+    _add_json_flag(tasks_prune_p)
+
     # chat
     chat_p = sub.add_parser("chat", help="интерактивный цикл ходов")
     chat_p.add_argument("--model", help="модель (иначе из конфигурации)")
@@ -667,6 +763,73 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "say":
             return commands.voice_say(ctx, args.text, out=args.out)
         raise CliError(f"неизвестная подкоманда voice {sub!r}", EXIT_USAGE)
+
+    if command == "tasks":
+        sub = _require_subcommand(
+            args.tasks_command,
+            "tasks",
+            "add|list|show|run|resume|accept|reject|pause|cancel|retry|recover|prune",
+        )
+        if sub == "add":
+            return tasks_cmd.tasks_add(
+                ctx,
+                args.goal,
+                task_id=args.task_id,
+                title=args.title,
+                priority=args.priority,
+                needs=args.needs,
+                deadline=args.deadline,
+                max_attempts=args.max_attempts,
+                max_wall_s=args.max_wall_s,
+                max_cost=args.max_cost,
+                review=args.review,
+                acceptance=args.acceptance,
+            )
+        if sub == "list":
+            return tasks_cmd.tasks_list(ctx, status=args.status, limit=args.limit)
+        if sub == "show":
+            return tasks_cmd.tasks_show(ctx, args.task_id)
+        if sub == "run":
+            if bool(args.task_id) == bool(args.next_task):
+                raise CliError("укажите id задачи или --next", EXIT_USAGE)
+            return tasks_cmd.tasks_run(
+                ctx,
+                args.task_id,
+                next_task=bool(args.next_task),
+                provider=args.provider,
+                model=args.model,
+                max_wall_s=args.max_wall_s,
+            )
+        if sub == "resume":
+            return tasks_cmd.tasks_resume(
+                ctx,
+                args.task_id,
+                approved=not args.deny,
+                note=args.note,
+                provider=args.provider,
+                model=args.model,
+                max_wall_s=args.max_wall_s,
+            )
+        if sub == "accept":
+            return tasks_cmd.tasks_accept(ctx, args.task_id, note=args.note or None)
+        if sub == "reject":
+            return tasks_cmd.tasks_reject(
+                ctx,
+                args.task_id,
+                reason=args.reason,
+                note=args.note or None,
+            )
+        if sub == "pause":
+            return tasks_cmd.tasks_pause(ctx, args.task_id)
+        if sub == "cancel":
+            return tasks_cmd.tasks_cancel(ctx, args.task_id, note=args.note or None)
+        if sub == "retry":
+            return tasks_cmd.tasks_retry(ctx, args.task_id)
+        if sub == "recover":
+            return tasks_cmd.tasks_recover(ctx)
+        if sub == "prune":
+            return tasks_cmd.tasks_prune(ctx, days=args.days)
+        raise CliError(f"неизвестная подкоманда tasks {sub!r}", EXIT_USAGE)
 
     if command == "chat":
         return commands.chat(ctx, provider=args.provider, model=args.model)

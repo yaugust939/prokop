@@ -100,6 +100,7 @@ FIELDS: tuple[str, ...] = (
     "review",
     "deadline",
     "budget",
+    "max_wall_s",
     "acceptance",
     "session_id",
     "turn_id",
@@ -239,6 +240,8 @@ class Task:
     review: bool = False
     deadline: Optional[str] = None
     budget: Optional[float] = None
+    #: Потолок настенных секунд на ход (``None`` — из секции ``tasks``).
+    max_wall_s: Optional[int] = None
     acceptance: Optional[str] = None
     session_id: Optional[str] = None
     turn_id: Optional[str] = None
@@ -335,6 +338,12 @@ class Task:
             ):
                 raise TaskError(f"budget должен быть числом >= 0 или null, получено {self.budget!r}")
             self.budget = float(self.budget)
+        if self.max_wall_s is not None and (
+            not _is_int(self.max_wall_s) or self.max_wall_s <= 0
+        ):
+            raise TaskError(
+                f"max_wall_s должен быть целым > 0 или null, получено {self.max_wall_s!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Словарь всех полей в каноническом порядке :data:`FIELDS`."""

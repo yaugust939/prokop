@@ -53,12 +53,21 @@
 
 ## 4. CLI — TE-04
 
-- [ ] TE-04 CLI `prokop tasks add|list|show|run|resume|pause|cancel|retry|recover`
-  (`--json`, текстовый вывод, коды `0/1/2/3`); `add`/`list`/`show` работают без
-  `tasks.enabled` и без сети; `run`/`resume` при выключенной секции — код `1` с
-  понятным сообщением; ошибки переходов — код `1`; сбой исполнения — код `2`;
-  ожидание гейта/`review`/занятая аренда — код `3`; секреты не выводятся; тесты
-  `tests/test_cli_tasks.py`.
+- [x] TE-04 `src/prokop/cli/tasks_cmd.py` + `main.py` + `commands.py`: подкоманды
+  `tasks add|list|show|run|resume|accept|reject|pause|cancel|retry|recover|prune`
+  (`--json`, текстовый вывод, коды `0/1/2/3`); `add`/`list`/`show` без `tasks.enabled`
+  и без сети; `run`/`run --next`/`resume` при выключенной секции — код `1` без вызова
+  runner'а; ошибки валидации/переходов — `1`, реестр не изменён; `failed`/дедлайн —
+  `2`; `waiting`/`review`/занятая аренда — `3` (JSON с `gate_id`/`turn_id`/`session_id`/
+  `question`/`command` или `reason="busy"`); пустая очередь/лимит `run --next` — `0`
+  (`{"ran": false, "reason": "empty|limit"}`); штатный `CliTaskRunner` — через
+  существующие `_turn_async`/`run_turn_resume` (`budgets`, `source="task"`, шов
+  `Context.task_runner_factory`); `tasks.max_wall_s`/`Task.max_wall_s` и `budget`
+  доходят до хода; `doctor` чек `задачи` (секция, реестр, битый — предупреждение,
+  код `0`, без карантина); `Task.max_wall_s` добавлено в модель/store/engine
+  (для `--max-wall-s`); тесты `tests/test_cli_tasks.py` (28 тестов) — факт: целевой
+  прогон 220 passed (cli_tasks/cli/graph/gates_runs/engine/store), полный прогон
+  3188 passed, 3 skipped, 0 failed.
 
 ## 5. Финальная приёмка — TE-06
 

@@ -745,6 +745,19 @@ def test_budgets_and_prompt_path_reach_runner(tmp_path):
     assert store.prompt_text("t1") == "Текст цели для хода"
 
 
+def test_per_task_max_wall_s_overrides_config(tmp_path):
+    engine, runner, _, _ = make_engine(tmp_path, max_wall_s=77)
+    engine.add("t1", "Свой потолок", "цель", max_wall_s=15, budget=1.0)
+    engine.add("t2", "Из конфига", "цель")
+    engine.run("t1")
+    engine.run("t2")
+    by_id = {call["task_id"]: call for call in runner.calls}
+    assert by_id["t1"]["max_wall_s"] == 15
+    assert by_id["t2"]["max_wall_s"] == 77
+    with pytest.raises(TaskError):
+        engine.add("t3", "Плохой потолок", max_wall_s=0)
+
+
 def test_runner_gets_copy_not_store_state(tmp_path):
     engine, runner, _, store = make_engine(tmp_path)
     engine.add("t1", "Оригинал")

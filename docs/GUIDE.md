@@ -1270,25 +1270,38 @@ cancelled`; `running → waiting | review | completed | failed`; `waiting → ru
 **Команды.**
 
 ```bash
-prokop tasks add "Собрать отчёт" [--id ID] [--needs ID,...] [--priority N] \
-    [--deadline ISO] [--budget N] [--max-attempts N] [--review] [--acceptance TEXT] [--json]
-prokop tasks list [--status STATUS] [--json]
-prokop tasks show <id> [--json]
-prokop tasks run <id> [--json]       # требует tasks.enabled: true; один ход (executor: turn)
-prokop tasks resume <id> [--json]    # waiting → running (после гейта), paused → planned → running
+prokop tasks add "Собрать отчёт" [--id ID] [--title T] [--needs ID,...] [--priority N] \
+    [--deadline ISO] [--max-attempts N] [--max-wall-s N] [--max-cost X] [--review] \
+    [--acceptance TEXT] [--json]      # --budget — алиас --max-cost
+prokop tasks list [--status STATUS] [--limit N] [--json]
+prokop tasks show <id> [--json]       # без сырого goal: prompt_hash и путь результата
+prokop tasks run <id> | --next [--provider P] [--model M] [--max-wall-s N] [--json]
+prokop tasks resume <id> [--deny] [--note T] [--json]   # waiting → running после гейта
+prokop tasks accept <id> [--note T]   # review → completed + продвижение зависимых
+prokop tasks reject <id> [--reason T] # review → failed
 prokop tasks pause <id>
-prokop tasks cancel <id>
+prokop tasks cancel <id> [--note T]
 prokop tasks retry <id>              # failed → planned при остатке попыток
-prokop tasks recover                 # running с истёкшей арендой → failed
+prokop tasks recover [--json]         # running с истёкшей арендой → failed
+prokop tasks prune [--days N] [--json]  # старые терминальные задачи
 ```
 
 `add`/`list`/`show` работают без `tasks.enabled`, без ключа модели и без сети.
+`run`/`run --next`/`resume` требуют `tasks.enabled: true` и выполняют один существующий
+ход (`_turn_async`/`run_turn_resume`, `source="task"`, бюджеты из `max_wall_s`/`budget`;
+для тестов — шов `Context.task_runner_factory`). Без `--title` заголовок —
+`Задача <id>`, сырой `goal` хранится только в `prompts/<id>.txt`. `doctor` проверяет
+секцию `tasks` и реестр (битый реестр — предупреждение, код `doctor` `0`).
 
-**Коды возврата:** `0` — успех; `1` — ошибка пользователя/конфигурации (неизвестный
-id, недопустимый переход, `run`/`resume` при `enabled: false`, неверные аргументы);
-`2` — ошибка исполнения (сбой хода или записи); `3` — задача ожидает человека (гейт
-подтверждения, `review`) или занята активной арендой (повторный `run` не запускает
-второй ход). Секреты в вывод и журнал не попадают — только `***`.
+**Коды возврата:** `0` — успех (в т.ч. `run --next` при пустой очереди или лимите:
+`{"ran": false, "reason": "empty|limit"}`); `1` — ошибка пользователя/конфигурации
+(неизвестный id, дубль, плохой id, неизвестная зависимость, цикл, `max_tasks`,
+недопустимый переход, `run`/`resume` при `enabled: false`, неверные аргументы,
+битый реестр); `2` — исполнение задачи завершилось ошибкой (задача `failed`, в т.ч.
+`deadline_exceeded`); `3` — задача ждёт человека (`waiting` с `gate_id`/`turn_id`/
+`session_id` и командой `prokop tasks resume <id>`, `review` с `accept`/`reject`) или
+занята живой арендой (`reason="busy"`). Секреты в вывод и журнал не попадают — только
+`***`.
 
 **Ограничения 0.15.0.** Исполнитель только `turn` — один существующий ход агента
 (системный промпт байт-стабилен); `graph`/`subagent`/shell как исполнители — нет.

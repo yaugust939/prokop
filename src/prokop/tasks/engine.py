@@ -222,7 +222,10 @@ class TaskEngine:
     def _runner_task(self, task: Task) -> Task:
         """Копия задачи для runner'а с бюджетами и путём к цели."""
         run_task = Task.from_dict(task.to_dict())
-        setattr(run_task, "max_wall_s", self.config.max_wall_s)
+        wall_limit = (
+            task.max_wall_s if task.max_wall_s is not None else self.config.max_wall_s
+        )
+        setattr(run_task, "max_wall_s", wall_limit)
         setattr(run_task, "max_cost", task.budget)
         setattr(run_task, "prompt_path", str(self.store.prompt_path(task.task_id)))
         return run_task
@@ -242,6 +245,7 @@ class TaskEngine:
         review: Optional[bool] = None,
         deadline: Optional[str] = None,
         budget: Optional[float] = None,
+        max_wall_s: Optional[int] = None,
         acceptance: Optional[str] = None,
         note: Optional[str] = None,
     ) -> Task:
@@ -266,6 +270,7 @@ class TaskEngine:
             review=self.config.review if review is None else review,
             deadline=deadline,
             budget=budget,
+            max_wall_s=max_wall_s,
             acceptance=acceptance,
             note=note,
             now=self._now_iso(),

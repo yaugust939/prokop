@@ -13,9 +13,11 @@ OpenSpec change + версия + каркас доков (TE-05). Хранили
 ## Модель задачи
 
 Поля (`FIELDS`): `task_id, title, prompt_hash, status, priority, needs, executor,
-attempts, max_attempts, review, deadline, budget, acceptance, session_id, turn_id,
-run_id, gate_id, pid, lease_until, started_at, finished_at, created_at, updated_at,
-result_path, error, tokens_in, tokens_out, cost, api_calls, note`.
+attempts, max_attempts, review, deadline, budget, max_wall_s, acceptance, session_id,
+turn_id, run_id, gate_id, pid, lease_until, started_at, finished_at, created_at,
+updated_at, result_path, error, tokens_in, tokens_out, cost, api_calls, note`.
+`max_wall_s` (необязательный целый > 0) — потолок хода для задачи; перекрывает
+`tasks.max_wall_s` секции.
 
 - `task_id` — `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, без `..` (id входит в имена файлов).
 - Текст цели не хранится — только `prompt_hash = sha256(goal)[:16]`.
@@ -134,12 +136,40 @@ result_path, error, tokens_in, tokens_out, cost, api_calls, note`.
 
 ## CLI (TE-04)
 
-`prokop tasks add|list|show|run|resume|pause|cancel|retry|recover` с `--json`.
-Коды возврата: `0` — успех; `1` — ошибка пользователя/конфигурации (неизвестный id,
-недопустимый переход, `run`/`resume` при `enabled: false`, неверные аргументы);
-`2` — ошибка исполнения (сбой хода/записи); `3` — задача ожидает человека (гейт,
-`review`) или занята активной арендой. `add`/`list`/`show` не обращаются к сети и не
-требуют ключа модели.
+- Модуль `cli/tasks_cmd.py`, парсер и dispatch в `cli/main.py`; состояние —
+  `<home профиля>/tasks/` (тот же путь у `doctor`), реестр читается `TaskStore`.
+- Команды и флаги: `add "<goal>" [--id ID] [--title T] [--priority N]
+  [--needs id,id] [--deadline ISO] [--max-attempts N] [--max-wall-s N]
+  [--max-cost X] [--review] [--acceptance T]` (`--budget` — алиас `--max-cost`);
+  `list [--status S] [--limit N]`; `show <id>`; `run <id> | --next [--provider P]
+  [--model M] [--max-wall-s N]`; `resume <id> [--deny] [--note T] [--provider P]
+  [--model M] [--max-wall-s N]`; `accept <id> [--note T]`; `reject <id> [--reason T]
+  [--note T]`; `pause <id>`; `cancel <id> [--note T]`; `retry <id>`; `recover`;
+  `prune [--days N]`. `--json` — везде. Без `--title` заголовок `Задача <id>`;
+  сырой `goal` в `tasks.json`/`list`/`show` не попадает.
+- JSON: `add` → `{"task", "generated_id"}`; `list` → `{"count", "tasks"}`;
+  `show`/`accept`/`reject`/`pause`/`cancel`/`retry` → `{"task"}`; `recover` →
+  `{"recovered", "count"}`; `prune` → `{"removed", "count"}`; `run`/`resume` →
+  `{"ran", "reason", "status", "task", "outcome"}` + `gate_id`/`turn_id`/
+  `session_id`/`run_id`/`question`/`command` для `waiting`, `command` для
+  `review`, `error` для `failed`; при занятой аренде — `reason="busy"`.
+- Коды возврата: `0` — успех (в т.ч. `run --next` при пустой очереди/лимите:
+  `{"ran": false, "reason": "empty|limit"}`); `1` — ошибка пользователя/конфигурации
+  (неизвестный id, дубль, плохой id, неизвестная зависимость, цикл, `max_tasks`,
+  недопустимый переход, `run`/`resume` при `enabled: false`, неверные аргументы,
+  битый реестр, `resume` не из `waiting`); `2` — исполнение задачи завершилось
+  ошибкой (задача `failed`, в т.ч. `deadline_exceeded`); `3` — задача ожидает
+  человека (`waiting` с `gate_id`, `review`) или занята живой арендой
+  (`TaskBusyError`). `add`/`list`/`show` не обращаются к сети и не требуют ключа.
+- Проводка без нового LLM-клиента: `CliTaskRunner` (штатный исполнитель) читает
+  цель из `prompts/<id>.txt`, вызывает существующие `commands._turn_async(...,
+  budgets=Budgets(run_budget_seconds=max_wall_s, cost_budget=budget), source="task")`
+  и `commands.run_turn_resume(..., approved, note, budgets, source="task")`; в
+  `_turn_async` и `run_turn_resume` добавлены аддитивные `budgets=None, source="cli"`.
+  Шов для тестов — `Context.task_runner_factory(ctx, provider=..., model=...)`.
+- `doctor`: чек `задачи` (без сети): строгий разбор секции `tasks` (битая —
+  предупреждение), `enabled`, наличие/размер/число задач `tasks.json`; битый реестр —
+  предупреждение `ok=False` при коде возврата `doctor` `0`, файл не перемещается.
 
 ## Границы
 

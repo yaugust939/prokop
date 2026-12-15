@@ -10,9 +10,11 @@
 ### Requirement: Модель задачи и девять статусов
 
 Задача SHALL описываться полями `task_id, title, prompt_hash, status, priority, needs,
-executor, attempts, max_attempts, review, deadline, budget, acceptance, session_id,
-turn_id, run_id, gate_id, pid, lease_until, started_at, finished_at, created_at,
-updated_at, result_path, error, tokens_in, tokens_out, cost, api_calls, note`.
+executor, attempts, max_attempts, review, deadline, budget, max_wall_s, acceptance,
+session_id, turn_id, run_id, gate_id, pid, lease_until, started_at, finished_at,
+created_at, updated_at, result_path, error, tokens_in, tokens_out, cost, api_calls,
+note`. `max_wall_s` — необязательный целый потолок хода > 0 (перекрывает
+`tasks.max_wall_s` секции).
 Статусы MUST быть из набора `created`, `planned`, `running`, `waiting`, `review`,
 `completed`, `failed`, `cancelled`, `paused`; терминальными SHALL считаться
 `completed`, `failed`, `cancelled`. Исполнитель в 0.15.0 MUST быть только `turn`.
@@ -269,17 +271,44 @@ MUST NOT запускать второй ход (`TaskBusyError` — у CLI ко
 
 #### Scenario: Бюджеты в runner
 - **WHEN** задача имеет `budget` и `deadline`, а секция `tasks` — `max_wall_s`
-- **THEN** runner получает копию задачи с `budget`, `max_cost`, `max_wall_s`, `deadline` и `prompt_path`
+- **THEN** runner получает копию задачи с `budget`, `max_cost`, `max_wall_s`, `deadline` и `prompt_path`; при заданном у задачи `max_wall_s` он перекрывает значение секции
 
 ### Requirement: CLI `prokop tasks` и коды возврата
 
-CLI SHALL предоставлять подкоманды `tasks add|list|show|run|resume|pause|cancel|retry|
-recover` с флагом `--json`. `add`/`list`/`show` MUST работать без `tasks.enabled` и без
-сети и ключа модели. Коды возврата: `0` — успех; `1` — ошибка пользователя или
-конфигурации (неизвестный id, недопустимый переход, `run`/`resume` при `enabled: false`,
-неверные аргументы); `2` — ошибка исполнения (сбой хода или записи); `3` — задача
-ожидает человека (гейт, `review`) или занята активной арендой. Вывод CLI MUST NOT
-содержать значений секретов.
+CLI SHALL предоставлять подкоманды `tasks add|list|show|run|resume|accept|reject|pause|
+cancel|retry|recover|prune` с флагом `--json`. Флаги: `add "<goal>" [--id ID] [--title T]
+[--priority N] [--needs id,id] [--deadline ISO] [--max-attempts N] [--max-wall-s N]
+[--max-cost X] [--review] [--acceptance T]`; `list [--status S] [--limit N]`;
+`show <id>`; `run <id> | --next [--provider P] [--model M] [--max-wall-s N]`;
+`resume <id> [--deny] [--note T] [--provider P] [--model M] [--max-wall-s N]`;
+`accept <id> [--note T]`; `reject <id> [--reason T] [--note T]`; `pause <id>`;
+`cancel <id> [--note T]`; `retry <id>`; `recover`; `prune [--days N]`. Без `--title`
+заголовок — `Задача <id>`; сырой текст `goal` в `list`/`show`/`tasks.json` MUST NOT
+попадать (только `prompts/<id>.txt`, `prompt_hash` и путь результата). `add`/`list`/
+`show` MUST работать без `tasks.enabled` и без сети и ключа модели; `run`/`run_next`/
+`resume` MUST требовать `tasks.enabled: true` и выполнять ход через существующие
+`_turn_async`/`run_turn_resume` (`source="task"`, `budgets` из `max_wall_s`/`budget`), без
+нового LLM-клиента; исполнитель подменяется швом `Context.task_runner_factory`.
+
+JSON-формы: `add` → `{"task": {...}, "generated_id": bool}`; `list` →
+`{"count": N, "tasks": [...]}`; `show`/`accept`/`reject`/`pause`/`cancel`/`retry` →
+`{"task": {...}}`; `recover` → `{"recovered": [...], "count": N}`; `prune` →
+`{"removed": [...], "count": N}`; `run`/`resume` → `{"ran", "reason", "status", "task",
+"outcome"}` плюс для `waiting`: `gate_id`, `turn_id`, `session_id`, `run_id`,
+`question`, `command` (`prokop tasks resume <id>`), для `review` — `command`
+(`prokop tasks accept <id>`), для `failed` — `error`.
+
+Коды возврата: `0` — успех (в т.ч. `run`/`run --next` при пустой очереди или лимите:
+`{"ran": false, "reason": "empty|limit"}`);
+`1` — ошибка пользователя или конфигурации (неизвестный id, дубль, плохой id,
+неизвестная зависимость, цикл, `max_tasks`, недопустимый переход, `run`/`resume` при
+`enabled: false`, неверные аргументы, битый реестр; `resume` не из `waiting`);
+`2` — исполнение задачи завершилось ошибкой (задача `failed`, в т.ч. `deadline_exceeded`
+и сбой хода); `3` — задача ждёт человека (`waiting` с `gate_id`, `review`) или занята
+живой арендой (`TaskBusyError` при `run`/`resume`). Вывод CLI MUST NOT содержать
+значений секретов; `doctor` SHALL проверять секцию `tasks`, наличие/размер реестра и
+предупреждать о битом реестре (код возврата `doctor` при этом `0`, файл не
+перемещается).
 
 #### Scenario: Постановка и просмотр без opt-in
 - **WHEN** `tasks.enabled` равен `false` и выполняются `prokop tasks add`, `list`, `show`
@@ -295,11 +324,23 @@ recover` с флагом `--json`. `add`/`list`/`show` MUST работать б�
 
 #### Scenario: Ожидание человека
 - **WHEN** задача перешла в `waiting` (гейт) или `review`
-- **THEN** код возврата `3`
+- **THEN** код возврата `3`, в JSON есть `gate_id`/`turn_id`/`session_id` и `command` продолжения (`prokop tasks resume <id>` или `accept <id>`) либо `reason="busy"` с полями задачи при повторном `run`
+
+#### Scenario: Пустая очередь и лимит
+- **WHEN** выполняется `prokop tasks run --next` при пустой очереди или `run`/`run --next` при исчерпанном `max_parallel`
+- **THEN** код возврата `0`, JSON `{"ran": false, "reason": "empty"|"limit"}`, runner не вызывается
+
+#### Scenario: Дедлайн истёк через CLI
+- **WHEN** `prokop tasks run <id>` у задачи с `deadline` в прошлом
+- **THEN** код возврата `2`, задача `failed` с `error="deadline_exceeded"`, runner не вызывается
 
 #### Scenario: Машинный вывод
 - **WHEN** команда `prokop tasks list --json` или `show <id> --json` выполнена с `--json`
-- **THEN** вывод является валидным JSON в UTF-8 с кириллицей как есть
+- **THEN** вывод является валидным JSON в UTF-8 с кириллицей как есть, сырой `goal` в выводе отсутствует
+
+#### Scenario: Штатный runner и бюджеты
+- **WHEN** `tasks run <id>` при `tasks.enabled: true` без фейкового runner
+- **THEN** ход идёт через существующий `_turn_async` с `source="task"` и `Budgets(run_budget_seconds=max_wall_s, cost_budget=budget)`; пауза гейта даёт `paused` → `waiting`, а `tasks resume <id>` — `run_turn_resume` с `approved`/`note`
 
 ### Requirement: Неизменность границ 0.15.0
 

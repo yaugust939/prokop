@@ -87,6 +87,7 @@ from prokop.paths import (
     GATEWAY_DIR,
     HEALTH_FILENAME,
     STATE_DIR,
+    TASKS_DIR,
     TRACES_DIR,
     database_path,
 )
@@ -124,6 +125,9 @@ from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.store.search import ensure_fts, search_sessions
 from prokop.store.sessions import LEGACY_DB_FILENAME, SessionStore
 from prokop.subagents.pump import deliver_pending, deliver_waiting
+from prokop.tasks.config import tasks_config_from_dict as _tasks_config_from_dict
+from prokop.tasks.model import Task as _TaskRecord
+from prokop.tasks.model import validate_dependencies as _validate_task_dependencies
 from prokop.subagents.runtime import SessionRuntime
 from prokop.subagents.tool import DELEGATION_TOOL_NAME, bind_engine, reset_engine
 from prokop.tools.registry import ToolRegistry
@@ -225,6 +229,10 @@ class Context:
     #: Фабрика голосового сервиса ``(VoiceConfig, env) -> VoiceService``
     #: (тесты и обвязка подменяют); ``None`` — штатная сборка из конфигурации.
     voice_service_factory: Optional[Callable[..., Any]] = None
+    #: Фабрика исполнителя Task Engine ``(ctx, provider=None, model=None) ->
+    #: TaskRunner`` (тесты подменяют); ``None`` — штатный ``CliTaskRunner``
+    #: (ход через существующий ``_turn_async``/``run_turn_resume``).
+    task_runner_factory: Optional[Callable[..., Any]] = None
 
 
 def make_context(
@@ -1559,6 +1567,59 @@ def _voice_check(ctx: Context, config: Config) -> tuple[bool, str]:
     return True, "включён: " + "; ".join(parts)
 
 
+def _tasks_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``задачи`` для ``doctor``: без сети, без запуска и без карантина.
+
+    Выключенный Task Engine — ``OK``. Для включённого показываются путь
+    реестра, число задач и размер файла. Битая секция ``tasks`` или битый
+    ``tasks.json`` — предупреждение (``ok=False``) при коде возврата ``doctor``
+    ``0``; файл реестра doctor не перемещает и не меняет.
+    """
+    try:
+        tcfg = _tasks_config_from_dict(getattr(config, "tasks", None))
+    except ConfigError as exc:
+        return False, f"предупреждение: секция tasks некорректна: {exc}"
+    root = Path(ctx.home) / TASKS_DIR
+    registry = root / "tasks.json"
+    if not registry.exists():
+        if not tcfg.enabled:
+            return True, "выключен (tasks.enabled: false); реестр ещё не создан"
+        return True, f"включён: {root}; реестр ещё не создан"
+    try:
+        size = registry.stat().st_size
+    except OSError:
+        size = 0
+    try:
+        raw = registry.read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != 1
+            or not isinstance(payload.get("tasks"), list)
+        ):
+            raise ValueError("неверный формат реестра")
+        seen: set[str] = set()
+        tasks: list[_TaskRecord] = []
+        for item in payload["tasks"]:
+            task = _TaskRecord.from_dict(item)
+            if task.task_id in seen:
+                raise ValueError(f"повторяется id {task.task_id!r}")
+            seen.add(task.task_id)
+            tasks.append(task)
+        _validate_task_dependencies({task.task_id: task for task in tasks})
+    except Exception as exc:  # noqa: BLE001 — doctor не роняет битый реестр
+        return (
+            False,
+            f"предупреждение: реестр задач повреждён: {registry} "
+            f"({type(exc).__name__}); файл будет перемещён в карантин при операции",
+        )
+    mode = "включён" if tcfg.enabled else "выключен (tasks.enabled: false)"
+    return (
+        True,
+        f"{mode}: {registry} (задач: {len(tasks)}, {size} Б)",
+    )
+
+
 def doctor(ctx: Context, *, live: bool = False) -> Result:
     """Проверить окружение профиля, не обращаясь к модели (сеть — только ``live``)."""
     config = ctx.config_loader(ctx.home)
@@ -1829,6 +1890,7 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
     add("docker", *_docker_check(ctx, config))
     add("ssh", *_ssh_check(ctx, config))
     add("voice", *_voice_check(ctx, config))
+    add("задачи", *_tasks_check(ctx, config))
 
     for binary, hint in (("opencode", "оркестратор"), ("cua-driver", "GUI-автоматизация")):
         path_bin = _which(ctx, binary)
@@ -2994,8 +3056,15 @@ async def _turn_async(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     gate: Optional[bool] = None,
+    budgets: Any = None,
+    source: str = "cli",
 ) -> Result:
-    """Тело одноразового хода: ход, доставка дерева, отчёт."""
+    """Тело одноразового хода: ход, доставка дерева, отчёт.
+
+    ``budgets`` (``Budgets``) и ``source`` (``"cli"`` / ``"task"``) —
+    аддитивные параметры Task Engine: передаются в ``run_turn_once``; без них
+    поведение прежнее.
+    """
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
@@ -3061,6 +3130,8 @@ async def _turn_async(
             trace_writer=trace_writer,
             hooks=hooks_dispatcher,
             health=health_state,
+            budgets=budgets,
+            source=source,
         )
         usage_snapshot = (
             _transport_usage(target.transport) if target.route_info is not None else None
@@ -3261,12 +3332,15 @@ async def run_turn_resume(
     note: str = "",
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    budgets: Any = None,
+    source: str = "cli",
 ) -> Result:
     """Продолжить сохранённый ход: ответ на гейт → claim → resume → состояние.
 
     Ответ на гейт идёт через :class:`GateRuntime` — иначе аудит
     ``gate.approve``/``gate.deny`` не пишется. Переход ``paused → resuming``
-    условный: два процесса не продолжат один ход дважды.
+    условный: два процесса не продолжат один ход дважды. ``budgets`` и
+    ``source`` аддитивны (Task Engine передаёт ``source="task"``).
     """
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
@@ -3353,6 +3427,8 @@ async def run_turn_resume(
             trace_writer=trace_writer,
             hooks=hooks_dispatcher,
             health=health_state,
+            budgets=budgets,
+            source=source,
         )
         usage_snapshot = (
             _transport_usage(target.transport) if target.route_info is not None else None
