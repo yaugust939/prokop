@@ -7,6 +7,162 @@
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-15
+
+### Добавлено
+
+- **Веб-поиск и чтение страниц (набор `web`, opt-in).** Новый пакет
+  `prokop.web`: инструменты `web_search(query, limit)` → JSON-массив
+  `[{title, url, snippet, published_at}]` и `web_fetch(url, max_chars)` →
+  `{title, text, url, truncated}`. Секция `web` строгая и выключена по
+  умолчанию (`enabled: false`, авторитетный флаг — без сети и при прямом
+  вызове в обход реестра): `provider` (`ddg` по умолчанию без ключа,
+  `searxng` с `base_url`, `mojeek`, `brave`/`serpapi` только явно и с ключом
+  из `api_key_env` в переменной окружения; ключ `api_key` в YAML отвергается),
+  `timeout_s` 1..30 (10), `max_results` 1..10 (5), `max_fetch_chars`
+  200..20000 (4000), `max_fetch_bytes` 1024..10000000 (2 000 000),
+  `max_calls_per_turn` 1..50 (8), `cache_ttl_s` 0..3600 (300),
+  `cache_max_entries` 1..1000 (128). Неизвестный ключ/тип/диапазон —
+  `ConfigError` (`web.<key>: ...`).
+- **SSRF-защита и pinned IP.** `validate_url` (только `http`/`https`, запрет
+  `user:pass@`, порт 1..65535, непустой хост), `resolve_host` (инъектируемый),
+  `is_public_ip` (флаги `ipaddress` + явные сети IPv4/IPv6, IPv4-mapped
+  IPv6 как IPv4), `check_public_host` (все разрешённые адреса публичные; DNS→
+  приватный/`localhost`/пустой ответ — `WebBlockedError`). `fetch_http`:
+  `follow_redirects=False`, `trust_env=False`, ручные редиректы ≤3 с
+  повторной проверкой на каждом хопе, подключение к закреплённому проверенному
+  IP (URL с IP + заголовок `Host` исходного хоста + `sni_hostname` для HTTPS;
+  резолвер вызывается один раз на хоп — закрыт TOCTOU/DNS rebinding),
+  whitelist content-type `text/html`, `text/xhtml`, `application/xhtml+xml`,
+  `text/plain`, потоковое чтение до лимита байт, таймаут «таймаут чтения
+  (Xs)», ошибки «HTTP <code> для <host>» без утечек query/тела/ключа.
+- **Провайдеры поиска и очистка HTML.** `ddg` (HTML-выдача DuckDuckGo,
+  раскрытие `/l/?uddg=...`), `mojeek`, `searxng` (`{base_url}/search?q=...&
+  format=json`), `brave` (ключ в заголовке `X-Subscription-Token`), `serpapi`
+  (ключ в параметре из env); в результаты попадают только `http/https` URL;
+  пустая выдача — «поиск не дал результатов: <provider>», отсутствие env —
+  «не задана переменная окружения <ENV> для провайдера <provider>». Очистка
+  HTML stdlib: удаление `script/style/noscript/nav/header/footer/aside/form/
+  svg/template/iframe`, блочные теги → перевод строки, схлопывание пробелов,
+  декодирование сущностей, `<title>`, обрезка; charset: заголовок → meta-sniff
+  → `utf-8` (`errors="replace"`).
+- **Кэш, лимит K и область хода.** In-process кэш `OrderedDict` (на диск не
+  пишется): ключ поиска `(owner, "search", provider, base_url,
+  query.casefold().strip(), limit)`, чтения `(owner, "fetch", url, max_chars)`,
+  `owner` — `session_id` или `turn_id`; TTL `cache_ttl_s` (0 выключает),
+  размер ≤ `cache_max_entries`, глобально ≤512 записей. `tools/scope.py` —
+  `ContextVar` хода (`turn_id`, `session_id`, счётчик вызовов); `AgentTurn.run`/
+  `resume` привязывают и сбрасывают scope в `try/finally`; лимит
+  `max_calls_per_turn` учитывает кэш-хиты, ошибка «лимит вызовов
+  веб-инструментов на ход исчерпан (K=...)» без сети, новый ход начинает
+  счётчик с нуля. Логи `web_*` без текста запроса, содержимого и ключей;
+  ошибки инструментов — JSON `{"error": ...}` без исключений наружу.
+- **Документы из Markdown (`prokop.documents`).** Модель блоков и парсер
+  (заголовки 1–3, абзацы, маркированные/нумерованные списки, pipe-таблицы с
+  строкой-разделителем, блоки кода, инлайн `**bold**`/`*italic*`/`` `code` ``),
+  нумерация `1`/`1.1`/`1.1.1` с нормализацией пропуска уровня и якорями
+  `sec-…`, `DocumentError` («пустой документ», «таблица: строка N содержит M
+  колонок, ожидалось K»). Шаблоны `report` («Отчёт»), `spec` («ТЗ»), `guide`
+  («Инструкция») с подписями RU/EN и CSS A4 (поля, шрифты, цвета, титул,
+  оглавление, таблицы, код).
+- **HTML / PDF / DOCX и extra `docs`.** HTML5 с инлайн-CSS, титульным листом
+  `<section class="title-page">`, оглавлением `<nav class="toc">` со ссылками
+  `#sec-…`, нумерованными заголовками и экранированием всего пользовательского
+  текста (номеров страниц в HTML нет). PDF — ReportLab (ленивый импорт,
+  встраивание TrueType `/FontFile2`, A4, титул, `TableOfContents` +
+  `multiBuild` с реальными номерами страниц, колонтитул «Стр. N из M»
+  двухпроходно, таблицы/списки/код, `(bytes, pages)`); DOCX — python-docx
+  (ленивый импорт, `Heading 1..3` с явными номерами, `List Bullet`/
+  `List Number`, `Table Grid`, `Courier New`, поле `TOC \o "1-3" \h \z \u` с
+  подсказкой обновить в Word, колонтитул `PAGE`/`NUMPAGES`, свойства
+  title/author, Calibri). Шрифт PDF: `documents.font_path` → Windows DejaVu
+  (+Bold) → arial → Linux DejaVu → Liberation → macOS Arial; без шрифта/библиотек
+  — `DocumentError` с подсказкой (`documents.font_path`,
+  `pip install 'prokop[docs]'`). Extra `docs` в `pyproject.toml`
+  (`reportlab>=4.0,<6`, `python-docx>=1.1,<2`); ядро по-прежнему зависит только
+  от `httpx` и `PyYAML`.
+- **`build_document` и инструмент `document_create`.** Единая сборка
+  `build_document(markdown, *, fmt, template, title, author, date, version,
+  lang, out_path, font_path, restrict_to_workspace)` → `BuildResult(path,
+  format, template, sections, pages, bytes)`: строгая валидация формата/языка/
+  шаблона/непустых markdown и title/расширения, путь от `workspace_root()`,
+  запрет выхода из рабочего пространства при `restrict_to_workspace=True`,
+  политика `get_policy().check_path(..., mode="write")` (DENY →
+  `DocumentError`), дата по умолчанию `YYYY-MM-DD`, атомарная запись (temp +
+  `paths.replace_file`), наружу только `DocumentError`. Инструмент
+  `document_create` (набор `documents`, `TOOLSET="documents"`) — JSON-схема с
+  `markdown`/`out_path`/`format`/`title` и опциями `template`/`author`/`date`/
+  `version`/`lang`, ответ `{"ok": true, "path", "format", "template",
+  "sections", "pages", "bytes"}` или `{"error": ...}`, `restrict_to_workspace=
+  True`, `font_path` из профиля; тяжёлые библиотеки не импортируются на
+  верхнем уровне.
+- **CLI `prokop docs`.** `docs build --input <file.md> --out <path> --format
+  html|pdf|docx [--template report|spec|guide] [--title …] [--author …]
+  [--date …] [--version …] [--lang ru|en] [--json]` (`--title` по умолчанию —
+  stem файла; `restrict_to_workspace=False`, политика путей действует) и
+  `docs templates [--json]` (список `report`/`spec`/`guide`). Коды `0`/`1`;
+  сеть не используется.
+- **Проводка и `doctor`.** Секции `Config.web`/`Config.documents` (сырые
+  словари, не-словарь → `ConfigError`; round-trip `from_dict`/`to_dict`/
+  `save_config`). Тулсеты `web` (`web_search`,`web_fetch`) и `documents`
+  (`document_create`) в `toolsets.py`, регистраторы `web.tools`/
+  `documents.tool`; `web.enabled` авторитетен (выключен — принудительно
+  вычитается даже из `all`/`*`; включён — добавляется перед `subagents`;
+  `toolsets.disabled:[web]` сильнее флага); `documents` — обычный тулсет;
+  `subagents` остаётся последним; `build_toolbelt(Config())` =
+  `["skills_list","skill_view","skill_manage"]`; `ConfigError` из
+  `build_toolbelt`/`build_turn_tools` пробрасывается (код CLI 1). `doctor`
+  получил чеки `веб` (выключен/включён, провайдер и лимиты, для `brave`/
+  `serpapi` — наличие переменной окружения ключа; без сети) и `документы`
+  (шаблоны, наличие `reportlab`/`python-docx` через `find_spec`, найденный
+  TTF-шрифт; отсутствие — `ok=False` с подсказками).
+- **OpenSpec change `prokop-web-documents`.** Новые capability `web` и
+  `documents`, дельты `tools` и `cli`; шаблон навыка
+  `docs/skills/documents/SKILL.md`.
+- **Версия пакета — 0.16.0** (`pyproject.toml`, `prokop.__version__`);
+  системный промпт не менялся (байт-стабилен), новых зависимостей ядра нет,
+  `state.db` v2 не менялась.
+
+### Ограничения 0.16.0
+
+- Playwright и рендер JavaScript/SPA: `web_fetch` читает только статический
+  HTML/текст по HTTP; SPA-страницы без серверного HTML могут дать пустой текст.
+- Авторизация на сайтах, обход капч, скрапинг соцсетей — нет; браузер как
+  основа поиска не используется.
+- История поиска на диск не хранится, кэш только в памяти процесса (теряется
+  между запусками; глобальный потолок 512 записей).
+- Платные API (`brave`, `serpapi`) — только при явном выборе провайдера и
+  ключе в переменной окружения; по умолчанию `ddg` без ключа. Ключи в
+  ошибках/логах/выдаче не логируются и маскируются.
+- Диаграммы/графики, электронные подписи, совместное редактирование — нет.
+- Конвертация DOCX→PDF и вызов LibreOffice из кода — нет; DOCX-оглавление
+  заполняет Word по F9 (в файле есть поле `TOC`, подсказка и поля
+  `PAGE`/`NUMPAGES`); в HTML номеров страниц нет (они только в PDF/DOCX).
+- WeasyPrint, Jinja2, trafilatura, bs4, markdown в зависимости не
+  добавлялись: HTML/PDF/DOCX — ReportLab/python-docx (extra `docs`), очистка
+  HTML — stdlib `html.parser`.
+- Флага `allow_private` и доступа к приватным сетям нет: SSRF-блокировка
+  безусловна; сетевые тесты не используются (только `httpx.MockTransport`,
+  собственный транспорт и фейковые резолверы).
+- `web.enabled: false` по умолчанию; без секции `web` поведение 0.15.0
+  сохраняется, набор `web` не попадает в схемы даже при `toolsets.enabled:
+  [all]`. `documents` включается только через `toolsets.enabled`/`all`.
+
+### Тесты
+
+- Полный прогон: **3581 passed, 3 skipped, 0 failed** (собрано 3584) на
+  Windows; было 3532 passed, 3 skipped до 0.16.0 (+49 тестов). Новые наборы:
+  `test_documents_parser.py`, `test_documents_html.py`, `test_web_config.py`,
+  `test_web_safety.py`, `test_web_search.py`, `test_web_fetch.py`,
+  `test_documents_pdf.py`, `test_documents_docx.py`, `test_documents_build.py`,
+  `test_web_tools.py`, `test_web_turn_scope.py`, `test_documents_tool.py`,
+  `test_docs_cmd.py`, `test_toolsets_web_documents.py`,
+  `test_web_documents_config.py`, `test_cli_doctor_web_docs.py`,
+  `test_web_fetch_pinned.py`.
+- `bench/tests`: **105 passed**; гейт `python -m bench gate --agent
+  fake,prokop --compare-baseline` — **PASS** (шаблон профиля
+  `toolsets.enabled: [core, coding]` новых инструментов не получает).
+
 ## [0.15.0] - 2026-12-15
 
 ### Добавлено

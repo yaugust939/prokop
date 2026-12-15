@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.15.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.16.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 3188 юнит-тестами (3 skipped, собрано 3191) и проверкой установки в контейнере.
+(`openspec/`), покрыто 3581 юнит-тестом (3 skipped, собрано 3584) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -78,6 +78,37 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   opt-in и без сети; `run`/`resume` требуют `tasks.enabled: true`, ход — через
   существующие `_turn_async`/`run_turn_resume` с `source="task"` и `Budgets`);
   чек `doctor` `задачи` (секция и реестр; битый — предупреждение, код `0`).
+- **Веб-поиск и чтение страниц (`web`, 0.16.0, opt-in)**: строгая секция
+  `web` (`enabled: false` авторитетен, `provider` `ddg|searxng|mojeek|brave|serpapi`,
+  `base_url`, `api_key_env` — только имя переменной, лимиты `timeout_s`
+  1..30/`max_results` 1..10/`max_fetch_chars` 200..20000/`max_fetch_bytes`
+  1024..10000000/`max_calls_per_turn` 1..50/`cache_ttl_s` 0..3600/
+  `cache_max_entries` 1..1000). Набор `web`: `web_search(query, limit)` →
+  `[{title, url, snippet, published_at}]`, `web_fetch(url, max_chars)` →
+  `{title, text, url, truncated}`, ошибки — JSON `{"error": ...}` без
+  исключений наружу. SSRF: только `http`/`https`, запрет `user:pass@`, все
+  разрешённые IP публичные (явные сети IPv4/IPv6 + IPv4-mapped), pinned IP
+  (URL с IP + `Host` + SNI), `follow_redirects=False`, `trust_env=False`,
+  ручные редиректы ≤3, whitelist content-type, потоковое чтение до лимита
+  байт, очистка HTML stdlib и `<title>`. Кэш in-process `OrderedDict` (ключ
+  с `session_id`/`turn_id`, TTL, ≤ `cache_max_entries`, глобально ≤512);
+  лимит K с учётом кэш-хитов и scope хода (`ContextVar`, bind/reset в
+  `AgentTurn.run`/`resume`); логи без запроса/содержимого/ключей; `doctor`
+  чек `веб` без сети.
+- **Документы (`documents`, 0.16.0)**: парсер Markdown-подмножества
+  (заголовки 1–3, абзацы, списки, pipe-таблицы с `|---|`, код, инлайн),
+  нумерация `1`/`1.1`/`1.1.1` с якорями `sec-…`, `DocumentError`; шаблоны
+  `report` («Отчёт»), `spec` («ТЗ»), `guide` («Инструкция») с подписями
+  RU/EN и CSS A4; HTML5 с титулом/TOC/экранированием и без номеров страниц;
+  PDF (ReportLab лениво, встраиваемый TTF `/FontFile2`, `TableOfContents` +
+  `multiBuild`, колонтитул «Стр. N из M») и DOCX (python-docx лениво,
+  `Heading 1..3`, `List Bullet`/`List Number`, `Table Grid`, `Courier New`,
+  поле `TOC`, `PAGE`/`NUMPAGES`, Calibri) — optional extra `docs`
+  (`reportlab>=4.0,<6`, `python-docx>=1.1,<2`), без extra — понятная
+  `DocumentError`; `documents.font_path` + автопоиск TTF; `build_document`
+  (валидация, workspace/политика путей, дата по умолчанию, атомарная
+  запись, только `DocumentError`); инструмент `document_create` (набор
+  `documents`) и CLI `prokop docs build|templates`; `doctor` чек `документы`.
 - **Транспорт (`transport`)**: вызовы модели в режиме `chat_completions`
   (сериализация tool_calls в OpenAI-формат для корректного кругового вызова).
 - **Гейты и журнал (`gates`, `runs`)**: durable-пауза подтверждения в
@@ -150,7 +181,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 3188 юнит-тестов passed (3 skipped, собрано 3191; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 3581 юнит-тест passed (3 skipped, собрано 3584; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -162,6 +193,8 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 - Python **3.11+**.
 - Зависимости: `httpx`, `PyYAML` (+ `pytest` для тестов).
+- Опционально: extra `docs` — `reportlab>=4.0,<6`, `python-docx>=1.1,<2`
+  (PDF/DOCX-экспорт; импортируются лениво).
 - Опционально: Docker (для контейнерной установки/проверки).
 - Для живых ходов — ключ модели (`DEEPSEEK_API_KEY`).
 
@@ -210,6 +243,17 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   CI не проверяются. Схема `state.db` v2 не меняется, новых зависимостей нет;
   секреты в журнале и выводе маскируются `***`; `run`/`resume` без
   `tasks.enabled: true` — код `1`.
+- Веб и документы (0.16.0) — **opt-in** (`web.enabled: false` по умолчанию,
+  без секции `web` поведение 0.15.0 сохраняется; набор `web` вычитается из
+  схем даже при `toolsets.enabled: [all]`). Нет Playwright/JS-рендера,
+  авторизации/капч/соцсетей, истории поиска на диске, платных API по
+  умолчанию (только явный `brave`/`serpapi` + ключ из env), диаграмм/ЭЦП/
+  совместного редактирования, конвертации DOCX→PDF/LibreOffice; WeasyPrint/
+  Jinja2/trafilatura/bs4/markdown не в зависимостях; `allow_private` нет —
+  SSRF-блокировка безусловна; сетевые тесты не используются. HTML не содержит
+  номеров страниц (они в PDF/DOCX), DOCX-оглавление обновляется в Word;
+  PDF/DOCX требуют extra `docs` (без него — `DocumentError` с подсказкой).
+  Системный промпт байт-стабилен, новых зависимостей ядра нет.
 
 ## 8. Роадмап
 
@@ -302,6 +346,22 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   исполнителей `graph`/`subagent`/shell, демона/расписаний, MCP/TUI-инструментов
   задач, `acceptance` — метаданные; `orchestrator`/`cron`/`graph`/`subagents` и
   `state.db` не тронуты.
+- **0.16** — веб-поиск и документы (`prokop-web-documents`, **opt-in**
+  `web.enabled: false`): набор `web` (`web_search`/`web_fetch`, провайдеры
+  `ddg` по умолчанию/`searxng`/`mojeek`/`brave`/`serpapi`, `api_key_env`,
+  SSRF + pinned IP, ручные редиректы ≤3, whitelist content-type, потоковый
+  лимит байт, очистка HTML stdlib, in-process кэш `OrderedDict`, лимит K с
+  кэш-хитами, scope хода в `AgentTurn.run`/`resume`, логи без содержимого);
+  набор `documents` (парсер Markdown, нумерация/TOC, шаблоны `report`/`spec`/
+  `guide`, HTML5/PDF/DOCX через extra `docs`, `build_document` с workspace/
+  политикой и атомарной записью, инструмент `document_create`, CLI `docs
+  build|templates`, `documents.font_path`); проводка секций `web`/`documents`
+  в `Config`, тулсеты `web`/`documents` (`subagents` последним,
+  `ConfigError` из `build_turn_tools`), чеки `doctor` `веб`/`документы`,
+  шаблон навыка `docs/skills/documents/SKILL.md`. Ограничения: без
+  Playwright/JS, авторизации/капч/соцсетей, истории поиска и платных API по
+  умолчанию, диаграмм/ЭЦП/совместного редактирования, DOCX→PDF/LibreOffice;
+  WeasyPrint/Jinja2/trafilatura/bs4/markdown не добавлялись.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

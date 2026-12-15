@@ -11,12 +11,14 @@
 - ``skills``                  — навыки (процедурная память);
 - ``loop``                    — цикл агента;
 - ``graph``                   — граф шагов: DSL, валидатор, раннер, пауза;
+- ``web``                     — веб-поиск и чтение страниц (opt-in);
+- ``documents``               — документы HTML/PDF/DOCX из Markdown;
 - ``transport``               — транспорт вызовов модели.
 """
 
 from __future__ import annotations
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 from prokop.home import home_dir, resolve, profile_name
 

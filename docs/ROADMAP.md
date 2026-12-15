@@ -102,6 +102,24 @@
 > `subagents` и `state.db` v2 не тронуты. Вне 0.15.0: исполнители
 > `graph`/`subagent`/shell, демон/расписание, MCP/TUI-инструменты задач,
 > машинная проверка `acceptance`.
+>
+> **Примечание (2026-12-15, релиз 0.16.0):** **веб-поиск и документы** сделаны
+> (`prokop-web-documents`, opt-in `web.enabled: false`): набор `web`
+> (`web_search`/`web_fetch`, провайдеры `ddg` по умолчанию/`searxng`/
+> `mojeek`/`brave`/`serpapi`, SSRF + pinned IP, ручные редиректы ≤3,
+> whitelist content-type, потоковый лимит байт, очистка HTML stdlib,
+> in-process кэш `OrderedDict`, лимит K с кэш-хитами, scope хода в
+> `AgentTurn.run`/`resume`); набор `documents` (Markdown-парсер, нумерация/TOC,
+> шаблоны `report`/`spec`/`guide` RU/EN, HTML5/PDF/DOCX через extra `docs`,
+> `build_document` с workspace/политикой и атомарной записью,
+> `document_create`, CLI `docs build|templates`, `documents.font_path`);
+> проводка секций `web`/`documents` в `Config` и тулсетах (`subagents`
+> последним, `ConfigError` из `build_turn_tools`), чеки `doctor` `веб`/
+> `документы`, шаблон навыка `docs/skills/documents/SKILL.md`; 3581 passed,
+> 3 skipped. Вне 0.16.0: Playwright/JS-рендер, авторизация/капча/соцсети,
+> история поиска на диск, платные API по умолчанию, диаграммы/ЭЦП/совместное
+> редактирование, DOCX→PDF/LibreOffice, WeasyPrint/Jinja2/trafilatura/bs4/
+> markdown, `allow_private`, сетевые тесты.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

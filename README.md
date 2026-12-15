@@ -50,7 +50,15 @@
 - `tasks` — Task Engine (0.15.0, **opt-in**): очередь задач профиля
   (`<профиль>/tasks/`), 9 статусов и жёсткая таблица переходов, зависимости
   `needs` (DAG), один ход на задачу (`executor: turn`), lease/recover, CLI
-  `tasks`.
+  `tasks`;
+- `web` — веб-поиск и чтение страниц (0.16.0, **opt-in**): набор `web`
+  (`web_search`, `web_fetch`), провайдеры `ddg` (по умолчанию)/`searxng`/
+  `mojeek`/`brave`/`serpapi`, SSRF + pinned IP, кэш в памяти и лимит вызовов
+  на ход (K);
+- `documents` — документы из Markdown (0.16.0, набор `documents`): парсер,
+  нумерация и оглавление, шаблоны `report`/`spec`/`guide` (RU/EN), рендер
+  HTML/PDF/DOCX (extra `docs`), инструмент `document_create` и CLI
+  `prokop docs`.
 
 ## Установка
 
@@ -63,6 +71,11 @@ pip install -e src
 ```
 
 Зависимости: `httpx`, `PyYAML` (плюс `pytest` для тестов).
+Для экспорта PDF/DOCX — optional extra `docs` (ReportLab, python-docx):
+
+```bash
+pip install -e "src[docs]"
+```
 
 ## Контейнер (чистая установка)
 
@@ -106,10 +119,13 @@ prokop security show|check|audit     # политики безопасности
 prokop memory list|search|forget     # постоянная память профиля
 prokop graph validate|run|resume|show   # граф шагов: проверка, запуск, продолжение
 prokop tasks add|list|show|run|resume|pause|cancel|retry|recover   # очередь задач (opt-in)
+prokop docs build --input file.md --out report.pdf --format pdf --title "Отчёт"
+prokop docs templates [--json]       # шаблоны документов: report/spec/guide
 ```
 
 Локальные команды (`doctor`, `config`, `sessions`, `skills`, `providers`,
-`trace`, `cron`, `mcp`, `checkpoints`, `security`, `memory`, `tasks add|list|show`)
+`trace`, `cron`, `mcp`, `checkpoints`, `security`, `memory`, `tasks add|list|show`,
+`docs build|templates`)
 работают без ключа модели и без сети. Флаг `--json` даёт машиночитаемый вывод, коды возврата
 пригодны для скриптов: `0` — успех, `1` — ошибка пользователя/конфигурации,
 `2` — ошибка исполнения.
@@ -244,6 +260,126 @@ prokop tasks prune --days 30
 `graph`/`subagent`/shell, без MCP-инструментов задач для агента и TUI,
 `acceptance` — метаданные без машинной проверки, без новых зависимостей;
 секреты в журнале и выводе маскируются `***`.
+
+## Веб-поиск и чтение страниц (0.16.0, набор `web`, opt-in)
+
+Веб выключен по умолчанию: `web.enabled: false` авторитетен — без явного
+включения набор `web` не попадает в схемы (даже при `toolsets.enabled: [all]`),
+а прямой вызов инструмента возвращает ошибку без сети. Инструменты набора:
+`web_search(query, limit=5)` → `[{title, url, snippet, published_at}]` и
+`web_fetch(url, max_chars=4000)` → `{title, text, url, truncated}`; ошибки —
+JSON `{"error": "..."}` без исключений наружу.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+web:
+  enabled: true              # opt-in; false — набор вычитается из схем
+  provider: ddg              # ddg (по умолчанию, без ключа) | searxng | mojeek | brave | serpapi
+  base_url: null             # обязателен для searxng (http/https, без user:pass)
+  api_key_env: null          # имя переменной окружения; обязательно для brave/serpapi
+  timeout_s: 10.0            # 1..30
+  max_results: 5             # 1..10
+  max_fetch_chars: 4000      # 200..20000
+  max_fetch_bytes: 2000000   # 1024..10000000
+  max_calls_per_turn: 8      # 1..50, вызовов на ход (кэш-хиты тоже считаются)
+  cache_ttl_s: 300           # 0..3600; 0 — кэш выключен
+  cache_max_entries: 128     # 1..1000 (глобально ≤512 записей в памяти)
+```
+
+- **Провайдеры.** `ddg` — HTML-выдача `html.duckduckgo.com/html/?q=...`
+  (редиректы `/l/?uddg=...` раскрываются); `mojeek` — HTML; `searxng` —
+  `{base_url}/search?q=...&format=json`; `brave`/`serpapi` — JSON API только
+  при явном `provider` и ключе в `os.environ[api_key_env]` (в конфиге только
+  имя переменной; ключ `api_key` отвергается). Ключ не попадает в ошибки,
+  логи и результат; в выдачу попадают только `http/https` URL.
+- **SSRF и pinned IP.** Только `http`/`https`, запрет `user:pass@`, порт
+  1..65535; хост резолвится один раз на хоп, **все** адреса должны быть
+  публичными (блокируются `127/8`, `10/8`, `172.16/12`, `192.168/16`,
+  `169.254/16`, `100.64/10`, `::1`, `fc00::/7`, `fe80::/10`, `2001:db8::/32`
+  и др., IPv4-mapped IPv6 — как IPv4). `fetch_http` идёт на закреплённый
+  проверенный IP с заголовком `Host` исходного хоста и SNI для HTTPS,
+  редиректы ручные (≤3) с повторной проверкой на каждом хопе,
+  `follow_redirects=False`, `trust_env=False`, whitelist content-type
+  (`text/html`, `text/xhtml`, `application/xhtml+xml`, `text/plain`).
+- **Кэш, K и область хода.** Кэш только в памяти процесса: ключ включает
+  владельца (`session_id` или `turn_id`), провайдера/`base_url`, нормализованный
+  запрос и эффективный лимит (или URL и `max_chars`); TTL `cache_ttl_s`, размер
+  ≤ `cache_max_entries` и глобально ≤512; TTL=0 выключает. Область хода
+  (`tools/scope.py`) привязывается в `AgentTurn.run`/`resume` и сбрасывается в
+  `finally`; лимит K учитывает и кэш-хиты, ошибка — «лимит вызовов
+  веб-инструментов на ход исчерпан (K=...)» без сети; новый ход начинает
+  счётчик с нуля.
+- **Ошибки и приватность.** Таймаут — «таймаут чтения (Xs)», HTTP ≥400 —
+  «HTTP <code> для <host>», пустая выдача — «поиск не дал результатов:
+  <provider>», нет переменной окружения ключа — «не задана переменная
+  окружения <ENV> для провайдера <provider>». Логи пишут только провайдера,
+  число результатов, host, символы, `cached`, `ms` — без текста запроса,
+  содержимого и ключей.
+- **Ограничения.** Нет Playwright/JS-рендера, авторизации, обхода капч и
+  соцсетей; история поиска на диск не пишется; платные API — только явно;
+  флага `allow_private` нет. `doctor` показывает чек `веб` (выключен/провайдер/
+  лимиты; для `brave`/`serpapi` проверяет наличие переменной окружения) без сети.
+
+## Документы (0.16.0, набор `documents`, CLI `docs`)
+
+Конвейер Markdown → шаблон → HTML/PDF/DOCX. Тяжёлые библиотеки (ReportLab,
+python-docx) вынесены в optional extra `docs` и импортируются лениво; без них
+работает HTML, а PDF/DOCX возвращают понятную ошибку с подсказкой
+`pip install 'prokop[docs]'`.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+documents:
+  font_path: null            # TTF с кириллицей для PDF; null — автопоиск
+```
+
+- **Markdown-подмножество.** Заголовки `#`/`##`/`###` (1–3), абзацы,
+  маркированные (`-`, `*`, `+`) и нумерованные (`1.`, `1)`) списки,
+  pipe-таблицы с обязательной строкой-разделителем `|---|`, блоки кода в
+  тройных обратных кавычках, инлайн `**bold**`, `*italic*`, `` `code` ``.
+  Пустой документ и битая таблица (несовпадение колонок) — `DocumentError` с
+  понятным сообщением.
+- **Нумерация и оглавление.** `1`, `1.1`, `1.1.1`; пропуск уровня
+  нормализуется вверх; якоря `sec-1`, `sec-1-1`; в HTML — `<nav class="toc">`
+  со ссылками, в PDF — `TableOfContents` с реальными номерами страниц, в DOCX —
+  поле `TOC \o "1-3" \h \z \u` (обновите в Word по F9).
+- **Шаблоны.** `report` («Отчёт»), `spec` («ТЗ»), `guide` («Инструкция»);
+  подписи титула/оглавления RU/EN (`lang: ru|en`), CSS A4 с полями, шрифтами,
+  цветами, титульным листом, оглавлением, таблицами и кодом.
+- **Титул и экспорт.** Название, автор, дата (пустая — сегодня `YYYY-MM-DD`),
+  версия. HTML5 с инлайн-CSS, `<section class="title-page">`, полным
+  экранированием текста и **без номеров страниц**. PDF — встраиваемый TTF
+  (`/FontFile2`), A4, колонтитул «Стр. N из M» (двухпроходно), таблицы,
+  списки, код; шрифт ищется: `documents.font_path` → Windows DejaVu (+Bold) →
+  arial → Linux DejaVu → Liberation → macOS Arial. DOCX — `Heading 1..3` с
+  явными номерами, `List Bullet`/`List Number`, `Table Grid`, код
+  `Courier New`, колонтитул `PAGE`/`NUMPAGES`, свойства title/author, Calibri.
+- **Инструмент `document_create`** (набор `documents`, включается через
+  `toolsets.enabled` — например `[core, documents]`): аргументы `markdown`,
+  `out_path`, `format` (`html|pdf|docx`), `title` (1..200), опции `template`
+  (`report|spec|guide`, по умолчанию `report`), `author`, `date`, `version`,
+  `lang` (`ru|en`); путь — внутри `PROKOP_WORKSPACE` (выход запрещён),
+  ответ — `{"ok": true, "path", "format", "template", "sections", "pages",
+  "bytes"}` или `{"error": "..."}`.
+- **CLI.**
+
+```bash
+prokop docs build --input note.md --out report.pdf --format pdf \
+    --template report --title "Отчёт" --author "Автор" --date 2026-12-15 \
+    --version 1.0 --lang ru --json
+prokop docs templates --json          # 3 шаблона: report, spec, guide
+```
+
+  `--title` по умолчанию — stem входного файла; коды `0` успех, `1` — ошибка
+  использования/формата/пути/конфигурации/`DocumentError`; сеть не
+  используется; путь вывода не ограничен workspace, но политика путей
+  профиля (`get_policy().check_path(..., mode="write")`) действует.
+  `doctor` показывает чеки `веб` и `документы` (шаблоны, библиотеки extra
+  `docs`, найденный шрифт; предупреждения с подсказками).
+- **Ограничения.** В HTML нет номеров страниц; DOCX-оглавление нужно обновить
+  в Word; нет диаграмм/ЭЦП/совместного редактирования, конвертации
+  DOCX→PDF/LibreOffice; WeasyPrint/Jinja2/trafilatura/bs4/markdown не
+  используются; шаблон навыка — `docs/skills/documents/SKILL.md`.
 
 ## Внешние MCP-серверы
 
@@ -473,7 +609,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **3188 passed**, 3 skipped (собрано 3191; на Linux/macOS — 2 skipped).
+На момент публикации — **3581 passed**, 3 skipped (собрано 3584; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 
