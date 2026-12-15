@@ -102,13 +102,15 @@ FETCH_SCHEMA: dict[str, Any] = {
     },
 }
 
-#: Тестовые/интеграционные переопределения (конфиг, HTTP-клиент, резолвер).
+#: Тестовые/интеграционные переопределения (конфиг, HTTP-клиент, резолвер,
+#: браузерный драйвер).
 _RUNTIME: dict[str, Any] = {
     "config": None,
     "client": None,
     "resolver": None,
     "search_func": None,
     "fetch_func": None,
+    "browser_driver": None,
 }
 
 
@@ -119,6 +121,7 @@ def configure_web_tools(
     resolver: Optional[Any] = None,
     search_func: Optional[Any] = None,
     fetch_func: Optional[Any] = None,
+    browser_driver: Optional[Any] = None,
 ) -> None:
     """Подменить зависимости веб-инструментов (для тестов и интеграции)."""
     _RUNTIME["config"] = config
@@ -126,6 +129,7 @@ def configure_web_tools(
     _RUNTIME["resolver"] = resolver
     _RUNTIME["search_func"] = search_func
     _RUNTIME["fetch_func"] = fetch_func
+    _RUNTIME["browser_driver"] = browser_driver
 
 
 def reset_web_tools() -> None:
@@ -172,6 +176,7 @@ def _make_session(config: WebConfig) -> WebSession:
         config,
         search_func=_RUNTIME.get("search_func"),
         fetch_func=_RUNTIME.get("fetch_func"),
+        browser_driver=_RUNTIME.get("browser_driver"),
         client=_RUNTIME.get("client"),
         resolver=_RUNTIME.get("resolver") or None,
     )
