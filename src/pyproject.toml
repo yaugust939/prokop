@@ -1,6 +1,6 @@
 [project]
 name = "prokop"
-version = "0.16.0"
+version = "0.17.0"
 description = "prokop — ядро универсального агента (реализация по поведенческой спецификации OpenSpec)"
 requires-python = ">=3.11"
 dependencies = [
@@ -31,6 +31,14 @@ tui = ["prompt_toolkit>=3.0,<4"]
 docs = [
     "reportlab>=4.0,<6",
     "python-docx>=1.1,<2",
+]
+# Браузерный провайдер поиска `browser` и JS-рендер `web_fetch`
+# (`web.fetch_render`). Опционален: Playwright импортируется лениво и
+# браузер не скачивается автоматически; без extra инструмент возвращает
+# ошибку с подсказкой `pip install 'prokop[browser]'` и
+# `playwright install chromium`.
+browser = [
+    "playwright>=1.45,<2",
 ]
 
 [build-system]

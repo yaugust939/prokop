@@ -120,6 +120,23 @@
 > история поиска на диск, платные API по умолчанию, диаграммы/ЭЦП/совместное
 > редактирование, DOCX→PDF/LibreOffice, WeasyPrint/Jinja2/trafilatura/bs4/
 > markdown, `allow_private`, сетевые тесты.
+>
+> **Примечание (2026-12-15, релиз 0.17.0):** **браузерный провайдер и
+> JS-рендер** сделаны (`prokop-browser-web`): явный opt-in `web.provider:
+> browser` (Bing/Chromium через Playwright, optional extra `browser`,
+> ленивый импорт, `search_url`/`headless`/`timeout_s` 1..60, локаль `ru-RU`,
+> один браузер на вызов, закрытие в `finally`), `web.fetch_render:
+> off|fallback|always` (порог 200 символов; без фолбэка на ошибках HTTP-пути
+> и SSRF), SSRF браузерного пути (`BrowserGuard`: старт, `page.url`,
+> route-аборт приватных/`file:`/`javascript:`, аборт `image`/`media`/`font`),
+> `parse_bing` (раскрытие `ck/a?...&u=a1...`), проводка в `WebSession`/`tools`
+> (`browser_driver`, ключ кэша с `search_url`, K/scope без изменений),
+> `doctor`-чек `playwright`, extra `browser` (`playwright>=1.45,<2`) +
+> `playwright install chromium`. Вне 0.17.0: капчи/anti-bot и устойчивость к
+> смене разметки Bing (конфигурируемый `search_url`), пул контекстов и
+> фоновый браузер, `web.fallback`, движки кроме Bing, изоляция остаточного
+> DNS-TOCTOU внутри Chromium, авторизация/соцсети/история поиска. 3771
+> passed, 3 skipped.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

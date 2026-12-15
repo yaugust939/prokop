@@ -54,7 +54,9 @@
 - `web` — веб-поиск и чтение страниц (0.16.0, **opt-in**): набор `web`
   (`web_search`, `web_fetch`), провайдеры `ddg` (по умолчанию)/`searxng`/
   `mojeek`/`brave`/`serpapi`, SSRF + pinned IP, кэш в памяти и лимит вызовов
-  на ход (K);
+  на ход (K); в 0.17.0 — явный браузерный провайдер `browser` (Bing/Chromium
+  через Playwright, extra `browser`) и JS-рендер `web_fetch` по режиму
+  `web.fetch_render: off|fallback|always`;
 - `documents` — документы из Markdown (0.16.0, набор `documents`): парсер,
   нумерация и оглавление, шаблоны `report`/`spec`/`guide` (RU/EN), рендер
   HTML/PDF/DOCX (extra `docs`), инструмент `document_create` и CLI
@@ -75,6 +77,15 @@ pip install -e src
 
 ```bash
 pip install -e "src[docs]"
+```
+
+Для браузерного провайдера поиска `browser` и JS-рендера `web_fetch` —
+optional extra `browser` (Playwright) и однократная установка Chromium
+(из кода браузер не скачивается; импорт Playwright ленивый):
+
+```bash
+pip install -e "src[browser]"
+playwright install chromium
 ```
 
 ## Контейнер (чистая установка)
@@ -261,7 +272,7 @@ prokop tasks prune --days 30
 `acceptance` — метаданные без машинной проверки, без новых зависимостей;
 секреты в журнале и выводе маскируются `***`.
 
-## Веб-поиск и чтение страниц (0.16.0, набор `web`, opt-in)
+## Веб-поиск и чтение страниц (0.16.0, набор `web`, opt-in; 0.17.0 — браузерный провайдер и JS-рендер)
 
 Веб выключен по умолчанию: `web.enabled: false` авторитетен — без явного
 включения набор `web` не попадает в схемы (даже при `toolsets.enabled: [all]`),
@@ -274,7 +285,7 @@ JSON `{"error": "..."}` без исключений наружу.
 # ~/.prokop/<профиль>/config.yaml
 web:
   enabled: true              # opt-in; false — набор вычитается из схем
-  provider: ddg              # ddg (по умолчанию, без ключа) | searxng | mojeek | brave | serpapi
+  provider: ddg              # ddg (по умолчанию, без ключа) | searxng | mojeek | brave | serpapi | browser
   base_url: null             # обязателен для searxng (http/https, без user:pass)
   api_key_env: null          # имя переменной окружения; обязательно для brave/serpapi
   timeout_s: 10.0            # 1..30
@@ -284,6 +295,12 @@ web:
   max_calls_per_turn: 8      # 1..50, вызовов на ход (кэш-хиты тоже считаются)
   cache_ttl_s: 300           # 0..3600; 0 — кэш выключен
   cache_max_entries: 128     # 1..1000 (глобально ≤512 записей в памяти)
+  browser:                   # провайдер browser (Playwright/Chromium, extra browser)
+    engine: bing             # только bing
+    search_url: null         # http/https шаблон с одним {query}; null → Bing
+    headless: true
+    timeout_s: 20.0          # 1..60
+  fetch_render: off          # off | fallback | always — JS-рендер web_fetch
 ```
 
 - **Провайдеры.** `ddg` — HTML-выдача `html.duckduckgo.com/html/?q=...`
@@ -292,6 +309,27 @@ web:
   при явном `provider` и ключе в `os.environ[api_key_env]` (в конфиге только
   имя переменной; ключ `api_key` отвергается). Ключ не попадает в ошибки,
   логи и результат; в выдачу попадают только `http/https` URL.
+- **Браузерный провайдер `browser` (0.17.0, opt-in, extra `browser`).**
+  Явный `provider: browser` — один браузер Playwright/Chromium и один контекст
+  на вызов (локаль `ru-RU`, viewport 1366×768, закрытие в `finally`; пула
+  контекстов и `web.fallback` нет). Движок только `bing`:
+  `https://www.bing.com/search?q={query}` или свой http/https `browser.search_url`
+  ровно с одним `{query}`. Выдача разбирается из `li.b_algo` (первый `h2 a` +
+  первый `p`), редиректы `bing.com/ck/a?...&u=a1<base64url>` раскрываются,
+  в результаты попадают только `http/https` URL. Playwright импортируется
+  лениво; без extra `browser` — ошибка «для браузерного провайдера нужен
+  playwright: установите extra browser (pip install 'prokop[browser]') и
+  playwright install chromium» (Chromium из кода не скачивается). Таймаут —
+  `browser.timeout_s` → «таймаут браузера (Xs)»; ошибки Playwright
+  маскируются («браузер: не удалось открыть страницу» / «браузер: ошибка
+  рендера») без query и тела страницы.
+- **JS-рендер `web_fetch` (`fetch_render`, 0.17.0).** `off` (по умолчанию) —
+  поведение 0.16.0 (только `fetch_http`); `fallback` — сначала `fetch_http`,
+  рендер браузером только если HTTP-ответ успешен и очищенного текста меньше
+  200 символов (ошибки HTTP-пути: SSRF, HTTP 4xx/5xx, таймаут,
+  неподдерживаемый content-type — пробрасываются без фолбэка); `always` —
+  сразу браузер без HTTP-вызова. Результат — `{url, title, text, truncated}`
+  (итоговый URL после редиректов, очистка HTML, обрезка до `max_chars`).
 - **SSRF и pinned IP.** Только `http`/`https`, запрет `user:pass@`, порт
   1..65535; хост резолвится один раз на хоп, **все** адреса должны быть
   публичными (блокируются `127/8`, `10/8`, `172.16/12`, `192.168/16`,
@@ -301,24 +339,42 @@ web:
   редиректы ручные (≤3) с повторной проверкой на каждом хопе,
   `follow_redirects=False`, `trust_env=False`, whitelist content-type
   (`text/html`, `text/xhtml`, `application/xhtml+xml`, `text/plain`).
+  Браузерный путь проверяется так же: стартовый URL и финальный `page.url` —
+  `BrowserGuard` (`validate_url` + `check_public_host`), route-хендлер
+  `page.route("**/*", ...)` абортирует навигацию/субресурсы на приватные
+  адреса и схемы `file:`/`javascript:` (блокировка — `WebBlockedError`),
+  `image`/`media`/`font` не загружаются. Остаточный DNS-TOCTOU внутри
+  Chromium (браузер резолвит хост сам) снимается только изоляцией — отдельный
+  контур.
 - **Кэш, K и область хода.** Кэш только в памяти процесса: ключ включает
-  владельца (`session_id` или `turn_id`), провайдера/`base_url`, нормализованный
-  запрос и эффективный лимит (или URL и `max_chars`); TTL `cache_ttl_s`, размер
-  ≤ `cache_max_entries` и глобально ≤512; TTL=0 выключает. Область хода
+  владельца (`session_id` или `turn_id`), провайдера/`base_url` (для `browser` —
+  `browser.search_url` или Bing-шаблон), нормализованный запрос и эффективный
+  лимит (или URL и `max_chars`); TTL `cache_ttl_s`, размер ≤
+  `cache_max_entries` и глобально ≤512; TTL=0 выключает. Область хода
   (`tools/scope.py`) привязывается в `AgentTurn.run`/`resume` и сбрасывается в
   `finally`; лимит K учитывает и кэш-хиты, ошибка — «лимит вызовов
   веб-инструментов на ход исчерпан (K=...)» без сети; новый ход начинает
   счётчик с нуля.
-- **Ошибки и приватность.** Таймаут — «таймаут чтения (Xs)», HTTP ≥400 —
-  «HTTP <code> для <host>», пустая выдача — «поиск не дал результатов:
-  <provider>», нет переменной окружения ключа — «не задана переменная
-  окружения <ENV> для провайдера <provider>». Логи пишут только провайдера,
-  число результатов, host, символы, `cached`, `ms` — без текста запроса,
-  содержимого и ключей.
-- **Ограничения.** Нет Playwright/JS-рендера, авторизации, обхода капч и
-  соцсетей; история поиска на диск не пишется; платные API — только явно;
-  флага `allow_private` нет. `doctor` показывает чек `веб` (выключен/провайдер/
-  лимиты; для `brave`/`serpapi` проверяет наличие переменной окружения) без сети.
+- **Ошибки и приватность.** Таймаут — «таймаут чтения (Xs)» / «таймаут
+  браузера (Xs)», HTTP ≥400 — «HTTP <code> для <host>», пустая выдача —
+  «поиск не дал результатов: <provider>», нет переменной окружения ключа —
+  «не задана переменная окружения <ENV> для провайдера <provider>». Логи
+  пишут только провайдера, число результатов, host, символы, `truncated`,
+  `cached`, `ms` — без текста запроса, содержимого и ключей.
+- **`doctor`.** Чек `веб` (без сети): выключен / провайдер и лимиты; для
+  `brave`/`serpapi` проверяет переменную окружения; если задействован браузер
+  (`provider: browser` или `fetch_render != off`) — наличие пакета
+  `playwright` (`find_spec`, без импорта и браузера): есть → `; браузер:
+  playwright` (и `; JS-рендер: <режим>`), нет → предупреждение с `pip install
+  'prokop[browser]'` и `playwright install chromium`.
+- **Ограничения.** Капчи и anti-bot-защита не обходятся, селекторы выдачи
+  Bing хрупкие (провайдер конфигурируем: `browser.search_url`); Chromium
+  занимает 200–500 МБ памяти, один браузер на вызов (без пула и фонового
+  процесса); нет авто-fallback `web.fallback` и движков кроме Bing;
+  `playwright install` из кода не запускается; авторизация и соцсети — нет;
+  история поиска на диск не пишется; платные API — только явно; флага
+  `allow_private` нет. JS-рендер и браузерный провайдер есть только как
+  opt-in extra `browser`; пула контекстов нет.
 
 ## Документы (0.16.0, набор `documents`, CLI `docs`)
 
@@ -609,7 +665,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **3595 passed**, 3 skipped (собрано 3598; на Linux/macOS — 2 skipped).
+На момент публикации — **3771 passed**, 3 skipped (собрано 3774; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

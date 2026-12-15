@@ -7,6 +7,106 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-15
+
+### Добавлено
+
+- **Браузерный провайдер поиска `browser` (opt-in, extra `browser`).** Явный
+  `web.provider: browser` — Bing через Playwright/Chromium: движок только
+  `bing`, локаль `ru-RU`, viewport 1366×768, один браузер и один контекст на
+  вызов (закрытие в `finally`; пула контекстов и `web.fallback` нет).
+  Секция `web.browser`: `engine` (`bing`), `search_url` (http/https-шаблон
+  ровно с одним `{query}`, по умолчанию `null` → `https://www.bing.com/search?q={query}`),
+  `headless` (true), `timeout_s` 1..60 (20.0). Стартовый URL — подстановка
+  `quote_plus(query)`, навигация ждёт `domcontentloaded` и `#b_results`
+  (≤5 с, ошибки ожидания подавляются). Выдача разбирается `parse_bing` из
+  `li.b_algo` (первый `h2 a` — заголовок/URL, первый `p` — сниппет,
+  `published_at=""`), редиректы `bing.com/ck/a?...&u=a1<base64url>`
+  раскрываются в целевой URL, в результаты попадают только валидные
+  `http/https` URL. Таймаут — «таймаут браузера (Xs)»; ошибки Playwright
+  маскируются («браузер: не удалось открыть страницу» / «браузер: ошибка
+  рендера») без query и тела страницы. Playwright импортируется лениво;
+  без extra `browser` — ошибка «для браузерного провайдера нужен playwright:
+  установите extra browser (pip install 'prokop[browser]') и playwright install
+  chromium»; Chromium из кода не скачивается.
+- **JS-рендер `web_fetch` (`web.fetch_render`, opt-in).** Режимы
+  `off|fallback|always` (по умолчанию `off` — поведение 0.16.0): `fallback` —
+  сначала `fetch_http`, рендер браузером только если HTTP-ответ успешен и
+  `len(text.strip()) < 200` символов (ошибки HTTP-пути: SSRF, HTTP 4xx/5xx,
+  таймаут, неподдерживаемый content-type — пробрасываются **без** фолбэка);
+  `always` — сразу браузер без HTTP-вызова. Результат — `{url, title, text,
+  truncated}`: финальный `page.url`, очистка HTML `extract_text`, обрезка до
+  `max_chars` (потолок `web.max_fetch_chars`), HTML из браузера обрезается до
+  2 000 000 символов. Без extra `browser` — «для JS-рендера нужен playwright:
+  установите extra browser (pip install 'prokop[browser]') и playwright install
+  chromium».
+- **SSRF-безопасность браузерного пути.** `BrowserGuard` (`validate_url` +
+  `check_public_host` с инъектируемым резолвером): стартовый URL проверяется
+  до вызова драйвера, финальный `page.url` — после рендера; приватный литерал,
+  DNS→приватный, `localhost`, `file://`, `javascript:`, `chrome://`, `ftp://`
+  — `WebBlockedError` без запуска браузера. Route-хендлер `page.route("**/*", …)`:
+  публичные запросы `continue_()`, навигация/редиректы/субресурсы на приватный
+  или запрещённый адрес — `abort()` + фиксация первой причины →
+  `WebBlockedError`; ресурсы `image`/`media`/`font` абортируются без загрузки.
+- **Проводка в инструменты `web_search`/`web_fetch`.** `WebSession` получил
+  `browser_driver`; `search_func`/`fetch_func` — только явные переопределения
+  (по умолчанию диспетчеризация внутри: `provider == "browser"` →
+  `search_browser`, иначе `search_http`; `fetch_render == "off"` → `fetch_http`,
+  иначе `fetch_page`). Ключ кэша поиска для `browser` —
+  `(owner, "search", "browser", browser.search_url или Bing-шаблон,
+  query.casefold().strip(), limit)`; ключи остальных провайдеров, кэш чтения,
+  `enabled=false`, лимит K с кэш-хитами и scope хода не изменились. В
+  `tools.py`: `_RUNTIME["browser_driver"]`, `configure_web_tools(...,
+  browser_driver=None)`, `reset_web_tools()` сбрасывает драйвер, `_make_session`
+  прокидывает его. Имена инструментов, набор `web` и схемы `SEARCH_SCHEMA`/
+  `FETCH_SCHEMA` не менялись.
+- **`doctor`.** Если `web.enabled: true` и задействован браузер
+  (`provider: browser` или `fetch_render != off`), чек `веб` проверяет наличие
+  пакета `playwright` через `importlib.util.find_spec` (без импорта, браузера
+  и сети): есть → `; браузер: playwright` (и `; JS-рендер: <режим>`); нет —
+  предупреждение с `pip install 'prokop[browser]'` и `playwright install
+  chromium`, `ok=false`. Когда браузер не задействован, текст и `ok` чека
+  прежние.
+- **Версия и extra.** `version = "0.17.0"` (`pyproject.toml`,
+  `prokop.__version__`), optional extra `browser = ["playwright>=1.45,<2"]`
+  (обязательные зависимости ядра — по-прежнему `httpx` и `PyYAML`).
+  OpenSpec change `prokop-browser-web`: дельта `web` (MODIFIED «Секция
+  конфигурации `web`»; ADDED «Браузерный провайдер поиска `browser`»,
+  «JS-рендер `web_fetch` (`fetch_render`)», «SSRF-безопасность браузерного
+  пути») и дельта `cli` (MODIFIED «Чеки `веб` и `документы` в `doctor`»).
+
+### Изменено
+
+- `WebConfig` дополнен `browser: BrowserConfig` и `fetch_render: str = "off"`
+  (в конец датакласса); `PROVIDERS += "browser"`; новые ключи `WEB_KEYS`
+  (`browser`, `fetch_render`), `BROWSER_KEYS`, `BROWSER_ENGINES`,
+  `FETCH_RENDER_MODES`; строгие ошибки `web.browser.<key>:` /
+  `web.fetch_render:` (прежние тексты `web.<key>:` байт-в-байт);
+  `provider: browser` не требует `base_url`/`api_key_env`.
+- Документация: `README.md`, `docs/GUIDE.md`, `docs/EVOLUTION.md`,
+  `docs/PRODUCT_SPEC.md`, `docs/ROADMAP.md`, `docs/PARITY.md`, `docs/FAQ.md`,
+  `BACKLOG.md` — браузерный провайдер, JS-рендер, extra `browser` и счётчики
+  тестов.
+
+### Ограничения 0.17.0
+
+- Капчи и anti-bot-защита не обходятся; селекторы выдачи Bing хрупкие —
+  провайдер конфигурируем (`browser.search_url`), движок только `bing`.
+- Chromium занимает 200–500 МБ памяти; один браузер на вызов, без пула
+  контекстов и фонового процесса; `playwright install` из кода не запускается.
+- Остаточный DNS-TOCTOU внутри Chromium (браузер резолвит хост сам):
+  `BrowserGuard` проверяет старт/финал и каждый запрос в route-хендлере, но
+  подключение Chromium идёт по своему DNS; изоляция — отдельный контур.
+- Нет авто-fallback `web.fallback: browser` (провайдер выбирается явно);
+  в `fallback` при ошибках/SSRF/таймауте HTTP-пути фолбэка нет.
+- Тесты — без сети и без запуска браузера: фейковый драйвер, фейковый
+  Playwright, `httpx.MockTransport`, фейковый резолвер.
+- Тесты: новые `test_web_browser_config.py`, `test_web_browser_search.py`,
+  `test_web_browser_fetch.py`, `test_web_browser_tools.py` и дополнения
+  `test_cli_doctor_web_docs.py`. Полный прогон: **3771 passed,
+  3 skipped, 0 failed** (собрано 3774) на Windows; в 0.16.0 было
+  3595 passed, 3 skipped (+176 тестов к 0.17.0).
+
 ## [0.16.0] - 2026-12-15
 
 ### Добавлено

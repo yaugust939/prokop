@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.16.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.17.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 3595 юнит-тестом (3 skipped, собрано 3598) и проверкой установки в контейнере.
+(`openspec/`), покрыто 3771 юнит-тестами (3 skipped, собрано 3774) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -95,6 +95,24 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   лимит K с учётом кэш-хитов и scope хода (`ContextVar`, bind/reset в
   `AgentTurn.run`/`resume`); логи без запроса/содержимого/ключей; `doctor`
   чек `веб` без сети.
+- **Браузерный провайдер и JS-рендер (`web.browser`, `fetch_render`, 0.17.0,
+  opt-in extra `browser`)**: явный `provider: browser` (движок только `bing`,
+  `search_url` — http/https шаблон ровно с одним `{query}`, локаль `ru-RU`,
+  viewport 1366×768, один браузер и контекст на вызов, закрытие в `finally`,
+  пула нет); выдача Bing из `li.b_algo` (`h2 a` + первый `p`, раскрытие
+  `bing.com/ck/a?...&u=a1<base64url>`, только http/https) → тот же JSON
+  `[{title, url, snippet, published_at}]`; `fetch_render: off|fallback|always`
+  (порог 200 символов, без фолбэка при ошибках HTTP-пути/SSRF/таймауте;
+  `always` — без HTTP-вызова) → `{title, text, url, truncated}`; SSRF
+  браузерного пути: `BrowserGuard` проверяет старт и `page.url`, route-хендлер
+  абортирует навигацию/субресурсы на приватные адреса и `file:`/`javascript:`
+  (`WebBlockedError`), `image`/`media`/`font` не загружаются; ошибки Playwright
+  маскируются («браузер: не удалось открыть страницу» / «браузер: ошибка
+  рендера»), таймаут — «таймаут браузера (Xs)»; Playwright импортируется
+  лениво (optional extra `browser`: `playwright>=1.45,<2`, плюс вручную
+  `playwright install chromium`); `doctor` проверяет наличие `playwright`, если
+  задействован браузер (`provider: browser` или `fetch_render != off`), без
+  импорта и сети; кэш/K/scope и схемы инструментов не меняются.
 - **Документы (`documents`, 0.16.0)**: парсер Markdown-подмножества
   (заголовки 1–3, абзацы, списки, pipe-таблицы с `|---|`, код, инлайн),
   нумерация `1`/`1.1`/`1.1.1` с якорями `sec-…`, `DocumentError`; шаблоны
@@ -181,7 +199,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 3595 юнит-тест passed (3 skipped, собрано 3598; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 3771 юнит-тестов passed (3 skipped, собрано 3774; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -195,6 +213,9 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 - Зависимости: `httpx`, `PyYAML` (+ `pytest` для тестов).
 - Опционально: extra `docs` — `reportlab>=4.0,<6`, `python-docx>=1.1,<2`
   (PDF/DOCX-экспорт; импортируются лениво).
+- Опционально: extra `browser` — `playwright>=1.45,<2` (браузерный провайдер
+  `browser` и JS-рендер `web_fetch`; импортируется лениво, Chromium ставится
+  вручную `playwright install chromium`).
 - Опционально: Docker (для контейнерной установки/проверки).
 - Для живых ходов — ключ модели (`DEEPSEEK_API_KEY`).
 
@@ -245,15 +266,23 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `tasks.enabled: true` — код `1`.
 - Веб и документы (0.16.0) — **opt-in** (`web.enabled: false` по умолчанию,
   без секции `web` поведение 0.15.0 сохраняется; набор `web` вычитается из
-  схем даже при `toolsets.enabled: [all]`). Нет Playwright/JS-рендера,
-  авторизации/капч/соцсетей, истории поиска на диске, платных API по
-  умолчанию (только явный `brave`/`serpapi` + ключ из env), диаграмм/ЭЦП/
-  совместного редактирования, конвертации DOCX→PDF/LibreOffice; WeasyPrint/
-  Jinja2/trafilatura/bs4/markdown не в зависимостях; `allow_private` нет —
-  SSRF-блокировка безусловна; сетевые тесты не используются. HTML не содержит
+  схем даже при `toolsets.enabled: [all]`). Браузерный провайдер `browser` и
+  JS-рендер `fetch_render` (0.17.0) — **только как opt-in extra `browser`**
+  (ленивый импорт Playwright, `playwright install chromium` вручную, из кода
+  браузер не скачивается): капчи/anti-bot не обходятся, селекторы выдачи Bing
+  хрупкие (провайдер конфигурируем через `browser.search_url`), Chromium
+  занимает 200–500 МБ памяти, один браузер на вызов (без пула и фонового
+  процесса), остаточный DNS-TOCTOU внутри Chromium (guard + post-check;
+  изоляция — отдельный контур), нет авто-fallback `web.fallback` и движков
+  кроме Bing. Нет авторизации/капч/соцсетей, истории поиска на диске, платных
+  API по умолчанию (только явный `brave`/`serpapi` + ключ из env), диаграмм/
+  ЭЦП/совместного редактирования, конвертации DOCX→PDF/LibreOffice;
+  WeasyPrint/Jinja2/trafilatura/bs4/markdown не в зависимостях; `allow_private`
+  нет — SSRF-блокировка безусловна; сетевые тесты не используются (браузер и
+  сеть в тестах не запускаются). HTML не содержит
   номеров страниц (они в PDF/DOCX), DOCX-оглавление обновляется в Word;
   PDF/DOCX требуют extra `docs` (без него — `DocumentError` с подсказкой).
-  Системный промпт байт-стабилен, новых зависимостей ядра нет.
+  Системный промпт байт-стабилен, новых обязательных зависимостей ядра нет.
 
 ## 8. Роадмап
 
@@ -362,6 +391,23 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   Playwright/JS, авторизации/капч/соцсетей, истории поиска и платных API по
   умолчанию, диаграмм/ЭЦП/совместного редактирования, DOCX→PDF/LibreOffice;
   WeasyPrint/Jinja2/trafilatura/bs4/markdown не добавлялись.
+- **0.17** — браузерный провайдер и JS-рендер (`prokop-browser-web`, **opt-in**
+  `web.provider: browser` / `web.fetch_render: off|fallback|always`, optional
+  extra `browser` — `playwright>=1.45,<2` + `playwright install chromium`):
+  `web.browser` (`engine` только `bing`, `search_url`, `headless`,
+  `timeout_s` 1..60), один браузер+контекст на вызов (локаль `ru-RU`, viewport
+  1366×768, закрытие в `finally`, пула нет), `parse_bing` (`li.b_algo`,
+  первый `h2 a` + первый `p`, раскрытие `ck/a?...&u=a1<base64url>`),
+  `fetch_render` (порог 200 символов, без фолбэка на ошибках/SSRF/таймауте),
+  `BrowserGuard` (старт, `page.url`, route-аборт приватных/`file:`/
+  `javascript:`, `image`/`media`/`font` не загружаются), маскированные
+  ошибки Playwright, проводка в `WebSession`/`tools` (`browser_driver`, ключ
+  кэша `browser` с `search_url`/Bing, схемы инструментов 0.16.0 не меняются),
+  `doctor`-чек `playwright` при задействованном браузере. Ограничения: капчи/
+  anti-bot, хрупкость селекторов Bing, память Chromium 200–500 МБ, остаточный
+  DNS-TOCTOU внутри Chromium, нет `web.fallback` и движков кроме Bing,
+  `playwright install` из кода не запускается; сеть и браузер в тестах не
+  используются.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.
