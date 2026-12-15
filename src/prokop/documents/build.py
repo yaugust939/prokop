@@ -59,9 +59,15 @@ def _validate_lang(lang: object) -> str:
 def _validate_out_path(out_path: object, fmt: str) -> Path:
     if out_path is None or not str(out_path).strip():
         raise DocumentError("не задан путь вывода")
-    raw = Path(str(out_path)).expanduser()
+    text = str(out_path)
+    if "\x00" in text:
+        raise DocumentError("путь вывода содержит недопустимый символ NUL")
+    try:
+        raw = Path(text).expanduser()
+        actual = raw.suffix.lower()
+    except (OSError, ValueError) as exc:
+        raise DocumentError(f"недопустимый путь вывода: {exc}") from exc
     expected = FORMAT_EXTENSIONS[fmt]
-    actual = raw.suffix.lower()
     if actual != expected:
         raise DocumentError(
             f"расширение {actual or 'отсутствует'} не соответствует формату {fmt} "
@@ -72,14 +78,17 @@ def _validate_out_path(out_path: object, fmt: str) -> Path:
 
 def _resolve_out_path(raw: Path, *, restrict_to_workspace: bool, original: object) -> Path:
     root: Optional[Path] = None
-    if restrict_to_workspace:
-        root = workspace_root()
-        target = raw if raw.is_absolute() else root / raw
-    else:
-        target = raw if raw.is_absolute() else Path.cwd() / raw
+    try:
+        if restrict_to_workspace:
+            root = workspace_root()
+            target = raw if raw.is_absolute() else root / raw
+        else:
+            target = raw if raw.is_absolute() else Path.cwd() / raw
+    except (OSError, ValueError) as exc:
+        raise DocumentError(f"не удалось разрешить путь вывода: {original}: {exc}")
     try:
         resolved = target.resolve()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise DocumentError(f"не удалось разрешить путь вывода: {original}: {exc}")
     if root is not None:
         if resolved != root and root not in resolved.parents:
@@ -87,8 +96,11 @@ def _resolve_out_path(raw: Path, *, restrict_to_workspace: bool, original: objec
     decision = get_policy().check_path(str(resolved), mode="write")
     if decision.decision is Decision.DENY:
         raise DocumentError(f"запись запрещена политикой: {decision.reason}")
-    if resolved.exists() and resolved.is_dir():
-        raise DocumentError(f"путь вывода указывает на каталог: {original}")
+    try:
+        if resolved.exists() and resolved.is_dir():
+            raise DocumentError(f"путь вывода указывает на каталог: {original}")
+    except (OSError, ValueError) as exc:
+        raise DocumentError(f"не удалось проверить путь вывода: {original}: {exc}")
     return resolved
 
 
@@ -96,7 +108,7 @@ def _atomic_write(target: Path, data: bytes) -> None:
     parent = target.parent
     try:
         parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise DocumentError(f"не удалось создать каталог {parent}: {exc}") from exc
     tmp_path: Optional[Path] = None
     try:
@@ -112,13 +124,13 @@ def _atomic_write(target: Path, data: bytes) -> None:
         tmp_path = None
     except DocumentError:
         raise
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise DocumentError(f"не удалось записать документ {target}: {exc}") from exc
     finally:
         if tmp_path is not None:
             try:
                 tmp_path.unlink()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
 

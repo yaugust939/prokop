@@ -1930,7 +1930,7 @@ def _web_check(ctx: Context, config: Config) -> tuple[bool, str]:
 
         web_cfg = web_config_from_dict(getattr(config, "web", None))
     except ConfigError as exc:
-        return False, f"предупреждение: секция web некорректна: {exc}"
+        return False, f"предупреждение: секция web некорректна: {mask_text(str(exc))}"
     if not web_cfg.enabled:
         return True, "выключен (web.enabled: false)"
     summary = f"включён: провайдер {web_cfg.provider}"

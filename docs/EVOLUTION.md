@@ -100,7 +100,7 @@ SSRF + pinned IP, кэш/K/scope), набор `documents` (`document_create`,
 HTML/PDF/DOCX через extra `docs`, шаблоны `report|spec|guide`, CLI
 `docs build|templates`), проводка секций `web`/`documents` в `Config` и
 тулсетах, чеки `doctor` `веб`/`документы`, `ConfigError` из
-`build_turn_tools`; 3581 passed, 3 skipped.
+`build_turn_tools`; 3595 passed, 3 skipped.
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
 

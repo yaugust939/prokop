@@ -19,6 +19,7 @@ from prokop.cli import commands, docs_cmd, tasks_cmd
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context, Result
 from prokop.cli.stdio import configure_stdio
 from prokop.config import ConfigError
+from prokop.security.redact import mask_text
 
 #: Код возврата при успехе.
 EXIT_OK = 0
@@ -959,7 +960,7 @@ def main(
     except ConfigError as exc:
         # Кривая форма секции конфигурации — ошибка пользователя (код 1), а не
         # сбой исполнения: профиль надо исправить, а не «дожать» умолчаниями.
-        print(f"ошибка конфигурации: {exc}", file=ctx.stderr)
+        print(f"ошибка конфигурации: {mask_text(str(exc))}", file=ctx.stderr)
         return EXIT_USAGE
     except KeyboardInterrupt:
         print("прервано", file=ctx.stderr)

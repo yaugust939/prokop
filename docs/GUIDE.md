@@ -1360,7 +1360,7 @@ web:
 | Инструмент | Аргументы | Ответ |
 |---|---|---|
 | `web_search` | `query` (1..500, обяз.), `limit` 1..10 (по умолчанию 5) | JSON-массив `[{title, url, snippet, published_at}]` или `{"error": "..."}` |
-| `web_fetch` | `url` (обяз.), `max_chars` 1..20000 (по умолчанию 4000) | `{"title", "text", "url", "truncated"}` или `{"error": "..."}` |
+| `web_fetch` | `url` (обяз.), `max_chars` 200..20000 (по умолчанию 4000) | `{"title", "text", "url", "truncated"}` или `{"error": "..."}` |
 
 Эффективные лимиты — `min(limit, max_results)` и `min(max_chars,
 max_fetch_chars)`; исключения наружу не выходят. Включение: `web.enabled:
@@ -1553,7 +1553,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 3581 passed, 3 skipped
+python -m pytest tests -q        # 3595 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

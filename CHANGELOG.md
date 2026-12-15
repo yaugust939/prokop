@@ -148,17 +148,38 @@
   сохраняется, набор `web` не попадает в схемы даже при `toolsets.enabled:
   [all]`. `documents` включается только через `toolsets.enabled`/`all`.
 
+### Исправлено по ревью G4
+
+- **NUL-байт в `out_path`** (`documents/build.py`): отклоняется с
+  `DocumentError` («путь вывода содержит недопустимый символ NUL»), `ValueError`
+  от `Path`/`replace_file` заворачивается в `DocumentError`; CLI `docs build`
+  возвращает код 1, `document_create` — `{"error": ...}` без «внутренней
+  ошибки».
+- **BOM в Markdown**: ведущий `\ufeff` снимается в `parse_markdown`
+  (покрывает `build_document`, CLI и `document_create`), CLI читает вход как
+  `utf-8-sig`; первый заголовок нумеруется и попадает в HTML без BOM.
+- **Секреты в ошибках конфигурации**: `web.api_key_env` не выводит значение в
+  `ConfigError` (только шаблон имени), прочие поля маскируются `mask_text`;
+  `doctor` (`_web_check`) и `main` маскируют текст `ConfigError`.
+- **Лимит ответа поиска**: `search_http` читает ответ потоково с потолком
+  `min(web.max_fetch_bytes, 2 000 000)`; превышение — ошибка «ответ провайдера
+  превышает лимит N байт» без тела.
+- **Общий дедлайн `fetch_http`**: `asyncio.wait_for` по `timeout_s` на весь
+  вызов (все редиректы и чтение потока); медленный стрим обрывается с
+  «таймаут чтения (Xs)».
+
 ### Тесты
 
-- Полный прогон: **3581 passed, 3 skipped, 0 failed** (собрано 3584) на
-  Windows; было 3532 passed, 3 skipped до 0.16.0 (+49 тестов). Новые наборы:
-  `test_documents_parser.py`, `test_documents_html.py`, `test_web_config.py`,
-  `test_web_safety.py`, `test_web_search.py`, `test_web_fetch.py`,
-  `test_documents_pdf.py`, `test_documents_docx.py`, `test_documents_build.py`,
-  `test_web_tools.py`, `test_web_turn_scope.py`, `test_documents_tool.py`,
-  `test_docs_cmd.py`, `test_toolsets_web_documents.py`,
-  `test_web_documents_config.py`, `test_cli_doctor_web_docs.py`,
-  `test_web_fetch_pinned.py`.
+- Полный прогон: **3595 passed, 3 skipped, 0 failed** (собрано 3598) на
+  Windows; в 0.15.0 было 3188 passed, 3 skipped (+407 тестов к 0.16.0).
+  Новые наборы: `test_documents_parser.py`, `test_documents_html.py`,
+  `test_web_config.py`, `test_web_safety.py`, `test_web_search.py`,
+  `test_web_fetch.py`, `test_documents_pdf.py`, `test_documents_docx.py`,
+  `test_documents_build.py`, `test_web_tools.py`, `test_web_turn_scope.py`,
+  `test_documents_tool.py`, `test_docs_cmd.py`,
+  `test_toolsets_web_documents.py`, `test_web_documents_config.py`,
+  `test_cli_doctor_web_docs.py`, `test_web_fetch_pinned.py`,
+  `test_web_documents_review_fixes.py`.
 - `bench/tests`: **105 passed**; гейт `python -m bench gate --agent
   fake,prokop --compare-baseline` — **PASS** (шаблон профиля
   `toolsets.enabled: [core, coding]` новых инструментов не получает).

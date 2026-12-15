@@ -92,7 +92,7 @@ def docs_build(
     if source.is_dir():
         raise CliError(f"указан каталог вместо файла: {input_path}", EXIT_USAGE)
     try:
-        markdown = source.read_text(encoding="utf-8")
+        markdown = source.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise CliError(f"не удалось прочитать {input_path}: {exc}", EXIT_USAGE)
     title_text = (title or "").strip() or source.stem

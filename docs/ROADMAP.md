@@ -115,7 +115,7 @@
 > `document_create`, CLI `docs build|templates`, `documents.font_path`);
 > проводка секций `web`/`documents` в `Config` и тулсетах (`subagents`
 > последним, `ConfigError` из `build_turn_tools`), чеки `doctor` `веб`/
-> `документы`, шаблон навыка `docs/skills/documents/SKILL.md`; 3581 passed,
+> `документы`, шаблон навыка `docs/skills/documents/SKILL.md`; 3595 passed,
 > 3 skipped. Вне 0.16.0: Playwright/JS-рендер, авторизация/капча/соцсети,
 > история поиска на диск, платные API по умолчанию, диаграммы/ЭЦП/совместное
 > редактирование, DOCX→PDF/LibreOffice, WeasyPrint/Jinja2/trafilatura/bs4/

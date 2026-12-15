@@ -127,6 +127,8 @@ def parse_markdown(text: str) -> Document:
     """
     if not isinstance(text, str):
         raise DocumentError("ожидается строка Markdown")
+    # Ведущий BOM (UTF-8/UTF-16) не должен ломать первый заголовок/абзац.
+    text = text.lstrip("\ufeff")
     lines = text.splitlines()
     blocks: list = []
     i = 0

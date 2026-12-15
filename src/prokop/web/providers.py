@@ -27,10 +27,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import os
 import re
+import time
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
@@ -63,6 +65,10 @@ SERPAPI_URL = "https://serpapi.com/search.json"
 
 #: Максимум ручных редиректов при чтении страницы.
 MAX_REDIRECTS = 3
+
+#: Потолок размера ответа поиска (байты); дополнительно ограничен
+#: ``web.max_fetch_bytes``.
+MAX_SEARCH_RESPONSE_BYTES = 2_000_000
 
 #: Статусы, считающиеся редиректом.
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -396,40 +402,32 @@ async def search_http(
             timeout=cfg.timeout_s, follow_redirects=False, trust_env=False
         )
     assert client is not None
+    max_bytes = min(int(cfg.max_fetch_bytes), MAX_SEARCH_RESPONSE_BYTES)
     try:
-        try:
-            response = await client.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=cfg.timeout_s,
-                follow_redirects=False,
-            )
-        except httpx.TimeoutException:
-            raise WebError(_safe(f"таймаут поиска ({cfg.timeout_s:g}с)", secrets))
-        except (httpx.HTTPError, httpx.InvalidURL):
-            raise WebError(_safe("поиск: сетевая ошибка", secrets))
+        content, content_type = await _search_get(
+            client,
+            url,
+            params=params,
+            headers=headers,
+            timeout_s=cfg.timeout_s,
+            max_bytes=max_bytes,
+            secrets=secrets,
+        )
     finally:
         if own_client:
             await client.aclose()
 
-    status = response.status_code
-    if not (200 <= status < 300):
-        host = urlsplit(url).hostname or ""
-        raise WebError(_safe(f"HTTP {status} для {host}", secrets))
-
-    content_type = response.headers.get("content-type")
     try:
         if provider == "ddg":
-            results = parse_ddg(decode_bytes(response.content, content_type))
+            results = parse_ddg(decode_bytes(content, content_type))
         elif provider == "mojeek":
-            results = parse_mojeek(decode_bytes(response.content, content_type))
+            results = parse_mojeek(decode_bytes(content, content_type))
         elif provider == "searxng":
-            results = parse_searxng(response.content)
+            results = parse_searxng(content)
         elif provider == "brave":
-            results = parse_brave(response.content)
+            results = parse_brave(content)
         else:
-            results = parse_serpapi(response.content)
+            results = parse_serpapi(content)
     except WebError as exc:
         raise WebError(_safe(str(exc), secrets))
     except Exception:
@@ -438,6 +436,49 @@ async def search_http(
     if not results:
         raise WebError(_safe("поиск: пустой результат", secrets))
     return results[:effective_limit]
+
+
+async def _search_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: Mapping[str, Any],
+    headers: Mapping[str, str],
+    timeout_s: float,
+    max_bytes: int,
+    secrets: Iterable[str],
+) -> tuple[bytes, str | None]:
+    """GET поиска с потоковым лимитом ответа; ошибки без тела/ключа/запроса."""
+    try:
+        async with client.stream(
+            "GET",
+            url,
+            params=dict(params),
+            headers=dict(headers),
+            timeout=timeout_s,
+            follow_redirects=False,
+        ) as response:
+            status = response.status_code
+            if not (200 <= status < 300):
+                host = urlsplit(url).hostname or ""
+                raise WebError(_safe(f"HTTP {status} для {host}", secrets))
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
+                buffer.extend(chunk)
+                if len(buffer) > max_bytes:
+                    raise WebError(
+                        _safe(
+                            f"поиск: ответ провайдера превышает лимит {max_bytes} байт",
+                            secrets,
+                        )
+                    )
+            return bytes(buffer), response.headers.get("content-type")
+    except httpx.TimeoutException:
+        raise WebError(_safe(f"таймаут поиска ({timeout_s:g}с)", secrets))
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise WebError(_safe("поиск: сетевая ошибка", secrets))
 
 
 def _media_type(content_type: str | None) -> str:
@@ -521,6 +562,76 @@ def _build_pinned_url(parsed: Any, pinned_ip: str) -> str:
     return urlunsplit((parsed.scheme, netloc, path, parsed.query, ""))
 
 
+async def _fetch_hop(
+    client: httpx.AsyncClient,
+    request_url: str,
+    *,
+    headers: Mapping[str, str],
+    extensions: dict[str, Any] | None,
+    host: str,
+    logical_url: str,
+    timeout_s: float,
+    max_bytes: int,
+    char_limit: int,
+) -> tuple[str, Any]:
+    """Один хоп чтения: ``("redirect", location)`` или ``("ok", payload)``."""
+    async with client.stream(
+        "GET",
+        request_url,
+        headers=dict(headers),
+        timeout=timeout_s,
+        follow_redirects=False,
+        extensions=extensions,
+    ) as response:
+        status = response.status_code
+        if status in _REDIRECT_STATUSES:
+            location = response.headers.get("location")
+            if not location:
+                raise WebError(_safe(f"редирект без заголовка Location для {host}"))
+            return "redirect", location.strip()
+        if status >= 300:
+            raise WebError(_safe(f"HTTP {status} для {host}"))
+        content_type = response.headers.get("content-type")
+        media_type = _media_type(content_type)
+        if media_type not in ALLOWED_CONTENT_TYPES:
+            shown = media_type or "не указан"
+            raise WebError(
+                _safe(
+                    "fetch: неподдерживаемый тип содержимого "
+                    f"{shown} (разрешены HTML и текст)"
+                )
+            )
+        buffer = bytearray()
+        truncated_bytes = False
+        async for chunk in response.aiter_bytes():
+            if not chunk:
+                continue
+            buffer.extend(chunk)
+            if len(buffer) > max_bytes:
+                del buffer[max_bytes:]
+                truncated_bytes = True
+                break
+        raw = decode_bytes(bytes(buffer), content_type)
+        if media_type == "text/plain":
+            text = normalize_text(raw)
+            title = ""
+            truncated = truncated_bytes
+            if len(text) > char_limit:
+                text = text[:char_limit]
+                truncated = True
+        else:
+            extracted = extract_text(raw, max_chars=char_limit)
+            text = extracted.text
+            title = extracted.title
+            truncated = truncated_bytes or extracted.truncated
+        return "ok", {
+            "url": logical_url,
+            "title": title,
+            "text": text,
+            "truncated": truncated,
+        }
+
+
 async def fetch_http(
     url: str,
     *,
@@ -531,12 +642,17 @@ async def fetch_http(
 ) -> dict[str, Any]:
     """Безопасно прочитать страницу: SSRF-проверки, редиректы, очистка HTML.
 
+    Общий дедлайн ``timeout_s`` действует на весь вызов (все хопы и чтение
+    потока) через ``asyncio.wait_for``; таймаут — «таймаут чтения (Xs)».
+
     Возвращает ``{"url", "title", "text", "truncated"}``. Ошибки —
     :class:`WebError`/``WebBlockedError`` (без текста страницы и секретов).
     """
     cfg = config or WebConfig()
     char_limit = _fetch_max_chars(max_chars, cfg)
     current = validate_url(url)
+    deadline = time.monotonic() + float(cfg.timeout_s)
+    timeout_message = _safe(f"таймаут чтения ({cfg.timeout_s:g}с)")
 
     own_client = client is None
     if own_client:
@@ -553,7 +669,6 @@ async def fetch_http(
                 current, resolver
             )
             current = checked_url
-            redirect_target: str | None = None
             headers = _fetch_headers()
             request_url = current
             extensions: dict[str, Any] | None = None
@@ -564,78 +679,37 @@ async def fetch_http(
                 headers["Host"] = host_header
                 if parsed.scheme.lower() == "https":
                     extensions = {"sni_hostname": host}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WebError(timeout_message)
             try:
-                async with client.stream(
-                    "GET",
-                    request_url,
-                    headers=headers,
-                    timeout=cfg.timeout_s,
-                    follow_redirects=False,
-                    extensions=extensions,
-                ) as response:
-                    status = response.status_code
-                    if status in _REDIRECT_STATUSES:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise WebError(
-                                _safe(f"редирект без заголовка Location для {host}")
-                            )
-                        redirects += 1
-                        if redirects > MAX_REDIRECTS:
-                            raise WebError(
-                                _safe(f"слишком много редиректов (>{MAX_REDIRECTS})")
-                            )
-                        redirect_target = urljoin(current, location.strip())
-                    elif status >= 300:
-                        raise WebError(_safe(f"HTTP {status} для {host}"))
-                    else:
-                        content_type = response.headers.get("content-type")
-                        media_type = _media_type(content_type)
-                        if media_type not in ALLOWED_CONTENT_TYPES:
-                            shown = media_type or "не указан"
-                            raise WebError(
-                                _safe(
-                                    "fetch: неподдерживаемый тип содержимого "
-                                    f"{shown} (разрешены HTML и текст)"
-                                )
-                            )
-                        buffer = bytearray()
-                        truncated_bytes = False
-                        async for chunk in response.aiter_bytes():
-                            if not chunk:
-                                continue
-                            buffer.extend(chunk)
-                            if len(buffer) > cfg.max_fetch_bytes:
-                                del buffer[cfg.max_fetch_bytes :]
-                                truncated_bytes = True
-                                break
-                        raw = decode_bytes(bytes(buffer), content_type)
-                        if media_type == "text/plain":
-                            text = normalize_text(raw)
-                            title = ""
-                            truncated = truncated_bytes
-                            if len(text) > char_limit:
-                                text = text[:char_limit]
-                                truncated = True
-                        else:
-                            extracted = extract_text(raw, max_chars=char_limit)
-                            text = extracted.text
-                            title = extracted.title
-                            truncated = truncated_bytes or extracted.truncated
-                        return {
-                            "url": current,
-                            "title": title,
-                            "text": text,
-                            "truncated": truncated,
-                        }
-            except httpx.TimeoutException:
-                raise WebError(_safe(f"таймаут чтения ({cfg.timeout_s:g}с)"))
+                kind, payload = await asyncio.wait_for(
+                    _fetch_hop(
+                        client,
+                        request_url,
+                        headers=headers,
+                        extensions=extensions,
+                        host=host,
+                        logical_url=current,
+                        timeout_s=cfg.timeout_s,
+                        max_bytes=int(cfg.max_fetch_bytes),
+                        char_limit=char_limit,
+                    ),
+                    timeout=remaining,
+                )
+            except (asyncio.TimeoutError, httpx.TimeoutException):
+                raise WebError(timeout_message)
             except (httpx.HTTPError, httpx.InvalidURL):
                 raise WebError(_safe("fetch: сетевая ошибка"))
-            if redirect_target is not None:
-                current = validate_url(redirect_target)
+            if kind == "redirect":
+                redirects += 1
+                if redirects > MAX_REDIRECTS:
+                    raise WebError(
+                        _safe(f"слишком много редиректов (>{MAX_REDIRECTS})")
+                    )
+                current = validate_url(urljoin(current, str(payload)))
                 continue
-            raise WebError(_safe(f"fetch: не удалось получить ответ для {host}"))
+            return payload
     finally:
         if own_client:
             await client.aclose()

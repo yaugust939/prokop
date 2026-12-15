@@ -83,7 +83,10 @@ PDF — ReportLab, DOCX — python-docx; оба только в
   hostname (совместимость тестов), проверка та же.
 - Whitelist content-type: `text/html`, `text/xhtml`,
   `application/xhtml+xml`, `text/plain`; иначе `WebError` с типом (например
-  `application/pdf`) без тела ответа. Потоковое чтение до `max_fetch_bytes`
+  `application/pdf`) без тела ответа. Общий дедлайн `timeout_s` действует на
+  весь вызов `fetch_http` (все хопы и чтение потока) через `asyncio.wait_for`;
+  ответ поиска читается потоково с потолком `min(max_fetch_bytes, 2 000 000)`
+  (превышение — ошибка без тела). Потоковое чтение до `max_fetch_bytes`
   с обрывом и `truncated`, декодирование header → meta-sniff → utf-8
   (`errors="replace"`), очистка HTML (удаление script/style/nav/header/
   footer/aside/form/svg/template/iframe), обрезка до `max_fetch_chars`.

@@ -34,6 +34,7 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from prokop.config import ConfigError
+from prokop.security.redact import mask_text
 
 #: Допустимые провайдеры поиска.
 PROVIDERS = ("ddg", "searxng", "mojeek", "brave", "serpapi")
@@ -83,31 +84,40 @@ class WebConfig:
     cache_max_entries: int = 128
 
 
+def _shown(value: Any) -> str:
+    """Безопасное представление значения в тексте ошибки (секреты маскируются)."""
+    return mask_text(repr(value))
+
+
 def _as_bool(value: Any, *, name: str, default: bool = False) -> bool:
     if value is None:
         return default
     if isinstance(value, bool):
         return value
-    raise ConfigError(f"web.{name}: ожидается логическое значение, получено {value!r}")
+    raise ConfigError(
+        f"web.{name}: ожидается логическое значение, получено {_shown(value)}"
+    )
 
 
 def _as_int(value: Any, *, name: str, default: int, minimum: int, maximum: int) -> int:
     if value is None:
         return default
     if isinstance(value, bool):
-        raise ConfigError(f"web.{name}: ожидается целое число, получено {value!r}")
+        raise ConfigError(f"web.{name}: ожидается целое число, получено {_shown(value)}")
     if isinstance(value, float):
         if not math.isfinite(value) or not value.is_integer():
-            raise ConfigError(f"web.{name}: ожидается целое число, получено {value!r}")
+            raise ConfigError(
+                f"web.{name}: ожидается целое число, получено {_shown(value)}"
+            )
         number = int(value)
     elif isinstance(value, int):
         number = value
     else:
-        raise ConfigError(f"web.{name}: ожидается целое число, получено {value!r}")
+        raise ConfigError(f"web.{name}: ожидается целое число, получено {_shown(value)}")
     if number < minimum or number > maximum:
         raise ConfigError(
             f"web.{name}: значение должно быть в диапазоне {minimum}..{maximum}, "
-            f"получено {value!r}"
+            f"получено {_shown(value)}"
         )
     return number
 
@@ -118,14 +128,16 @@ def _as_float(
     if value is None:
         return default
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigError(f"web.{name}: ожидается число, получено {value!r}")
+        raise ConfigError(f"web.{name}: ожидается число, получено {_shown(value)}")
     number = float(value)
     if not math.isfinite(number):
-        raise ConfigError(f"web.{name}: ожидается конечное число, получено {value!r}")
+        raise ConfigError(
+            f"web.{name}: ожидается конечное число, получено {_shown(value)}"
+        )
     if number < minimum or number > maximum:
         raise ConfigError(
             f"web.{name}: значение должно быть в диапазоне {minimum:g}..{maximum:g}, "
-            f"получено {value!r}"
+            f"получено {_shown(value)}"
         )
     return number
 
@@ -134,11 +146,11 @@ def _as_provider(value: Any) -> str:
     if value is None:
         return DEFAULT_PROVIDER
     if not isinstance(value, str):
-        raise ConfigError(f"web.provider: ожидается строка, получено {value!r}")
+        raise ConfigError(f"web.provider: ожидается строка, получено {_shown(value)}")
     provider = value.strip().lower()
     if provider not in PROVIDERS:
         raise ConfigError(
-            f"web.provider: неизвестный провайдер {value!r} "
+            f"web.provider: неизвестный провайдер {_shown(value)} "
             f"(доступны: {'|'.join(PROVIDERS)})"
         )
     return provider
@@ -148,23 +160,29 @@ def _as_base_url(value: Any) -> Optional[str]:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"web.base_url: ожидается http/https URL, получено {value!r}")
+        raise ConfigError(
+            f"web.base_url: ожидается http/https URL, получено {_shown(value)}"
+        )
     text = value.strip()
     try:
         parsed = urlsplit(text)
     except ValueError:
-        raise ConfigError(f"web.base_url: не удалось разобрать URL {value!r}")
+        raise ConfigError(
+            f"web.base_url: не удалось разобрать URL {_shown(value)}"
+        )
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
-        raise ConfigError(f"web.base_url: разрешены только http/https, получено {value!r}")
+        raise ConfigError(
+            f"web.base_url: разрешены только http/https, получено {_shown(value)}"
+        )
     if not parsed.hostname:
-        raise ConfigError(f"web.base_url: пустой хост в URL {value!r}")
+        raise ConfigError(f"web.base_url: пустой хост в URL {_shown(value)}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ConfigError("web.base_url: учётные данные в адресе запрещены")
     try:
         port = parsed.port
     except ValueError:
-        raise ConfigError(f"web.base_url: недопустимый порт в URL {value!r}")
+        raise ConfigError(f"web.base_url: недопустимый порт в URL {_shown(value)}")
     if port is not None and not (1 <= port <= 65535):
         raise ConfigError(f"web.base_url: порт вне диапазона 1..65535, получено {port}")
     return text
@@ -174,12 +192,15 @@ def _as_api_key_env(value: Any) -> Optional[str]:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ConfigError(f"web.api_key_env: ожидается имя переменной окружения, получено {value!r}")
+        raise ConfigError(
+            "web.api_key_env: ожидается имя переменной окружения (строка), получено "
+            f"{type(value).__name__}"
+        )
     name = value.strip()
     if not _API_KEY_ENV_RE.match(name):
         raise ConfigError(
             "web.api_key_env: имя переменной окружения должно соответствовать шаблону "
-            f"[A-Z_][A-Z0-9_]*, получено {value!r}"
+            "[A-Z_][A-Z0-9_]*"
         )
     return name
 
