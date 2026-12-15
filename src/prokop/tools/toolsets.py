@@ -29,6 +29,8 @@ TOOL_REGISTRARS = (
     ("prokop.checkpoints.tool", "register_tools"),
     ("prokop.skills.tools", "register_tools"),
     ("prokop.tools.command", "register_tools"),
+    ("prokop.web.tools", "register_tools"),
+    ("prokop.documents.tool", "register_tools"),
     ("prokop.subagents.tool", "register_tools"),
 )
 
@@ -94,6 +96,21 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         name="checkpoints",
         description="Снимки состояния и откат.",
         tools=["checkpoint"],
+    ),
+    #: Веб-поиск и чтение страниц. Набор подчиняется авторитетному флагу
+    #: ``web.enabled``: при выключенном вебе принудительно вычитается из
+    #: схем, при включённом — добавляется в конец тулбелта перед ``subagents``.
+    "web": Toolset(
+        name="web",
+        description="Веб-поиск и чтение страниц (web_search, web_fetch).",
+        tools=["web_search", "web_fetch"],
+    ),
+    #: Документы HTML/PDF/DOCX: обычный набор, включается через
+    #: ``toolsets.enabled`` (или псевдоним ``all``/``*``).
+    "documents": Toolset(
+        name="documents",
+        description="Сборка документов HTML/PDF/DOCX из Markdown (document_create).",
+        tools=["document_create"],
     ),
     #: Делегирование подзадач субагентам. Набор включается только при
     #: ``subagents.enabled: true``; capability нужна обвязке доступа, чтобы
@@ -285,9 +302,27 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
             "Ошибка конфигурации: наборы %r не найдены; используется core", requested
         )
         enabled = list(DEFAULT_ENABLED)
+    # Секция ``web`` разбирается строго: ConfigError пробрасывается, чтобы
+    # ошибка конфигурации не превращалась в тихий пустой тулбелт.
+    from prokop.web.config import web_config_from_dict
+
+    web_config = web_config_from_dict(getattr(config, "web", None))
+
     subagents = getattr(config, "subagents", None)
     subagents_enabled = bool(getattr(subagents, "enabled", False))
     disabled = _as_names(config.toolsets.disabled)
+    # Флаг web.enabled авторитетен (как subagents.enabled): включён — набор
+    # ``web`` добавляется в конец включённых (если не выключен явно), перед
+    # ``subagents``; выключен — принудительно вычитается даже из ``all``/``*``.
+    if web_config.enabled:
+        if (
+            "web" not in disabled
+            and "web" not in enabled
+            and not any(alias in enabled for alias in ALL_ALIASES)
+        ):
+            enabled = [*enabled, "web"]
+    elif "web" not in disabled:
+        disabled = [*disabled, "web"]
     if subagents_enabled:
         # Делегирование включается флагом и добавляется последним набором:
         # схема ``delegate`` стабильно последняя.

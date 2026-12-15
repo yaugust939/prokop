@@ -197,6 +197,42 @@ def _parse_tasks(data: Any) -> dict[str, Any]:
     return dict(data)
 
 
+def _parse_web(data: Any) -> dict[str, Any]:
+    """Разобрать секцию веб-контура (``web``).
+
+    Отсутствие секции — веб выключен (пустой словарь): сеть включается
+    человеком явно (``web.enabled: true``). Любая другая форма, кроме
+    словаря, — ошибка конфигурации: скаляр молча оставил бы веб выключенным
+    или, наоборот, включил его. Строгий разбор ключей, провайдеров и
+    диапазонов — в :mod:`prokop.web.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция web должна быть словарём, получено "
+            f"{type(data).__name__}: задайте web: {{enabled: false, provider: ddg}}"
+        )
+    return dict(data)
+
+
+def _parse_documents(data: Any) -> dict[str, Any]:
+    """Разобрать секцию документов (``documents``).
+
+    Отсутствие секции — значения по умолчанию (пустой словарь: шрифт
+    ищется автопоиском). Любая другая форма, кроме словаря, — ошибка
+    конфигурации. Поле ``font_path`` задаёт TTF-шрифт с кириллицей для PDF.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция documents должна быть словарём, получено "
+            f"{type(data).__name__}: задайте documents: {{font_path: null}}"
+        )
+    return dict(data)
+
+
 def _parse_hooks(data: Any) -> dict[str, Any]:
     """Разобрать секцию hooks (``hooks``).
 
@@ -465,6 +501,13 @@ class Config:
     #: Секция Task Engine (``tasks``): очередь задач, opt-in. Хранится сырым
     #: словарём из YAML; строгий разбор — в :mod:`prokop.tasks.config`.
     tasks: dict[str, Any] = field(default_factory=dict)
+    #: Секция веб-контура (``web``): провайдер поиска, SSRF-лимиты, кэш, K.
+    #: Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.web.config` (по умолчанию веб выключен).
+    web: dict[str, Any] = field(default_factory=dict)
+    #: Секция документов (``documents``): ``font_path`` для PDF. Хранится
+    #: сырым словарём из YAML; автопоиск шрифта — :mod:`prokop.documents.fonts`.
+    documents: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -502,6 +545,8 @@ class Config:
         trace = _parse_trace(data.get("trace"))
         hooks = _parse_hooks(data.get("hooks"))
         tasks = _parse_tasks(data.get("tasks"))
+        web = _parse_web(data.get("web"))
+        documents = _parse_documents(data.get("documents"))
         return cls(
             model=model,
             memory=memory,
@@ -524,6 +569,8 @@ class Config:
             trace=trace,
             hooks=hooks,
             tasks=tasks,
+            web=web,
+            documents=documents,
         )
 
 

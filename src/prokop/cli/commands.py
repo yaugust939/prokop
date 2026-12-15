@@ -683,6 +683,8 @@ def _turn_request(config: Config, text: str) -> TaskRequest:
     try:
         _, schemas = build_turn_tools(config)
         has_tools = bool(schemas)
+    except ConfigError:
+        raise
     except Exception as exc:  # noqa: BLE001 — классификация не отменяет ход
         log.warning("Инструменты хода не собраны для классификации: %s", exc)
     return TaskRequest(text=text, has_tools=has_tools)
@@ -849,9 +851,16 @@ def build_turn_memory(ctx: Context, config: Config) -> Optional[MemoryManager]:
 
 
 def build_turn_tools(config: Config) -> tuple[Optional[ToolRegistry], list[dict[str, Any]]]:
-    """Реестр и схемы инструментов хода; сбой сборки — предупреждение и пусто."""
+    """Реестр и схемы инструментов хода; сбой сборки — предупреждение и пусто.
+
+    Ошибка конфигурации (:class:`ConfigError`) MUST пробрасываться: кривая
+    секция (например ``web``) — ошибка пользователя (код CLI 1), а не тихий
+    пустой тулбелт.
+    """
     try:
         return build_toolbelt(config)
+    except ConfigError:
+        raise
     except Exception as exc:  # noqa: BLE001 — инструменты не должны отменять ход
         log.warning("Инструменты не собраны; ход без инструментов: %s", exc)
         return None, []
@@ -1891,6 +1900,8 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
     add("ssh", *_ssh_check(ctx, config))
     add("voice", *_voice_check(ctx, config))
     add("задачи", *_tasks_check(ctx, config))
+    add("веб", *_web_check(ctx, config))
+    add("документы", *_documents_check(ctx, config))
 
     for binary, hint in (("opencode", "оркестратор"), ("cua-driver", "GUI-автоматизация")):
         path_bin = _which(ctx, binary)
@@ -1905,6 +1916,107 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
         text="\n".join(text_lines),
         code=EXIT_USAGE if (missing_key_vars or unknown_chain) else 0,
     )
+
+
+def _web_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``веб`` для ``doctor``: без сети и без чтения ключей.
+
+    Выключенный веб — ``OK``; включённый валидируется строгим разбором
+    секции ``web``. Для ``brave``/``serpapi`` проверяется наличие переменной
+    окружения ключа (имя из ``api_key_env``) в окружении команды.
+    """
+    try:
+        from prokop.web.config import web_config_from_dict
+
+        web_cfg = web_config_from_dict(getattr(config, "web", None))
+    except ConfigError as exc:
+        return False, f"предупреждение: секция web некорректна: {exc}"
+    if not web_cfg.enabled:
+        return True, "выключен (web.enabled: false)"
+    summary = f"включён: провайдер {web_cfg.provider}"
+    if web_cfg.base_url:
+        summary += f" ({web_cfg.base_url})"
+    summary += (
+        f"; лимиты: timeout {web_cfg.timeout_s:g}с, результатов {web_cfg.max_results}, "
+        f"чтение {web_cfg.max_fetch_chars} симв. / {web_cfg.max_fetch_bytes} Б, "
+        f"вызовов на ход {web_cfg.max_calls_per_turn}, "
+        f"кэш {web_cfg.cache_ttl_s}с / {web_cfg.cache_max_entries}"
+    )
+    problems: list[str] = []
+    if web_cfg.provider in ("brave", "serpapi"):
+        env_name = web_cfg.api_key_env or ""
+        if not env_name or not ctx.env.get(env_name):
+            problems.append(
+                f"предупреждение: провайдер {web_cfg.provider} требует переменную "
+                f"окружения {env_name or 'api_key_env'} (не задана)"
+            )
+    if problems:
+        return False, "; ".join(problems) + f"; {summary}"
+    return True, summary
+
+
+def _find_spec_available(name: str) -> bool:
+    """Есть ли модуль (``find_spec`` без импорта; битый/заблокированный — нет)."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:  # noqa: BLE001 — заблокированный импорт не роняет doctor
+        return False
+
+
+def _documents_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``документы`` для ``doctor``: extra ``docs``, шрифт, шаблоны.
+
+    Библиотеки проверяются через ``importlib.util.find_spec`` (без импорта и
+    без сети). Отсутствие reportlab/python-docx или TTF-шрифта с кириллицей —
+    предупреждение с подсказкой (``prokop[docs]`` / ``documents.font_path``).
+    """
+    del ctx  # профиль уже разобран в config; сеть не используется
+    missing_libs: list[str] = []
+    if not _find_spec_available("reportlab"):
+        missing_libs.append("reportlab")
+    if not _find_spec_available("docx"):
+        missing_libs.append("python-docx")
+    problems: list[str] = []
+    if missing_libs:
+        problems.append(
+            "предупреждение: не найдены библиотеки "
+            + ", ".join(missing_libs)
+            + " — установите extra docs: pip install 'prokop[docs]'"
+        )
+    template_names = ["report", "spec", "guide"]
+    try:
+        from prokop.documents.templates import TEMPLATES
+
+        template_names = list(TEMPLATES)
+    except Exception:  # noqa: BLE001 — реестр шаблонов не должен ронять doctor
+        pass
+    font_detail = "шрифт не найден"
+    section = getattr(config, "documents", None)
+    font_path: Optional[str] = None
+    if isinstance(section, dict):
+        raw_font = section.get("font_path")
+        if isinstance(raw_font, str) and raw_font.strip():
+            font_path = raw_font.strip()
+    try:
+        from prokop.documents.fonts import find_font
+
+        font = find_font(font_path)
+        font_detail = f"шрифт: {font.regular}"
+        if font.bold is not None:
+            font_detail += f" (+{font.bold.name})"
+    except Exception as exc:  # noqa: BLE001 — DocumentError/сбой поиска шрифта
+        problems.append(
+            "предупреждение: не найден TTF-шрифт с кириллицей "
+            f"({mask_text(str(exc))}); задайте documents.font_path"
+        )
+    detail = (
+        f"шаблоны: {', '.join(template_names)}; "
+        f"библиотеки: {'reportlab, python-docx' if not missing_libs else 'нет'}; "
+        f"{font_detail}"
+    )
+    if problems:
+        return False, "; ".join(problems) + f"; {detail}"
+    return True, detail
 
 
 def _which(ctx: Context, name: str) -> Optional[str]:

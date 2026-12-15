@@ -27,12 +27,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Mapping
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -462,6 +463,64 @@ def _fetch_max_chars(max_chars: Any, config: WebConfig) -> int:
     return min(max_chars, int(config.max_fetch_chars))
 
 
+def _is_mock_transport(client: httpx.AsyncClient) -> bool:
+    """Тестовый ``httpx.MockTransport`` (в т.ч. в монтированиях клиента)."""
+    transport = getattr(client, "_transport", None)
+    if isinstance(transport, httpx.MockTransport):
+        return True
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        return any(isinstance(item, httpx.MockTransport) for item in mounts.values())
+    return False
+
+
+def _pin_fetch_target(
+    url: str,
+    resolver: Callable[[str], Iterable[str]],
+) -> tuple[str, Any, str, str, str]:
+    """Проверить URL (SSRF) и закрепить публичный IP — один DNS-резолв на хоп.
+
+    Возвращает ``(checked_url, parsed, host, pinned_ip, host_header)``.
+    Резолвер инкапсулируется в обёртку, поэтому ``check_public_host``
+    вызывает его ровно один раз; все полученные адреса проверяются на
+    публичность, а для подключения закрепляется первый из них.
+    """
+    captured: list[str] = []
+
+    def capture(host: str) -> list[str]:
+        addresses = list(resolver(host))
+        captured.extend(str(address) for address in addresses)
+        return addresses
+
+    checked = check_public_host(url, resolver=capture)
+    parsed = urlsplit(checked)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise WebBlockedError("URL: пустой хост")
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        if not captured:
+            raise WebBlockedError(f"URL: хост {host} не разрешился в IP-адрес")
+        pinned = captured[0].split("%", 1)[0]
+    else:
+        pinned = host.split("%", 1)[0]
+    host_display = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        host_header = f"{host_display}:{parsed.port}"
+    else:
+        host_header = host_display
+    return checked, parsed, host, pinned, host_header
+
+
+def _build_pinned_url(parsed: Any, pinned_ip: str) -> str:
+    """URL для подключения к закреплённому IP (путь/query исходного URL)."""
+    ip_display = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = f"{ip_display}:{parsed.port}" if parsed.port is not None else ip_display
+    path = parsed.path or "/"
+    return urlunsplit((parsed.scheme, netloc, path, parsed.query, ""))
+
+
 async def fetch_http(
     url: str,
     *,
@@ -488,17 +547,31 @@ async def fetch_http(
 
     try:
         redirects = 0
+        mock_transport = _is_mock_transport(client)
         while True:
-            check_public_host(current, resolver=resolver)
-            host = urlsplit(current).hostname or ""
+            checked_url, parsed, host, pinned_ip, host_header = _pin_fetch_target(
+                current, resolver
+            )
+            current = checked_url
             redirect_target: str | None = None
+            headers = _fetch_headers()
+            request_url = current
+            extensions: dict[str, Any] | None = None
+            if not mock_transport:
+                # Pinned IP: соединение идёт на проверенный адрес, Host и SNI
+                # остаются исходного хоста (защита от DNS rebinding / TOCTOU).
+                request_url = _build_pinned_url(parsed, pinned_ip)
+                headers["Host"] = host_header
+                if parsed.scheme.lower() == "https":
+                    extensions = {"sni_hostname": host}
             try:
                 async with client.stream(
                     "GET",
-                    current,
-                    headers=_fetch_headers(),
+                    request_url,
+                    headers=headers,
                     timeout=cfg.timeout_s,
                     follow_redirects=False,
+                    extensions=extensions,
                 ) as response:
                     status = response.status_code
                     if status in _REDIRECT_STATUSES:

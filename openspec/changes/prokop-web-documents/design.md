@@ -75,10 +75,12 @@ PDF — ReportLab, DOCX — python-docx; оба только в
   блокируются без DNS; ошибка/пустой ответ резолвера — блок.
 - `fetch_http`: `follow_redirects=False` (и на своём, и на инъектированном
   клиенте), `trust_env=False` на своём клиенте, ручные редиректы ≤3 с
-  повторным `validate_url` + `check_public_host` на каждом хопе. Требование
-  pinned IP (подключение к проверенному адресу, а не повторный DNS-резолв)
-  фиксируется как цель интеграции (задача 7); текущее ядро проверяет все
-  адреса хопа и блокирует смешанные ответы.
+  повторным `validate_url` + `check_public_host` на каждом хопе. Pinned IP
+  реализован: резолвер вызывается один раз на хоп (обёртка вокруг
+  `check_public_host`), подключение идёт на закреплённый проверенный IP
+  (URL с IP, заголовок `Host` исходного хоста, extension `sni_hostname` для
+  HTTPS); в тестовом `httpx.MockTransport` запрос сохраняет исходный
+  hostname (совместимость тестов), проверка та же.
 - Whitelist content-type: `text/html`, `text/xhtml`,
   `application/xhtml+xml`, `text/plain`; иначе `WebError` с типом (например
   `application/pdf`) без тела ответа. Потоковое чтение до `max_fetch_bytes`
@@ -199,8 +201,9 @@ PDF — ReportLab, DOCX — python-docx; оба только в
 
 ## Risks / Trade-offs
 
-- **DNS rebinding (TOCTOU)**: проверка резолва перед запросом не привязывает
-  соединение к проверенному IP; закрывается pinned-IP подключением в задаче 7.
+- **DNS rebinding (TOCTOU)**: закрыт pinned-IP подключением (URL с проверенным
+  IP, `Host` и `sni_hostname` исходного хоста, один резолв на хоп); тестовый
+  `MockTransport` оставляет hostname в URL запроса для совместимости тестов.
 - **HTML-провайдеры (ddg/mojeek) хрупки к смене разметки**: при пустой
   выдаче — понятная ошибка `поиск не дал результатов`, а не падение;
   предусмотрен `searxng` как заменяемый JSON-провайдер.
