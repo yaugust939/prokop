@@ -11,44 +11,116 @@
 
 ### Добавлено
 
-- **Task Engine — модель, конфигурация и пути (волна 1, TE-01).** Отдельный пакет
-  `prokop.tasks` и каталог `<профиль>/tasks/` (реестр `orchestrator/tasks.json` и
-  его очередь не затрагиваются). `tasks/model.py`: `Task` с полями `task_id, title,
+- **Task Engine (opt-in).** Собственная очередь задач профиля — отдельный пакет
+  `prokop.tasks` и каталог `<профиль>/tasks/`; реестр `orchestrator/tasks.json`, его
+  очередь, `cron`, `graph`, `subagents` и схема `state.db` v2 не затрагиваются.
+  Секция `tasks` строгая и выключена по умолчанию (`enabled: false`; без неё
+  поведение 0.14.0 сохранено, каталог `tasks/` не создаётся).
+- **Модель и переходы.** `tasks/model.py`: `Task` с полями `task_id, title,
   prompt_hash, status, priority, needs, executor, attempts, max_attempts, review,
-  deadline, budget, acceptance, session_id, turn_id, run_id, gate_id, pid,
-  lease_until, started_at, finished_at, created_at, updated_at, result_path, error,
-  tokens_in, tokens_out, cost, api_calls, note`; 9 статусов (`created`, `planned`,
-  `running`, `waiting`, `review`, `completed`, `failed`, `cancelled`, `paused`),
-  терминальные `completed`/`failed`/`cancelled`; жёсткая таблица переходов
-  `TRANSITIONS` с условными правилами (`add` без `needs` → `planned`, с `needs` →
-  `created`; `created → planned` при готовых `needs`; retry `failed → planned` при
-  `attempts < max_attempts`; `recover` зависшей `running` → `failed`); `TaskError`,
-  `validate_task_id` (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, без `..`),
-  `validate_dependencies` (существующие id, без self, без циклов — DAG),
-  `hash_goal = sha256[:16]`, строгая сериализация `to_dict`/`from_dict`. Исполнитель
-  в 0.15.0 — только `turn`.
+  deadline, budget, max_wall_s, acceptance, session_id, turn_id, run_id, gate_id,
+  pid, lease_until, started_at, finished_at, created_at, updated_at, result_path,
+  error, tokens_in, tokens_out, cost, api_calls, note`; 9 статусов (`created`,
+  `planned`, `running`, `waiting`, `review`, `completed`, `failed`, `cancelled`,
+  `paused`), терминальные `completed`/`failed`/`cancelled`; жёсткая таблица
+  переходов `TRANSITIONS` с условными правилами (`add` без `needs` → `planned`, с
+  `needs` → `created`; `created → planned` при готовых `needs`; retry `failed →
+  planned` при `attempts < max_attempts` и готовых `needs`; `recover` зависшей
+  `running` → `failed` без автоповтора); `TaskError`, `validate_task_id`
+  (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, без `..`), `validate_dependencies`
+  (существующие id, без self, без циклов — DAG), `hash_goal = sha256[:16]`, строгая
+  сериализация `to_dict`/`from_dict`. Исполнитель в 0.15.0 — только `turn`.
 - **Секция `tasks` (opt-in).** Строгий разбор `TasksConfig`/`tasks_config_from_dict`:
   `enabled=false`, `max_parallel=1` (1..3), `max_attempts=1` (1..10),
   `max_wall_s=1800` (>0), `review=false`, `max_tasks=1000`, `retention_days=30`,
   `stale_after_s=3600`; не-словарь, неизвестный ключ и значение вне диапазона —
   `ConfigError`. `Config.from_dict({})` не падает, `Config().to_dict()["tasks"] == {}`.
-  Исполнение (`run`/`resume`) требует `tasks.enabled: true`; `add`/`list`/`show`
-  работают всегда.
-- **Пути.** `paths.TASKS_DIR = "tasks"`, `resolve_tasks_path(profile)` =
-  `resolve_home(profile) / "tasks"` (каталог только вычисляется, на диске не
-  создаётся).
-- **OpenSpec change `prokop-task-engine`.** Новые capability `tasks` (модель/статусы/
-  переходы, store/journal, секция `tasks`, движок/runner, CLI, коды `0/1/2/3`,
-  идемпотентность/lease/recover, границы с `orchestrator`/`cron`/`graph`/`subagents`)
-  и дельта `cli` (подкоманды `tasks`).
+  Исполнение (`run`/`run --next`/`resume`) требует `tasks.enabled: true`;
+  `add`/`list`/`show` работают всегда. `paths.TASKS_DIR = "tasks"`,
+  `resolve_tasks_path(profile)` (каталог только вычисляется, на диске не создаётся).
+- **Хранилище и журнал.** `tasks/store.py`: реестр `tasks.json`
+  (`{"version": 1, "seq": N, "tasks": [...]}`, атомарная запись `mkstemp` + `fsync`
+  + `replace_file` под `prokop.lockfile.FileLock` `tasks.lock`); битый реестр
+  (не JSON/версия/структура/задача/цикл) перемещается в карантин
+  `tasks.json.broken-<ts>` (`strict=True` — `TaskStoreError`, `strict=False` — работа
+  с пустым реестром); текст цели — в `prompts/<id>.txt` (в реестре только
+  `prompt_hash` и заголовок), результат — в `results/<id>.txt` (`result_path`);
+  журнал `tasks/journal/<id>.jsonl` (append-only: `seq, ts, type, task_id,
+  from_status, to_status`, маскирование секретов `mask_payload`, best-effort запись);
+  `error`/`note` маскируются и усекаются до 500 знаков; методы `add/get/list/claim/
+  complete/fail/mark_waiting/resume_to_running/accept/reject/pause/resume_paused/
+  cancel/retry/promote_ready/recover_stale/prune`, лимит `max_tasks`, продвижение
+  зависимых `created → planned` в той же транзакции `complete`/`accept`, возврат
+  копий `Task`.
+- **Движок одного хода.** `tasks/engine.py`: `TaskRunOutcome` (`done|failed|paused`),
+  протокол `TaskRunner` (`run(task)`, `resume(task, *, approved=True, note="")`),
+  `TaskEngine` с `RunResult` (`ran`, `reason` `empty|limit|deadline_exceeded`, `task`,
+  `outcome`); `enabled: false` → `TaskError` для `run`/`run_next`/`resume`; перед
+  запуском `recover_stale`, в `run_next` ещё `promote_ready`; лимит `max_parallel`;
+  атомарный `claim` с арендой `now + stale_after_s`; `deadline < now` → `failed`
+  (`error="deadline_exceeded"`) без runner'а; исключения/мусорный исход runner'а
+  изолируются (`failed`, маска, ≤500, `run_next` продолжает со следующей задачи);
+  повторный `run` при живой аренде/`waiting`/`review` → `TaskBusyError`; пауза гейта
+  `waiting` + `resume` (без роста `attempts`); runner получает копию задачи с
+  `budget`/`max_cost`, `max_wall_s` (из задачи или секции), `deadline`, `prompt_path`;
+  токены, стоимость, `api_calls`, `session_id`/`turn_id`/`run_id` пишутся в задачу.
+- **CLI `prokop tasks`.** `tasks_cmd.py` + `cli/main.py` + `cli/commands.py`:
+  `add "<goal>" [--id] [--title] [--priority] [--needs] [--deadline] [--max-attempts]
+  [--max-wall-s] [--max-cost|--budget] [--review] [--acceptance]`; `list [--status]
+  [--limit]`; `show <id>`; `run <id> | --next [--provider] [--model] [--max-wall-s]`;
+  `resume <id> [--deny] [--note] [--provider] [--model] [--max-wall-s]`; `accept <id>
+  [--note]`; `reject <id> [--reason] [--note]`; `pause <id>`; `cancel <id> [--note]`;
+  `retry <id>`; `recover`; `prune [--days]`; везде `--json`. Коды возврата: `0` —
+  успех (в т.ч. `run --next` при пустой очереди/лимите: `{"ran": false, "reason":
+  "empty|limit"}`); `1` — ошибка пользователя/конфигурации (неизвестный id, дубль,
+  плохой id, неизвестная зависимость, цикл, `max_tasks`, недопустимый переход,
+  `run`/`resume` при `enabled: false`, неверные аргументы, битый реестр, `resume` не
+  из `waiting`); `2` — исполнение задачи завершилось ошибкой (задача `failed`, в т.ч.
+  `deadline_exceeded`); `3` — задача ждёт человека (`waiting` с `gate_id`/`turn_id`/
+  `session_id` и `command = prokop tasks resume <id>`, `review` с `command =
+  prokop tasks accept <id>`) или занята живой арендой (`reason="busy"`). JSON:
+  `add` → `{"task", "generated_id"}`; `list` → `{"count", "tasks"}`; `show`/`accept`/
+  `reject`/`pause`/`cancel`/`retry` → `{"task"}`; `recover` → `{"recovered", "count"}`;
+  `prune` → `{"removed", "count"}`; `run`/`resume` → `{"ran", "reason", "status",
+  "task", "outcome"}` (+ поля гейта/команда/`error`). Без `--title` заголовок —
+  `Задача <id>`; сырой `goal` в `tasks.json`/`list`/`show` не попадает. Штатный
+  исполнитель `CliTaskRunner` выполняет ход через существующие `_turn_async`
+  (`budgets=Budgets(run_budget_seconds=max_wall_s, cost_budget=budget)`,
+  `source="task"`) и `run_turn_resume` — без нового LLM-клиента; шов для тестов —
+  `Context.task_runner_factory`. `doctor` получил чек `задачи` (секция `tasks`,
+  наличие/размер/число задач реестра; битый реестр/секция — предупреждение при коде
+  `doctor` `0`, файл не перемещается).
+- **OpenSpec change `prokop-task-engine`.** Новые capability `tasks` и дельта `cli`
+  (подкоманды `tasks`, коды `0/1/2/3`, JSON-формы, границы с `orchestrator`/`cron`/
+  `graph`/`subagents`).
 - **Версия пакета — 0.15.0** (`pyproject.toml`, `prokop.__version__`); новых
-  зависимостей нет, схема `state.db` v2 не меняется.
+  зависимостей нет, схема `state.db` v2 не меняется, системный промпт байт-стабилен.
 
-### Примечание
+### Ограничения 0.15.0
 
-- Волна 1 (TE-01, TE-05): модель/конфиг/пути, OpenSpec change, версия и каркас
-  документации. Хранилище и журнал (TE-02), движок (TE-03), CLI (TE-04) и финальные
-  счётчики тестов (TE-06) закрываются следующими волнами 0.15.0.
+- Один ход на задачу: `executor` только `turn`; исполнителей `graph`/`subagent`/shell
+  нет; перерисовки/стриминга и нового LLM-клиента нет.
+- Демона, фонового расписания и интеграции с `cron` нет (задачи запускаются вручную
+  командами `run`/`run --next`/`resume`); с `orchestrator/tasks.json` не
+  пересекается и его не замещает.
+- Нет MCP-инструментов задач для агента и команд TUI.
+- `acceptance` — метаданные (текст критерия) без машинной автопроверки результата;
+  `review` — ручное `accept`/`reject`.
+- `tasks.enabled: false` по умолчанию; `add`/`list`/`show` и локальные действия
+  работают без него. Каталог `tasks/` создаётся только при работе с задачами.
+- `max_wall_s`/`budget` передаются ходу как `Budgets`; `deadline` проверяется перед
+  запуском; `prompt_hash` — `sha256(goal)[:16]`, текст цели в реестре не хранится.
+- Живые ходы модели в CI не проверяются (тесты без сети: фейковые runner/ход);
+  схема `state.db` v2 не менялась.
+
+### Тесты
+
+- Полный прогон: **3188 passed, 3 skipped, 0 failed** (собрано 3191) на Windows;
+  было 2967 passed, 3 skipped до 0.15.0 (+221 тест). Новые наборы:
+  `test_tasks_model.py`, `test_tasks_config.py`, `test_tasks_store.py`,
+  `test_tasks_engine.py`, `test_cli_tasks.py`, правки `test_paths.py`.
+- `bench/tests`: **105 passed**; гейт `python -m bench gate --agent fake,prokop
+  --compare-baseline` — **PASS**.
 
 ## [0.14.0] - 2026-12-15
 

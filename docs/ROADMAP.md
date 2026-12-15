@@ -93,11 +93,15 @@
 > P2 — сделан (`prokop-task-engine`, opt-in `tasks.enabled: false`): отдельный
 > пакет `tasks/` и каталог `<профиль>/tasks/` (реестр `tasks.json`, журнал,
 > результаты), 9 статусов и жёсткая таблица переходов, DAG зависимостей `needs`,
-> движок одного хода (`executor: turn`, lease/идемпотентность/`recover`), CLI
-> `tasks add|list|show|run|resume|pause|cancel|retry|recover` с кодами 0/1/2/3
-> (`add`/`list`/`show` без opt-in); `orchestrator/tasks.json`, `cron`, `graph`,
+> движок одного хода (`executor: turn`, lease/идемпотентность/`recover`,
+> `deadline_exceeded`, изоляция ошибок), CLI
+> `tasks add|list|show|run|resume|accept|reject|pause|cancel|retry|recover|prune`
+> с кодами 0/1/2/3 (`add`/`list`/`show` без opt-in), проводка к
+> `_turn_async`/`run_turn_resume` (`source="task"`, `Budgets`) и чек `doctor`
+> `задачи`; 3188 passed, 3 skipped; `orchestrator/tasks.json`, `cron`, `graph`,
 > `subagents` и `state.db` v2 не тронуты. Вне 0.15.0: исполнители
-> `graph`/`subagent`/shell, демон/расписание, MCP-инструменты задач.
+> `graph`/`subagent`/shell, демон/расписание, MCP/TUI-инструменты задач,
+> машинная проверка `acceptance`.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

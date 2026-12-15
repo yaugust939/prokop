@@ -191,9 +191,9 @@ prokop doctor --live                 # пробный запрос к прова
 ## Task Engine (0.15.0, opt-in)
 
 Собственная очередь задач профиля — отдельный пакет `prokop.tasks` и каталог
-`~/.prokop/<профиль>/tasks/` (`tasks.json`, `journal/<id>.jsonl`,
-`results/<id>.txt`). Реестр `orchestrator/tasks.json` и его очередь не
-участвуют; схема `state.db` v2 не меняется.
+`~/.prokop/<профиль>/tasks/` (`tasks.json`, `tasks.lock`, `prompts/<id>.txt`,
+`journal/<id>.jsonl`, `results/<id>.txt`). Реестр `orchestrator/tasks.json` и его
+очередь не участвуют; схема `state.db` v2 не меняется.
 
 ```yaml
 # ~/.prokop/<профиль>/config.yaml
@@ -214,26 +214,36 @@ tasks:
   `needs`, retry при `attempts < max_attempts`, `recover` зависшей `running`);
   зависимости `needs` — DAG; в записи только `prompt_hash = sha256[:16]`.
 - **Исполнитель.** В 0.15.0 — только `turn` (один существующий ход агента,
-  системный промпт байт-стабилен); lease (`pid`, `lease_until`,
+  системный промпт байт-стабилен; штатный runner вызывает `_turn_async`/
+  `run_turn_resume` с `source="task"` и `Budgets`); lease (`pid`, `lease_until`,
   `stale_after_s`), идемпотентность (повторный `run` при живой аренде второй ход
-  не запускает), лимит `max_parallel`, `max_wall_s`, `deadline`, `budget`,
-  `review`, пауза на гейте (`waiting` + `resume`).
-- **Коды возврата CLI:** `0` — успех; `1` — ошибка пользователя/конфигурации
-  (включая `run`/`resume` при `enabled: false`); `2` — ошибка исполнения;
-  `3` — задача ожидает человека (гейт, `review`) или занята активной арендой.
+  не запускает), лимит `max_parallel`, `max_wall_s` (задачи или секции),
+  `deadline`, `budget`, `review`, пауза на гейте (`waiting` + `resume`).
+- **Коды возврата CLI:** `0` — успех (в т.ч. `run --next` при пустой очереди или
+  лимите: `{"ran": false, "reason": "empty|limit"}`); `1` — ошибка пользователя/
+  конфигурации (включая `run`/`resume` при `enabled: false`); `2` — исполнение
+  задачи завершилось ошибкой (`failed`, в т.ч. `deadline_exceeded`); `3` — задача
+  ждёт человека (гейт `waiting` с `gate_id`/`turn_id`/`session_id`, `review`) или
+  занята активной арендой (`reason="busy"`). `doctor` показывает чек `задачи`
+  (секцию `tasks` и реестр; битый реестр — предупреждение, код `0`).
 
 ```bash
-prokop tasks add "Собрать отчёт" --needs base --json
+prokop tasks add "Собрать отчёт" --needs base --title "Отчёт" --max-cost 1.5 --json
 prokop tasks list --status planned
 prokop tasks show <id> --json
-prokop tasks run <id>          # только при tasks.enabled: true
-prokop tasks resume <id>       # waiting → running, paused → planned → running
-prokop tasks recover           # running с истёкшей арендой → failed
+prokop tasks run <id>          # только при tasks.enabled: true; или run --next
+prokop tasks resume <id>       # waiting → running после гейта (--deny/--note)
+prokop tasks accept <id>       # review → completed (+ продвижение зависимых)
+prokop tasks reject <id> --reason "не то"
+prokop tasks pause|cancel|retry|recover <id>
+prokop tasks prune --days 30
 ```
 
-Ограничения: без демона и фонового расписания, без слияния с `cron` и
-`orchestrator`, без исполнителей `graph`/`subagent`/shell, без MCP-инструментов
-задач и без новых зависимостей; секреты в журнале и выводе маскируются `***`.
+Ограничения: один ход на задачу (`executor` только `turn`), без демона и
+фонового расписания, без слияния с `cron` и `orchestrator`, без исполнителей
+`graph`/`subagent`/shell, без MCP-инструментов задач для агента и TUI,
+`acceptance` — метаданные без машинной проверки, без новых зависимостей;
+секреты в журнале и выводе маскируются `***`.
 
 ## Внешние MCP-серверы
 
@@ -463,7 +473,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент волны 1 (0.15.0, TE-01/TE-05) — **3079 passed**, 3 skipped (собрано 3082; на Linux/macOS — 2 skipped); финальный счётчик обновляется в TE-06.
+На момент публикации — **3188 passed**, 3 skipped (собрано 3191; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

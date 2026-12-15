@@ -1255,9 +1255,13 @@ tasks:
 Не-словарь, неизвестный ключ или значение вне диапазона — `ConfigError` (код `1`).
 Без секции `tasks` поведение 0.14.0 сохраняется, каталог `tasks/` не создаётся.
 
-**Каталог состояния.** `<профиль>/tasks/`: `tasks.json` (реестр, атомарная запись под
-блокировкой), `journal/<task_id>.jsonl` (журнал переходов и исполнения, секреты
-маскируются `***`), `results/<task_id>.txt` (результат хода).
+**Каталог состояния.** `<профиль>/tasks/`: `tasks.json` (реестр
+`{"version": 1, "seq": N, "tasks": [...]}`, атомарная запись под `tasks.lock`),
+`prompts/<task_id>.txt` (сырой текст цели), `journal/<task_id>.jsonl` (журнал
+переходов и исполнения, секреты маскируются `***`), `results/<task_id>.txt`
+(результат хода). Битый `tasks.json` перемещается в карантин
+`tasks.json.broken-<ts>` (операция — код `1`); `doctor` только предупреждает и файл
+не двигает.
 
 **Переходы.** `created → planned | paused | cancelled`; `planned → running | paused |
 cancelled`; `running → waiting | review | completed | failed`; `waiting → running`;
@@ -1276,7 +1280,8 @@ prokop tasks add "Собрать отчёт" [--id ID] [--title T] [--needs ID,.
 prokop tasks list [--status STATUS] [--limit N] [--json]
 prokop tasks show <id> [--json]       # без сырого goal: prompt_hash и путь результата
 prokop tasks run <id> | --next [--provider P] [--model M] [--max-wall-s N] [--json]
-prokop tasks resume <id> [--deny] [--note T] [--json]   # waiting → running после гейта
+prokop tasks resume <id> [--deny] [--note T] [--provider P] [--model M] \
+    [--max-wall-s N] [--json]          # waiting → running после гейта
 prokop tasks accept <id> [--note T]   # review → completed + продвижение зависимых
 prokop tasks reject <id> [--reason T] # review → failed
 prokop tasks pause <id>
@@ -1290,23 +1295,34 @@ prokop tasks prune [--days N] [--json]  # старые терминальные 
 `run`/`run --next`/`resume` требуют `tasks.enabled: true` и выполняют один существующий
 ход (`_turn_async`/`run_turn_resume`, `source="task"`, бюджеты из `max_wall_s`/`budget`;
 для тестов — шов `Context.task_runner_factory`). Без `--title` заголовок —
-`Задача <id>`, сырой `goal` хранится только в `prompts/<id>.txt`. `doctor` проверяет
+`Задача <id>`, сырой `goal` хранится только в `prompts/<id>.txt`; `--max-wall-s N`
+на `add` задаёт потолок хода задачи, на `run`/`resume` перекрывает `tasks.max_wall_s`
+на запуск; `--max-cost X` (`--budget`) — потолок стоимости. `doctor` проверяет
 секцию `tasks` и реестр (битый реестр — предупреждение, код `doctor` `0`).
+
+**JSON-формы (`--json`):** `add` → `{"task", "generated_id"}`; `list` →
+`{"count", "tasks"}`; `show`/`accept`/`reject`/`pause`/`cancel`/`retry` →
+`{"task"}`; `recover` → `{"recovered", "count"}`; `prune` → `{"removed", "count"}`;
+`run`/`resume` → `{"ran", "reason", "status", "task", "outcome"}` (+ `gate_id`,
+`turn_id`, `session_id`, `run_id`, `question`, `command` для `waiting`; `command`
+для `review`; `error` для `failed`; при занятой аренде — `reason="busy"`).
 
 **Коды возврата:** `0` — успех (в т.ч. `run --next` при пустой очереди или лимите:
 `{"ran": false, "reason": "empty|limit"}`); `1` — ошибка пользователя/конфигурации
 (неизвестный id, дубль, плохой id, неизвестная зависимость, цикл, `max_tasks`,
 недопустимый переход, `run`/`resume` при `enabled: false`, неверные аргументы,
-битый реестр); `2` — исполнение задачи завершилось ошибкой (задача `failed`, в т.ч.
-`deadline_exceeded`); `3` — задача ждёт человека (`waiting` с `gate_id`/`turn_id`/
-`session_id` и командой `prokop tasks resume <id>`, `review` с `accept`/`reject`) или
-занята живой арендой (`reason="busy"`). Секреты в вывод и журнал не попадают — только
-`***`.
+битый реестр, `resume` не из `waiting`); `2` — исполнение задачи завершилось ошибкой
+(задача `failed`, в т.ч. `deadline_exceeded`); `3` — задача ждёт человека (`waiting` с
+`gate_id`/`turn_id`/`session_id` и командой `prokop tasks resume <id>`, `review` с
+`accept`/`reject`) или занята живой арендой (`reason="busy"`). Секреты в вывод и
+журнал не попадают — только `***`.
 
 **Ограничения 0.15.0.** Исполнитель только `turn` — один существующий ход агента
 (системный промпт байт-стабилен); `graph`/`subagent`/shell как исполнители — нет.
 Демона и фонового расписания нет, с `cron` и `orchestrator` не сливается; MCP-инструментов
-задач нет; схема `state.db` v2 не меняется; новых зависимостей нет.
+и команд TUI для задач нет; `acceptance` — метаданные без машинной автопроверки;
+живые ходы модели в CI не проверяются; схема `state.db` v2 не меняется; новых
+зависимостей нет.
 
 ### Граф и рой: `graph run` за 3 строки
 Граф — python-файл с `build() -> Graph`; CLI проверяет его и исполняет.
@@ -1331,7 +1347,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 3079 passed, 3 skipped (волна 1 TE-01/TE-05; финальный счётчик — TE-06)
+python -m pytest tests -q        # 3188 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

@@ -47,9 +47,10 @@
   живой аренде/`waiting`/`review`; изоляция исключений runner'а (`failed`, маска,
   ≤500, `run_next` продолжает); бюджеты в копии задачи (`budget`/`max_cost`,
   `max_wall_s`, `deadline`, `prompt_path`); `resume` только из `waiting`; тесты
-  `tests/test_tasks_engine.py` (37 тестов, фейковый runner и часы, без сети) — факт:
-  целевой прогон 191 passed (`engine` 37 + `store` 43 + model/config 111), полный
-  прогон 3159 passed, 3 skipped, 0 failed.
+  `tests/test_tasks_engine.py` (37 тестов на момент TE-03 + 1 тест на per-task
+  `max_wall_s` в TE-04; фейковый runner и часы, без сети) — факт: на TE-03 целевой
+  прогон 191 passed, полный 3159 passed, 3 skipped, 0 failed; итог 0.15.0 — 3188
+  passed, 3 skipped (TE-06).
 
 ## 4. CLI — TE-04
 
@@ -71,13 +72,22 @@
 
 ## 5. Финальная приёмка — TE-06
 
-- [ ] TE-06 Сквозные сценарии (add → needs → run → result → retry/cancel/pause/recover),
-  регрессия полного набора (`pytest tests -q`, 0 failed), актуализация счётчиков тестов
-  в `CHANGELOG.md`/`README.md`/`docs/PRODUCT_SPEC.md`/`docs/PARITY.md`, `openspec
-  validate --all --strict`, архив change `prokop-task-engine`.
+- [x] TE-06 Приёмка 0.15.0: полный `pytest tests -q` — **3188 passed, 3 skipped,
+  0 failed** (собрано 3191; Windows); `test_version.py`/`test_core_isolation.py` —
+  2 passed; `python -m prokop.cli.main --version` → `prokop 0.15.0`; `pytest bench/tests
+  -q` — 105 passed; `python -m bench gate --agent fake,prokop --compare-baseline` —
+  PASS (tasks_all_pass 9/8.0, self_sufficiency 1.0/0.8, crashes 0, tampering 0,
+  rows 54/54, baseline ok); `openspec validate --all --strict` — 32 passed, 0 failed;
+  счётчики 3188/3/3191 обновлены в `README.md`/`CHANGELOG.md`/`docs/GUIDE.md`/
+  `docs/PRODUCT_SPEC.md`/`docs/PARITY.md`/`docs/FAQ.md`/`docs/EVOLUTION.md`/
+  `docs/ROADMAP.md`/`BACKLOG.md`, `CHANGELOG.md [0.15.0]` финализирован (ограничения
+  явно), `LICENSE` — `Copyright (c) 2026 Andrey Vishniakov (yaugust939)`;
+  `git grep` личных путей по `src/prokop src/tests` пуст, `git diff --check` чист.
+  Change НЕ архивирован (остаётся в `openspec/changes/prokop-task-engine/`), тег не
+  ставился.
 
 ## Non-goals (0.15.0)
 
-- [ ] Исполнители `graph`/`subagent`/shell, демон/расписание, слияние с `cron` и
-  `orchestrator/tasks.json`, изменения `state.db`, новые зависимости, MCP-инструменты
-  задач — вне 0.15.0.
+- Исполнители `graph`/`subagent`/shell, демон/расписание, слияние с `cron` и
+  `orchestrator/tasks.json`, изменения `state.db`, новые зависимости, MCP/TUI-инструменты
+  задач, машинная проверка `acceptance` — вне 0.15.0.
