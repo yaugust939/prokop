@@ -227,7 +227,43 @@ MAX_BROWSER_HTML_CHARS = 2_000_000
 - Если браузер не задействован или веб выключен — `_find_spec_available`
   для `playwright` не вызывается, текст и `ok` чека прежние.
 
-### 8. Тесты без сети
+### 8. Проводка в `WebSession` и `tools.py`
+
+- `WebSession.__init__` получает `browser_driver: Optional[Any] = None`;
+  `search_func`/`fetch_func` — только явные переопределения (по умолчанию
+  `None`, диспетчеризация внутри сессии):
+  - `_call_search`: `search_func` задан → как в 0.16.0; иначе
+    `provider == "browser"` → `search_browser(query, config=cfg,
+    limit=effective_limit, driver=browser_driver?, resolver=resolver?)`;
+    иначе → `search_http(...)`. `env`/`client` в браузерную ветку не
+    передаются; `driver`/`resolver` передаются только если заданы (иначе
+    дефолты `PlaywrightDriver()`/`resolve_host`).
+  - `_call_fetch`: `fetch_func` задан → как в 0.16.0; иначе
+    `fetch_render == "off"` → `fetch_http(...)` (без `driver`); иначе →
+    `fetch_page(url, config=cfg, max_chars=effective, client?, resolver?,
+    driver?)`.
+- Ключ кэша поиска: для `provider == "browser"` —
+  `(owner, "search", "browser", browser.search_url or BING_SEARCH_URL,
+  query.casefold().strip(), limit)`, для остальных провайдеров —
+  `(owner, "search", provider, base_url or "", query.casefold().strip(), limit)`
+  (0.16.0 без изменений). Ключ чтения `(owner, "fetch", url, max_chars)` — без
+  изменений. `enabled=false`, счётчик K (включая кэш-хиты), TTL/потолки,
+  scope хода, логи `web_search provider=browser ...` / `web_fetch host=...
+  chars=...` (без query/содержимого) не меняются. Пустая выдача
+  `search_browser` («поиск: пустой результат») в `WebSession.search`
+  превращается в «поиск не дал результатов: browser» (как у других
+  провайдеров).
+- `tools.py`: в `_RUNTIME` добавлен ключ `"browser_driver": None`;
+  `configure_web_tools(..., browser_driver=None)` записывает его;
+  `reset_web_tools()` сбрасывает все ключи `_RUNTIME` (включая драйвер) и
+  кэш; `_make_session` прокидывает `browser_driver=_RUNTIME.get(
+  "browser_driver")`. Имена `web_search`/`web_fetch`, `TOOLSET="web"`,
+  `SEARCH_SCHEMA`/`FETCH_SCHEMA`, `register_tools` и обработчики
+  `handle_web_search`/`handle_web_fetch` не меняются: `WebError` уже
+  превращается в `{"error": ...}`, JSON-контракт тот же.
+- `prokop/web/providers.py` не меняется.
+
+### 9. Тесты без сети
 
 - `tests/test_web_browser_config.py`: умолчания/константы, полный разбор,
   `provider: browser` без обязательных полей, все ошибки `web.browser.*` и
@@ -245,6 +281,14 @@ MAX_BROWSER_HTML_CHARS = 2_000_000
   `BrowserGuard` (литералы/DNS/схемы, `is_allowed`, route-хендлер:
   приватный субресурс абортится с причиной, публичные продолжаются,
   `image/media/font` абортируются без причины).
+- `tests/test_web_browser_tools.py`: `handle_web_search`/`handle_web_fetch` с
+  `provider: browser` и `fetch_render` через фейковый `browser_driver`
+  (`configure_web_tools`): JSON-контракт, `{"error"}` без исключений,
+  `enabled=false` без вызова драйвера, кэш-хит (один вызов драйвера) и ключ
+  с `search_url`, K с кэш-хитами и сброс на новом ходе, эффективные лимиты,
+  схемы 0.16.0 без изменений, логи без утечек, отсутствие playwright
+  (monkeypatch `_import_playwright`) → `{"error": "... prokop[browser] ..."}`,
+  режимы `always/fallback/off`, YAML-загрузка секции.
 - `tests/test_cli_doctor_web_docs.py` (дополнение): кейсы `doctor` с
   monkeypatch `_find_spec_available` для `provider: browser` и `fetch_render`
   при наличии/отсутствии playwright, неизменность чека без браузера,
@@ -265,6 +309,10 @@ MAX_BROWSER_HTML_CHARS = 2_000_000
 - **Playwright реально установлен в окружении разработки**, поэтому тесты
   всегда подменяют `_find_spec_available`/`_import_playwright`/драйвер и не
   зависят от наличия пакета и Chromium; сеть и браузер не запускаются.
+- **`WebSession` импортирует `prokop.web.browser`** (`BING_SEARCH_URL`,
+  `search_browser`, `fetch_page`), но не `playwright` — ленивость импорта
+  Playwright сохраняется; цикла импортов нет (`browser.py` не импортирует
+  `session`/`tools`). `providers.py` не изменяется.
 - **`fetch_render: fallback` делает два сетевых действия** (HTTP + браузер)
   для «пустых» SPA-страниц; это цена за совместимость с 0.16.0 и явный
   порог 200 символов.
