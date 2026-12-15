@@ -97,9 +97,9 @@
 
 ### Тесты
 
-- Полный прогон: **2963 passed, 3 skipped, 0 failed** (собрано 2966) на
+- Полный прогон: **2967 passed, 3 skipped, 0 failed** (собрано 2970) на
   Windows; было 2916 passed, 3 skipped до финальной волны 0.14.0 (база `main`
-  `fb3f6c3` — 2563 passed, 3 skipped; +400 тестов). Новые наборы волны:
+  `fb3f6c3` — 2563 passed, 3 skipped; +404 теста). Новые наборы волны:
   `test_provider_errors.py`, `test_resilience_config.py`,
   `test_http_transport_errors.py`, `test_keypool.py`, `test_resilient_transport.py`,
   `test_health.py`, `test_trace_schema.py`, `test_trace_writer.py`,

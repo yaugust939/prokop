@@ -411,7 +411,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **2963 passed**, 3 skipped (собрано 2966; на Linux/macOS — 2 skipped).
+На момент публикации — **2967 passed**, 3 skipped (собрано 2970; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 
