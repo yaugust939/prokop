@@ -1228,6 +1228,73 @@ prokop doctor --live                           # пробный запрос (р
 релиза, схема `session_model_usage` не меняется, воспроизведение трассы
 требует `capture: full`.
 
+### Task Engine (очередь задач, opt-in)
+
+Task Engine (0.15.0) — собственная очередь задач профиля в отдельном пакете
+`prokop.tasks` и каталоге `<профиль>/tasks/`. Реестр `orchestrator/tasks.json` и его
+очередь не участвуют; `cron`, `graph`, `subagents` и схема `state.db` v2 не меняются.
+Задача — это запись с 9 статусами (`created`, `planned`, `running`, `waiting`,
+`review`, `completed`, `failed`, `cancelled`, `paused`), жёсткой таблицей переходов и
+зависимостями `needs` (DAG). Текст цели не хранится — только `prompt_hash = sha256[:16]`.
+
+Секция профиля строгая и **opt-in**:
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+tasks:
+  enabled: false            # исполнение (run/resume) требует true; add/list/show работают всегда
+  max_parallel: 1           # одновременно running: 1..3
+  max_attempts: 1           # попыток на задачу: 1..10 (retry из failed)
+  max_wall_s: 1800          # предел настенных секунд одного хода (> 0)
+  review: false             # итог хода сначала в review, а не в completed
+  max_tasks: 1000           # предел числа задач в реестре
+  retention_days: 30        # хранение терминальных задач (дней)
+  stale_after_s: 3600       # TTL аренды running-задачи для recover
+```
+
+Не-словарь, неизвестный ключ или значение вне диапазона — `ConfigError` (код `1`).
+Без секции `tasks` поведение 0.14.0 сохраняется, каталог `tasks/` не создаётся.
+
+**Каталог состояния.** `<профиль>/tasks/`: `tasks.json` (реестр, атомарная запись под
+блокировкой), `journal/<task_id>.jsonl` (журнал переходов и исполнения, секреты
+маскируются `***`), `results/<task_id>.txt` (результат хода).
+
+**Переходы.** `created → planned | paused | cancelled`; `planned → running | paused |
+cancelled`; `running → waiting | review | completed | failed`; `waiting → running`;
+`review → completed | failed | cancelled`; `failed → planned` (retry при
+`attempts < max_attempts` и готовых `needs`); `paused → created | planned | cancelled`.
+Новая задача без `needs` получает `planned`, с `needs` — `created` (в `planned` — когда
+все зависимости `completed`). Зависшая `running` с истёкшей арендой переводится
+`recover` в `failed`.
+
+**Команды.**
+
+```bash
+prokop tasks add "Собрать отчёт" [--id ID] [--needs ID,...] [--priority N] \
+    [--deadline ISO] [--budget N] [--max-attempts N] [--review] [--acceptance TEXT] [--json]
+prokop tasks list [--status STATUS] [--json]
+prokop tasks show <id> [--json]
+prokop tasks run <id> [--json]       # требует tasks.enabled: true; один ход (executor: turn)
+prokop tasks resume <id> [--json]    # waiting → running (после гейта), paused → planned → running
+prokop tasks pause <id>
+prokop tasks cancel <id>
+prokop tasks retry <id>              # failed → planned при остатке попыток
+prokop tasks recover                 # running с истёкшей арендой → failed
+```
+
+`add`/`list`/`show` работают без `tasks.enabled`, без ключа модели и без сети.
+
+**Коды возврата:** `0` — успех; `1` — ошибка пользователя/конфигурации (неизвестный
+id, недопустимый переход, `run`/`resume` при `enabled: false`, неверные аргументы);
+`2` — ошибка исполнения (сбой хода или записи); `3` — задача ожидает человека (гейт
+подтверждения, `review`) или занята активной арендой (повторный `run` не запускает
+второй ход). Секреты в вывод и журнал не попадают — только `***`.
+
+**Ограничения 0.15.0.** Исполнитель только `turn` — один существующий ход агента
+(системный промпт байт-стабилен); `graph`/`subagent`/shell как исполнители — нет.
+Демона и фонового расписания нет, с `cron` и `orchestrator` не сливается; MCP-инструментов
+задач нет; схема `state.db` v2 не меняется; новых зависимостей нет.
+
 ### Граф и рой: `graph run` за 3 строки
 Граф — python-файл с `build() -> Graph`; CLI проверяет его и исполняет.
 ```bash
@@ -1251,7 +1318,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 2967 passed, 3 skipped
+python -m pytest tests -q        # 3079 passed, 3 skipped (волна 1 TE-01/TE-05; финальный счётчик — TE-06)
 ```
 
 ## 7. Устранение неполадок

@@ -6,7 +6,7 @@
 ## Метод
 
 - **prokop**: исходники `src/prokop` (~7.7 тыс. строк) и пакета доступа
-  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 2967 passed (3 skipped),
+  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 3079 passed (3 skipped; волна 1 0.15.0, финальный счётчик — TE-06),
   поведенческие спеки в `openspec/specs`.
 - **Аналог**: публичная документация и агентский гайд зрелого
   аналогичного ядра (разделы возможностей и платформы обмена сообщениями).
@@ -29,6 +29,7 @@
 | Сжатие контекста | `loop/compressor.py` | есть; у аналога — с кэшированием промпта |
 | Планировщик | `cron/*` | разбор расписаний, тикер, «без агента», доставка, переживание перезапуска |
 | Делегирование | `subagents/*` | W10 (0.4.0): инструмент `delegate` (набор `subagents`, по умолчанию выключен), изоляция, роли лист/оркестратор, глубина 1..5, бюджеты ребёнка/дерева в исполнении, сессионная доставка сводки, read-only `inherit` |
+| Очередь задач (Task Engine) | `tasks/*` | **0.15.0, opt-in** (`tasks.enabled: false`): 9 статусов и жёсткие переходы, DAG зависимостей `needs`, строгая секция `tasks`, каталог `<профиль>/tasks/` (реестр/журнал/результаты), движок одного хода (`executor: turn`, lease/идемпотентность/`recover`), CLI `tasks add\|list\|show\|run\|resume\|pause\|cancel\|retry\|recover` (коды 0/1/2/3); `orchestrator/tasks.json` и очередь не участвуют; без `graph`/`subagent`/shell, демона и расписаний |
 | Терминальные бэкенды | `backends/*` | спавн на команду, снимок окружения, обрезка вывода со свалкой; Docker **opt-in** (0.9.0): одноразовый контейнер на команду, уровни `restricted`/`workspace`/`privileged`, выбор секцией `backends`, `doctor`; SSH **opt-in** (0.12.0): системный клиент `ssh` на команду, `remote_workdir` с POSIX-цитированием `cd … || { … } && exec …`, env не форвардится, коды `255` по категориям, `doctor` без сети (`ssh -G`), синхронизации воркспейса и `ControlMaster` нет. Границы: серверлесс — нет; изоляция ≠ песочница |
 | Гейтвей (ядро) | `gateway/*` | ключ сессии, нормализованное событие, авторизация, защита от параллельных ходов, кэш агентов; ограничения хода — шов `hooks`, квоты/промо — вне ядра (`prokop_access`) |
 | GUI-автоматизация | `computer/*` | som/vision/ax, элементы и координаты; cua-driver + локальный Windows |
@@ -100,6 +101,7 @@
 | Провайдеры: фолбэк и пул ключей | `prokop-resilience` | `providers.fallback.chain` с триггерами и кулдаунами, `providers.<имя>.keys`/`env_vars`/`key_strategy`, `ResilientTransport` как единственный владелец ретраев (jitter + `Retry-After`), `ProviderError` с категориями, `state/health.json`, `providers health`; при `router.enabled` без явных флагов `providers.fallback` игнорируется |
 | Трасса хода (opt-in) | `prokop-resilience` | `trace.enabled: false` по умолчанию; JSONL в `traces/` с событиями `turn_start`/`model_call`/`retry`/`provider_switch`/`tool_call`/`compression`/`hook_error`/`turn_end`, редакция секретов на записи (`metadata`/`redacted`/`full`), ретеншн, `trace show|export` (`--turn`/`--type`/`--format`), `usage.trace_path` |
 | Hooks жизненного цикла (наблюдатели) | `prokop-resilience` | `on_tool_result`/`on_turn_end`/`on_session_end` из кода, ограниченная очередь, таймаут, слив (`drain_timeout_s`), изоляция ошибок (`hook_error`); `command`/`exec`/`plugins` из конфига не исполняются — остаётся гэпом |
+| Task Engine (очередь задач) | `prokop-task-engine` | opt-in секция `tasks` и отдельный каталог `<профиль>/tasks/`: 9 статусов, жёсткие переходы, DAG `needs`, `Task`/`TaskError`, реестр `tasks.json`, журнал `journal/<id>.jsonl`, результаты `results/<id>.txt`, движок одного хода `executor: turn` с lease/идемпотентностью/`recover`, CLI `tasks` (коды 0/1/2/3); `add`/`list`/`show` работают без opt-in; `orchestrator/tasks.json`/`cron`/`graph`/`subagents` и `state.db` не тронуты |
 
 ## Как закрывать
 

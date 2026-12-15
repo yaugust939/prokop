@@ -46,7 +46,11 @@
   POSIX-цитированием, `doctor` без сети);
 - `gateway` — ядро гейтвея и абстракция платформ обмена сообщениями (ключ
   сессии, нормализованное событие, контракт адаптера, авторизация, защита от
-  параллельных ходов, кэш агентов, подготовка ответа).
+  параллельных ходов, кэш агентов, подготовка ответа);
+- `tasks` — Task Engine (0.15.0, **opt-in**): очередь задач профиля
+  (`<профиль>/tasks/`), 9 статусов и жёсткая таблица переходов, зависимости
+  `needs` (DAG), один ход на задачу (`executor: turn`), lease/recover, CLI
+  `tasks`.
 
 ## Установка
 
@@ -101,11 +105,12 @@ prokop checkpoints list|create|restore|prune   # снимки состояния
 prokop security show|check|audit     # политики безопасности и журнал решений
 prokop memory list|search|forget     # постоянная память профиля
 prokop graph validate|run|resume|show   # граф шагов: проверка, запуск, продолжение
+prokop tasks add|list|show|run|resume|pause|cancel|retry|recover   # очередь задач (opt-in)
 ```
 
 Локальные команды (`doctor`, `config`, `sessions`, `skills`, `providers`,
-`trace`, `cron`, `mcp`, `checkpoints`, `security`, `memory`) работают без ключа
-модели и без сети. Флаг `--json` даёт машиночитаемый вывод, коды возврата
+`trace`, `cron`, `mcp`, `checkpoints`, `security`, `memory`, `tasks add|list|show`)
+работают без ключа модели и без сети. Флаг `--json` даёт машиночитаемый вывод, коды возврата
 пригодны для скриптов: `0` — успех, `1` — ошибка пользователя/конфигурации,
 `2` — ошибка исполнения.
 
@@ -182,6 +187,53 @@ prokop doctor --live                 # пробный запрос к прова
 повторно при повторах/переключении. Ограничения: hooks-команды и плагины не
 загружаются, стриминг токенов в транспорте и `stream_reset` вне 0.14,
 `session_model_usage` схема не меняется.
+
+## Task Engine (0.15.0, opt-in)
+
+Собственная очередь задач профиля — отдельный пакет `prokop.tasks` и каталог
+`~/.prokop/<профиль>/tasks/` (`tasks.json`, `journal/<id>.jsonl`,
+`results/<id>.txt`). Реестр `orchestrator/tasks.json` и его очередь не
+участвуют; схема `state.db` v2 не меняется.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+tasks:
+  enabled: false            # исполнение (run/resume) требует true; add/list/show — всегда
+  max_parallel: 1           # 1..3
+  max_attempts: 1           # 1..10
+  max_wall_s: 1800          # > 0
+  review: false
+  max_tasks: 1000
+  retention_days: 30
+  stale_after_s: 3600
+```
+
+- **Модель.** 9 статусов: `created`, `planned`, `running`, `waiting`, `review`,
+  `completed`, `failed`, `cancelled`, `paused`; терминальные — `completed`,
+  `failed`, `cancelled`; жёсткая таблица переходов и условные правила (готовые
+  `needs`, retry при `attempts < max_attempts`, `recover` зависшей `running`);
+  зависимости `needs` — DAG; в записи только `prompt_hash = sha256[:16]`.
+- **Исполнитель.** В 0.15.0 — только `turn` (один существующий ход агента,
+  системный промпт байт-стабилен); lease (`pid`, `lease_until`,
+  `stale_after_s`), идемпотентность (повторный `run` при живой аренде второй ход
+  не запускает), лимит `max_parallel`, `max_wall_s`, `deadline`, `budget`,
+  `review`, пауза на гейте (`waiting` + `resume`).
+- **Коды возврата CLI:** `0` — успех; `1` — ошибка пользователя/конфигурации
+  (включая `run`/`resume` при `enabled: false`); `2` — ошибка исполнения;
+  `3` — задача ожидает человека (гейт, `review`) или занята активной арендой.
+
+```bash
+prokop tasks add "Собрать отчёт" --needs base --json
+prokop tasks list --status planned
+prokop tasks show <id> --json
+prokop tasks run <id>          # только при tasks.enabled: true
+prokop tasks resume <id>       # waiting → running, paused → planned → running
+prokop tasks recover           # running с истёкшей арендой → failed
+```
+
+Ограничения: без демона и фонового расписания, без слияния с `cron` и
+`orchestrator`, без исполнителей `graph`/`subagent`/shell, без MCP-инструментов
+задач и без новых зависимостей; секреты в журнале и выводе маскируются `***`.
 
 ## Внешние MCP-серверы
 
@@ -411,7 +463,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **2967 passed**, 3 skipped (собрано 2970; на Linux/macOS — 2 skipped).
+На момент волны 1 (0.15.0, TE-01/TE-05) — **3079 passed**, 3 skipped (собрано 3082; на Linux/macOS — 2 skipped); финальный счётчик обновляется в TE-06.
 
 ## Спецификация
 

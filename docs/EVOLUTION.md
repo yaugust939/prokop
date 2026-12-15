@@ -69,6 +69,7 @@
 | **12. Удалённый бэкенд (P2, SSH)** | `backends.type: ssh` (**opt-in**, секция `backends.ssh`): системный клиент `ssh` через `subprocess` (без paramiko), один процесс на команду (`-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes` по умолчанию), `remote_workdir` с отображением `cwd` и POSIX-цитированием `cd … || { … } && exec …`, env не форвардится; `255` классифицируется по stderr (`network`/`auth`/`host_key`/`identity`/`config`, `host_key` — с `ssh-keyscan`), белый список `-o`, строгая секция `backends.ssh`, чек `doctor` без сети (`ssh -G`); выбор профилем в `run_command` и `until_bash`. Синхронизации воркспейса и `ControlMaster` нет | 3–4 | 0.12.0 |
 | **13. Голос (STT/TTS, opt-in)** | Секция `voice` (**opt-in**, `enabled: false`), строгий конфиг; движки `http` (OpenAI-совместимый: `POST {url}/audio/transcriptions` multipart и `POST {url}/audio/speech` JSON, loopback по умолчанию, внешний URL только с `allow_remote: true`, `Authorization: Bearer` из `token_env`) и `command` (argv без shell, `{input}`/`{language}`/`{output}`, текст TTS на stdin UTF-8, allowlist `engine_env`, `kill_tree` по таймауту, лимит результата 50 MiB); `VoiceService` (stat до чтения, расширения, ≤10000 символов, атомарная запись), `VoiceIngest`; шов гейтвея: Telegram `AUDIO` → `getFile` + скачивание (20 MiB) → транскрипт в ход, ошибка → ответ + `voice_failures`; CLI `voice transcribe|say` (коды 1/2), чек `voice` в `doctor` без сети; MAX/VK — `unsupported`; без ответа голосом в мессенджерах и микрофона | 4–5 | 0.13.0 |
 | **14. Отказоустойчивость (resilience, opt-in)** | Секции `providers`/`trace`/`hooks` (**opt-in**, без них поведение 0.13.0): `ProviderError` с категориями `rate_limit`/`auth`/`transient`/`network`/`invalid`/`context`, `Retry-After`, `key_id=sha256[:8]`; `ResilientTransport` — единственный владелец ретраев (цикл делает одну попытку), полный jitter, потолки `retry_after_cap_s`/`max_wait_s`; пул ключей `providers.<имя>.keys`/`env_vars`/`key_strategy` (429 → следующий ключ, 401/403 → disable); `providers.fallback.chain` с триггерами, кулдаунами (удвоение до `max_cooldown_s`), залипанием в ходе и `state/health.json`; `exec_id` против повторного исполнения инструментов; трасса хода JSONL (`trace.enabled: false`, `capture: redacted|metadata|full`, редакция секретов на записи, ретеншн, события `turn_start`/`model_call`/`retry`/`provider_switch`/`tool_call`/`compression`/`hook_error`/`turn_end`); hooks `on_tool_result`/`on_turn_end`/`on_session_end` (очередь, таймаут, слив, изоляция; `command`/`exec`/`plugins` не исполняются); CLI `providers health`, `trace show|export` (`--turn`/`--type`/`--format`), `doctor` (цепочка, ключи, трасса, конфликт с роутером, предупреждения hooks, `--live` с предупреждением о токенах), аддитивные `usage.{retries,provider_switches,trace_path}` всегда (`0/0/null`); совместимость с роутером: без явных флагов владеет `RoutedTransport`, с явными — `providers.fallback`; тестовая оснастка (`FaultInjectingTransport`, мини-сервер, `ReplayTransport`). Вне 0.14: hooks-команды/плагины, стриминг и `stream_reset`, восстановление после аварии процесса, экспорт в OpenTelemetry, запись тела ответа в `model_call` для replay | 5–6 | 0.14.0 |
+| **15. Task Engine (очередь задач, opt-in)** | Пакет `tasks/` (**opt-in**, `tasks.enabled: false`): модель `Task` с 9 статусами (`created`/`planned`/`running`/`waiting`/`review`/`completed`/`failed`/`cancelled`/`paused`), терминальные `completed`/`failed`/`cancelled`, жёсткая таблица `TRANSITIONS` и условные переходы (готовые `needs`, retry `failed → planned` при `attempts < max_attempts`, `recover` зависшей `running` → `failed`), зависимости `needs` — DAG (`validate_dependencies`), в записи только `prompt_hash = sha256[:16]`; каталог `<профиль>/tasks/` (`tasks.json` атомарно под блокировкой, `journal/<id>.jsonl`, `results/<id>.txt`); строгая секция `tasks` (`enabled=false`, `max_parallel` 1..3, `max_attempts` 1..10, `max_wall_s=1800`, `review=false`, `max_tasks=1000`, `retention_days=30`, `stale_after_s=3600`); движок одного хода (`executor: "turn"`, lease/идемпотентность/`max_wall_s`/deadline/budget, пауза гейта `waiting` + `resume`); CLI `tasks add|list|show|run|resume|pause|cancel|retry|recover` (коды 0/1/2/3; `add`/`list`/`show` без opt-in и без сети); отдельно от `orchestrator/tasks.json`, `cron`, `graph`, `subagents`; `state.db` v2 не меняется. Вне 0.15: исполнители `graph`/`subagent`/shell, демон/расписание, MCP-инструменты задач | 4–5 | 0.15.0 |
 
 **P2 (после контура):** Docker opt-in — **сделано в 0.9.0** (контейнерный бэкенд,
 уровни изоляции, `doctor`); gateway RU (VK/MAX/Telegram) — **сделано в 0.10.0**
@@ -87,7 +88,11 @@ OpenAI-совместимый и `command`, входящий голос Telegram
 `Retry-After`, трасса хода opt-in, hooks-наблюдатели, `providers health`,
 `trace show|export`, `doctor --live`, аддитивный `usage`; без hooks-команд и
 плагинов, стриминга/`stream_reset` и восстановления после аварии процесса).
-Остаётся Task Engine.
+Task Engine — **сделано в 0.15.0** (`prokop-task-engine`: opt-in очередь задач
+профиля в `<профиль>/tasks/`, 9 статусов и жёсткие переходы, DAG зависимостей,
+движок одного хода `executor: turn` с lease/recover, CLI `tasks` с кодами
+0/1/2/3; `orchestrator/tasks.json`, `cron`, `graph`, `subagents` и `state.db`
+не тронуты) — **последний пункт P2 закрыт**.
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
 
@@ -218,6 +223,33 @@ OpenAI-совместимый и `command`, входящий голос Telegram
   `stream_reset`, восстановление после аварии процесса, экспорт трасс во
   внешние системы и запись тела ответа в `model_call` для `ReplayTransport` —
   вне 0.14.
+- **Task Engine (opt-in, сделано 15.12, 0.15.0).** Отдельный пакет `prokop.tasks`
+  и каталог `<профиль>/tasks/` (`tasks.json` атомарно под файловой блокировкой,
+  `journal/<id>.jsonl` с маскировкой секретов, `results/<id>.txt`); реестр
+  `orchestrator/tasks.json` и его очередь не участвуют, схема `state.db` v2 не
+  меняется. Модель задачи: поля `task_id, title, prompt_hash, status, priority,
+  needs, executor, attempts, max_attempts, review, deadline, budget, acceptance,
+  session_id, turn_id, run_id, gate_id, pid, lease_until, started_at, finished_at,
+  created_at, updated_at, result_path, error, tokens_in, tokens_out, cost,
+  api_calls, note`; 9 статусов (`created`/`planned`/`running`/`waiting`/`review`/
+  `completed`/`failed`/`cancelled`/`paused`), терминальные `completed`/`failed`/
+  `cancelled`; жёсткая таблица `TRANSITIONS` с условными переходами (add без
+  `needs` → `planned`, с `needs` → `created`; `created → planned` при готовых
+  `needs`; retry `failed → planned` при `attempts < max_attempts`; `recover`
+  зависшей `running` → `failed`); зависимости `needs` — DAG; `task_id` —
+  `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` без `..`; строгая сериализация и
+  `prompt_hash = sha256[:16]`. Секция `tasks` строгая и opt-in (`enabled=false`,
+  `max_parallel` 1..3, `max_attempts` 1..10, `max_wall_s=1800`, `review=false`,
+  `max_tasks=1000`, `retention_days=30`, `stale_after_s=3600`); `run`/`resume`
+  требуют `enabled: true`, `add`/`list`/`show` работают всегда. Исполнитель в
+  0.15.0 только `turn` — один существующий ход агента с байт-стабильным
+  промптом; lease/идемпотентность (повторный `run` при живой аренде не
+  запускает второй ход), `max_parallel`, `max_wall_s`, `deadline`, `budget`,
+  `review`, пауза на гейте (`waiting` + `resume`). CLI
+  `tasks add|list|show|run|resume|pause|cancel|retry|recover`, коды `0/1/2/3`
+  (`3` — ожидание человека или активная аренда). Ограничения: нет демона и
+  расписаний, нет слияния с `cron` и `orchestrator`, нет `graph`/`subagent`/shell
+  как исполнителей, нет MCP-инструментов задач, новых зависимостей и сети в тестах.
 
 ## 6. Память — доработки
 
@@ -285,7 +317,11 @@ OpenAI-совместимый и `command`, входящий голос Telegram
   выбор профилем, `doctor`. SSH-бэкенд — **сделано в 0.12.0**: opt-in, системный
   клиент, `remote_workdir`, категории `255`, `doctor` без сети.
 - Gateway RU: VK-адаптер, группы/@mentions для MAX и Telegram, запуск гейтвея в рантайме.
-- Model router + учёт стоимости; Task Engine.
+- Model router + учёт стоимости — **сделано в 0.11.0**; Task Engine — **сделано
+  в 0.15.0** (`prokop-task-engine`): opt-in очередь задач профиля
+  (`<профиль>/tasks/`), 9 статусов и жёсткие переходы, DAG зависимостей, движок
+  одного хода (`executor: turn`), lease/recover, CLI `tasks`; `orchestrator`/
+  `cron`/`graph`/`subagents` и `state.db` не тронуты.
 - Голос — **сделано в 0.13.0 в ядре** (`prokop-voice`): opt-in секция `voice`,
   STT/TTS `http` OpenAI-совместимый и `command` (argv без shell, stdin TTS),
   loopback по умолчанию + `allow_remote`, `VoiceService`/`VoiceIngest`, входящий

@@ -7,6 +7,49 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
+### Добавлено
+
+- **Task Engine — модель, конфигурация и пути (волна 1, TE-01).** Отдельный пакет
+  `prokop.tasks` и каталог `<профиль>/tasks/` (реестр `orchestrator/tasks.json` и
+  его очередь не затрагиваются). `tasks/model.py`: `Task` с полями `task_id, title,
+  prompt_hash, status, priority, needs, executor, attempts, max_attempts, review,
+  deadline, budget, acceptance, session_id, turn_id, run_id, gate_id, pid,
+  lease_until, started_at, finished_at, created_at, updated_at, result_path, error,
+  tokens_in, tokens_out, cost, api_calls, note`; 9 статусов (`created`, `planned`,
+  `running`, `waiting`, `review`, `completed`, `failed`, `cancelled`, `paused`),
+  терминальные `completed`/`failed`/`cancelled`; жёсткая таблица переходов
+  `TRANSITIONS` с условными правилами (`add` без `needs` → `planned`, с `needs` →
+  `created`; `created → planned` при готовых `needs`; retry `failed → planned` при
+  `attempts < max_attempts`; `recover` зависшей `running` → `failed`); `TaskError`,
+  `validate_task_id` (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, без `..`),
+  `validate_dependencies` (существующие id, без self, без циклов — DAG),
+  `hash_goal = sha256[:16]`, строгая сериализация `to_dict`/`from_dict`. Исполнитель
+  в 0.15.0 — только `turn`.
+- **Секция `tasks` (opt-in).** Строгий разбор `TasksConfig`/`tasks_config_from_dict`:
+  `enabled=false`, `max_parallel=1` (1..3), `max_attempts=1` (1..10),
+  `max_wall_s=1800` (>0), `review=false`, `max_tasks=1000`, `retention_days=30`,
+  `stale_after_s=3600`; не-словарь, неизвестный ключ и значение вне диапазона —
+  `ConfigError`. `Config.from_dict({})` не падает, `Config().to_dict()["tasks"] == {}`.
+  Исполнение (`run`/`resume`) требует `tasks.enabled: true`; `add`/`list`/`show`
+  работают всегда.
+- **Пути.** `paths.TASKS_DIR = "tasks"`, `resolve_tasks_path(profile)` =
+  `resolve_home(profile) / "tasks"` (каталог только вычисляется, на диске не
+  создаётся).
+- **OpenSpec change `prokop-task-engine`.** Новые capability `tasks` (модель/статусы/
+  переходы, store/journal, секция `tasks`, движок/runner, CLI, коды `0/1/2/3`,
+  идемпотентность/lease/recover, границы с `orchestrator`/`cron`/`graph`/`subagents`)
+  и дельта `cli` (подкоманды `tasks`).
+- **Версия пакета — 0.15.0** (`pyproject.toml`, `prokop.__version__`); новых
+  зависимостей нет, схема `state.db` v2 не меняется.
+
+### Примечание
+
+- Волна 1 (TE-01, TE-05): модель/конфиг/пути, OpenSpec change, версия и каркас
+  документации. Хранилище и журнал (TE-02), движок (TE-03), CLI (TE-04) и финальные
+  счётчики тестов (TE-06) закрываются следующими волнами 0.15.0.
+
 ## [0.14.0] - 2026-12-15
 
 ### Добавлено

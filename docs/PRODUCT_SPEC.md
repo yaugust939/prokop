@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.14.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.15.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 2967 юнит-тестами (3 skipped, собрано 2970) и проверкой установки в контейнере.
+(`openspec/`), покрыто 3079 юнит-тестами (3 skipped, собрано 3082; волна 1 0.15.0, финальный счётчик — TE-06) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -55,6 +55,24 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `on_tool_result`/`on_turn_end`/`on_session_end` с очередью, таймаутом,
   сливом и изоляцией ошибок (`command`/`exec`/`plugins` не исполняются);
   `usage.{retries,provider_switches,trace_path}` в `turn --json` всегда.
+- **Task Engine (`tasks`, 0.15.0, opt-in)**: отдельный пакет `tasks/` и каталог
+  `<профиль>/tasks/` (реестр `tasks.json` атомарно под блокировкой,
+  `journal/<id>.jsonl`, `results/<id>.txt`; `orchestrator/tasks.json` не
+  участвует). Модель `Task` с 9 статусами (`created`, `planned`, `running`,
+  `waiting`, `review`, `completed`, `failed`, `cancelled`, `paused`),
+  терминальные `completed`/`failed`/`cancelled`, жёсткая таблица переходов и
+  условные правила (готовые `needs`, retry `failed → planned` при
+  `attempts < max_attempts`, `recover` зависшей `running` → `failed`),
+  зависимости `needs` — DAG, `task_id` `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` без
+  `..`, в записи только `prompt_hash = sha256[:16]`; строгая секция `tasks`
+  (`enabled=false`, `max_parallel` 1..3, `max_attempts` 1..10,
+  `max_wall_s=1800`, `review=false`, `max_tasks=1000`, `retention_days=30`,
+  `stale_after_s=3600`); движок одного хода (`executor: "turn"`, lease,
+  идемпотентность, `max_parallel`, `max_wall_s`, `deadline`, `budget`, `review`,
+  пауза гейта `waiting` + `resume`, `recover`); CLI
+  `tasks add|list|show|run|resume|pause|cancel|retry|recover` (коды `0/1/2/3`;
+  `add`/`list`/`show` без opt-in и без сети; `run`/`resume` требуют
+  `tasks.enabled: true`).
 - **Транспорт (`transport`)**: вызовы модели в режиме `chat_completions`
   (сериализация tool_calls в OpenAI-формат для корректного кругового вызова).
 - **Гейты и журнал (`gates`, `runs`)**: durable-пауза подтверждения в
@@ -127,7 +145,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 2967 юнит-тестов passed (3 skipped, собрано 2970; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 3079 юнит-тестов passed (3 skipped, собрано 3082; на Linux/macOS — 2 skipped; волна 1 0.15.0, финальный счётчик — TE-06); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -179,6 +197,12 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   тела ответа в трассу — следующий шаг); при `router.enabled: true` без явных
   `--provider/--model` `providers.fallback` игнорируется (владеет
   `RoutedTransport`).
+- Task Engine (0.15.0) — **opt-in** (`tasks.enabled: false`; без секции каталог
+  `tasks/` не создаётся, поведение 0.14.0 сохранено). Исполнитель только
+  `turn` — один существующий ход; `graph`/`subagent`/shell, демон/расписание,
+  слияние с `cron` и `orchestrator`, MCP-инструменты задач — вне 0.15.0.
+  Схема `state.db` v2 не меняется, новых зависимостей нет; секреты в журнале и
+  выводе маскируются `***`; `run`/`resume` без `tasks.enabled: true` — код `1`.
 
 ## 8. Роадмап
 
@@ -260,6 +284,14 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `provider_switches`/`trace_path` всегда (`0/0/null`). Ограничения:
   hooks-команды/плагины не исполняются, стриминга/`stream_reset` нет,
   `ReplayTransport` требует `capture: full` с телом ответа.
+- **0.15** — Task Engine (**opt-in**, `prokop-task-engine`): отдельный пакет
+  `tasks/` и каталог `<профиль>/tasks/`, 9 статусов и жёсткие переходы, DAG
+  зависимостей `needs`, строгая секция `tasks`, реестр/журнал/результаты, движок
+  одного хода (`executor: turn`, lease/идемпотентность/`recover`), CLI
+  `tasks add|list|show|run|resume|pause|cancel|retry|recover` с кодами
+  `0/1/2/3`; `add`/`list`/`show` без opt-in. Ограничения: нет исполнителей
+  `graph`/`subagent`/shell, демона/расписаний, MCP-инструментов задач;
+  `orchestrator`/`cron`/`graph`/`subagents` и `state.db` не тронуты.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

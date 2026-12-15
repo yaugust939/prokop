@@ -88,6 +88,16 @@
 > `doctor --live`, аддитивный `usage`. В очереди остался Task Engine;
 > hooks-команды/плагины, стриминг/`stream_reset` и восстановление после аварии
 > процесса — вне 0.14.0.
+>
+> **Примечание (2026-12-15, релиз 0.15.0):** **Task Engine** — последний пункт
+> P2 — сделан (`prokop-task-engine`, opt-in `tasks.enabled: false`): отдельный
+> пакет `tasks/` и каталог `<профиль>/tasks/` (реестр `tasks.json`, журнал,
+> результаты), 9 статусов и жёсткая таблица переходов, DAG зависимостей `needs`,
+> движок одного хода (`executor: turn`, lease/идемпотентность/`recover`), CLI
+> `tasks add|list|show|run|resume|pause|cancel|retry|recover` с кодами 0/1/2/3
+> (`add`/`list`/`show` без opt-in); `orchestrator/tasks.json`, `cron`, `graph`,
+> `subagents` и `state.db` v2 не тронуты. Вне 0.15.0: исполнители
+> `graph`/`subagent`/shell, демон/расписание, MCP-инструменты задач.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
