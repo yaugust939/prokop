@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # doctor
     doctor_p = sub.add_parser("doctor", help="проверить окружение профиля")
+    doctor_p.add_argument(
+        "--live",
+        action="store_true",
+        help="пробный запрос к провайдеру (расходует токены; без флага сеть не используется)",
+    )
     _add_json_flag(doctor_p)
 
     # config show
@@ -117,6 +122,29 @@ def build_parser() -> argparse.ArgumentParser:
     providers_sub = providers_p.add_subparsers(dest="providers_command", metavar="<подкоманда>")
     providers_list_p = providers_sub.add_parser("list", help="перечислить провайдеры")
     _add_json_flag(providers_list_p)
+    providers_health_p = providers_sub.add_parser(
+        "health", help="состояние кулдаунов и нерабочих ключей (без сети)"
+    )
+    _add_json_flag(providers_health_p)
+
+    # trace: локальный просмотр и экспорт трассы хода (без сети и ключа)
+    trace_p = sub.add_parser("trace", help="трасса хода: просмотр и экспорт")
+    trace_sub = trace_p.add_subparsers(dest="trace_command", metavar="<подкоманда>")
+    trace_show_p = trace_sub.add_parser("show", help="показать хронологию трассы")
+    trace_show_p.add_argument("session_id", help="идентификатор сессии или хода")
+    trace_show_p.add_argument("--type", dest="event_type", help="фильтр по типу события")
+    trace_show_p.add_argument("--turn", dest="turn_id", help="фильтр по ходу (turn_id)")
+    _add_json_flag(trace_show_p)
+    trace_export_p = trace_sub.add_parser("export", help="выгрузить трассу")
+    trace_export_p.add_argument("session_id", help="идентификатор сессии или хода")
+    trace_export_p.add_argument(
+        "--format",
+        dest="format",
+        choices=("md", "jsonl"),
+        default="md",
+        help="формат экспорта (по умолчанию md)",
+    )
+    _add_json_flag(trace_export_p)
 
     # models: каталог и предпросмотр маршрута (без сети и ключа)
     models_p = sub.add_parser("models", help="модельный роутер: модели и маршруты")
@@ -392,7 +420,7 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
     command = args.command
 
     if command == "doctor":
-        return commands.doctor(ctx)
+        return commands.doctor(ctx, live=bool(getattr(args, "live", False)))
 
     if command == "config":
         sub = _require_subcommand(args.config_command, "config", "show")
@@ -433,10 +461,27 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         raise CliError(f"неизвестная подкоманда skills {sub!r}", EXIT_USAGE)
 
     if command == "providers":
-        sub = _require_subcommand(args.providers_command, "providers", "list")
+        sub = _require_subcommand(args.providers_command, "providers", "list|health")
         if sub == "list":
             return commands.providers_list(ctx)
+        if sub == "health":
+            return commands.providers_health(ctx)
         raise CliError(f"неизвестная подкоманда providers {sub!r}", EXIT_USAGE)
+
+    if command == "trace":
+        sub = _require_subcommand(
+            args.trace_command, "trace", "show <id>|export <id> [--format md|jsonl]"
+        )
+        if sub == "show":
+            return commands.trace_show(
+                ctx,
+                args.session_id,
+                event_type=args.event_type,
+                turn_id=getattr(args, "turn_id", None),
+            )
+        if sub == "export":
+            return commands.trace_export(ctx, args.session_id, format=args.format)
+        raise CliError(f"неизвестная подкоманда trace {sub!r}", EXIT_USAGE)
 
     if command == "models":
         sub = _require_subcommand(

@@ -488,13 +488,25 @@ def test_turn_router_disabled_json_identical_0_10(tmp_path):
     assert data["api_calls"] == 1
     assert "route" not in data
     usage = data["usage"]
-    assert set(usage) == {"iterations", "tokens_in", "tokens_out", "tool_calls", "wall_s"}
+    assert set(usage) == {
+        "iterations",
+        "tokens_in",
+        "tokens_out",
+        "tool_calls",
+        "wall_s",
+        "retries",
+        "provider_switches",
+        "trace_path",
+    }
     assert usage == {
         "iterations": 1,
         "tokens_in": 11,
         "tokens_out": 22,
         "tool_calls": 2,
         "wall_s": 0.25,
+        "retries": 0,
+        "provider_switches": 0,
+        "trace_path": None,
     }
 
 
