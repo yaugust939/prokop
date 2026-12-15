@@ -1,15 +1,31 @@
 # turn-trace
 
-Структурированная трасса хода: схема событий, запись, редакция секретов, ретеншн, CLI и сводка использования.
+Структурированная opt-in трасса хода: включение, схема событий, запись, редакция секретов, усечение, ретеншн, CLI и сводка использования.
 
 ## ADDED Requirements
 
+### Requirement: Opt-in включение трассы
+
+Трасса SHALL быть выключена по умолчанию (`trace.enabled: false`). Без секции `trace` каталог `~/.prokop/<профиль>/traces/` MUST NOT создаваться, запись не ведётся, побочных эффектов нет. При `trace.enabled: true` режим захвата по умолчанию — `capture: redacted`; допустимые режимы `metadata|redacted|full`. Неизвестный ключ секции, неверный режим захвата или неположительные `retention_days`/`max_mb`/`max_value_bytes` MUST давать `ConfigError`.
+
+#### Scenario: Секции trace нет
+- **WHEN** в конфигурации профиля отсутствует секция `trace`
+- **THEN** каталог `traces/` не создаётся, трасса не пишется, `usage.trace_path` равен `null`
+
+#### Scenario: Трасса включена без capture
+- **WHEN** задано только `trace.enabled: true`
+- **THEN** используется `capture: redacted`
+
+#### Scenario: Неверный режим захвата
+- **WHEN** `trace.capture` равен значению вне `metadata|redacted|full`
+- **THEN** разбор конфигурации завершается `ConfigError`
+
 ### Requirement: Схема событий трассы
 
-Ядро SHALL записывать трассу хода как JSONL-файл `~/.prokop/<профиль>/traces/<session_id>.jsonl`; каждая строка SHALL содержать поля `v`, `ts`, `session_id`, `turn_id`, `parent_turn_id`, `depth`, `seq`, `type`. Типы событий: `turn_start`, `model_call`, `retry`, `provider_switch`, `tool_call`, `compression`, `hook_error`, `turn_end`.
+Ядро SHALL записывать трассу хода как JSONL-файл `~/.prokop/<профиль>/traces/<session_id>.jsonl` (только при включённой трассе); каждая строка SHALL содержать поля `v`, `ts`, `session_id`, `turn_id`, `parent_turn_id`, `depth`, `seq`, `type`. Типы событий: `turn_start`, `model_call`, `retry`, `provider_switch`, `tool_call`, `compression`, `hook_error`, `turn_end`.
 
 #### Scenario: Полный ход
-- **WHEN** завершён ход с двумя вызовами модели и одним инструментом
+- **WHEN** завершён ход с двумя вызовами модели и одним инструментом при `trace.enabled: true`
 - **THEN** в трассе есть `turn_start`, два `model_call`, один `tool_call` и `turn_end`, а `seq` строго возрастает
 
 #### Scenario: Версия схемы
@@ -41,15 +57,15 @@
 - **THEN** ход завершается успешно, ошибка записана в лог процесса
 
 #### Scenario: Трассировка выключена
-- **WHEN** трассировщик не передан (значение по умолчанию в тестах)
-- **THEN** накладных расходов на запись нет, поведение хода прежнее
+- **WHEN** `trace.enabled: false` (значение по умолчанию)
+- **THEN** накладных расходов на запись нет, каталог `traces/` не создаётся, поведение хода прежнее
 
 ### Requirement: Режимы захвата
 
-Конфигурация SHALL поддерживать `trace.capture`: `metadata` (без аргументов и текстов), `redacted` (по умолчанию: значения усечены, секреты вырезаны) и `full` (полные тексты, включается явно).
+Конфигурация SHALL поддерживать `trace.capture`: `metadata` (без аргументов и текстов), `redacted` (по умолчанию при включении: значения усечены, секреты вырезаны) и `full` (полные тексты, включается явно).
 
 #### Scenario: Режим по умолчанию
-- **WHEN** `trace.capture` не задан
+- **WHEN** `trace.enabled: true`, а `trace.capture` не задан
 - **THEN** используется `redacted`
 
 #### Scenario: Только метаданные
@@ -70,7 +86,7 @@
 
 ### Requirement: Усечение больших значений
 
-В режиме `redacted` значения длиннее порога (по умолчанию 2 КБ) SHALL записываться усечёнными вместе с длиной и sha256 полного значения.
+В режиме `redacted` значения длиннее порога `trace.max_value_bytes` (по умолчанию 2048) SHALL записываться усечёнными вместе с длиной и sha256 полного значения.
 
 #### Scenario: Большой результат инструмента
 - **WHEN** результат инструмента занимает 1 МБ
@@ -78,7 +94,7 @@
 
 ### Requirement: Ретеншн
 
-Ядро SHALL удалять трассы старше `trace.retention_days` (по умолчанию 30) и при превышении `trace.max_mb` (по умолчанию 500) удалять самые старые файлы; очистка SHALL выполняться при старте процесса, в гейтвее дополнительно раз в сутки.
+При включённой трассе ядро SHALL удалять трассы старше `trace.retention_days` (по умолчанию 30) и при превышении `trace.max_mb` (по умолчанию 500) удалять самые старые файлы; очистка SHALL выполняться при старте процесса, в гейтвее дополнительно раз в сутки. Без включённой трассы чистка не создаёт каталог `traces/`.
 
 #### Scenario: Превышение размера
 - **WHEN** суммарный размер трасс превышает лимит
@@ -106,15 +122,19 @@
 
 ### Requirement: Сводка использования в результате хода
 
-`prokop turn --json` SHALL включать блок `usage` с полями `iterations`, `tool_calls`, `tokens_in`, `tokens_out`, `retries`, `provider_switches`, `wall_s`, `trace_path`. Значения токенов SHALL браться из уже разобранной транспортом статистики (`prompt_tokens`/`completion_tokens`), а недоступные значения SHALL быть `null`. Добавление блока SHALL NOT ломать существующих потребителей вывода.
+`prokop turn --json` SHALL включать блок `usage` с полями `iterations`, `tool_calls`, `tokens_in`, `tokens_out`, `retries`, `provider_switches`, `wall_s`, `trace_path`. Поля `retries`, `provider_switches`, `trace_path` SHALL присутствовать всегда (`0`, `0`, `null` без новых секций). Значения токенов SHALL браться из уже разобранной транспортом статистики (`prompt_tokens`/`completion_tokens`), а недоступные значения SHALL быть `null`. Добавление блока SHALL NOT ломать существующих потребителей вывода; старые поля `usage` не меняются. Без новых секций запросы к модели байт-идентичны, побочных эффектов нет.
 
 #### Scenario: Потребитель бенчмарка
 - **WHEN** адаптер `prokop` в бенчмарке читает вывод хода
-- **THEN** он получает итерации, токены и число вызовов инструментов из блока `usage`
+- **THEN** он получает итерации, токены и число вызовов инструментов из блока `usage`, а также `retries`, `provider_switches`, `trace_path`
 
 #### Scenario: Старый потребитель
-- **WHEN** скрипт читает только прежние поля вывода (`response`, `model`, `provider`, `api_calls`)
+- **WHEN** скрипт читает только прежние поля вывода (`response`, `model`, `provider`, `api_calls`) и прежние поля `usage`
 - **THEN** его поведение не меняется
+
+#### Scenario: Новых секций нет
+- **WHEN** секции `providers`, `trace`, `hooks` отсутствуют
+- **THEN** `usage.retries == 0`, `usage.provider_switches == 0`, `usage.trace_path is null`
 
 ### Requirement: Воспроизведение для тестов
 

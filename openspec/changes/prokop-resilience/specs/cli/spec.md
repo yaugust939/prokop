@@ -1,12 +1,12 @@
 # cli (delta)
 
-Новые локальные команды и расширение вывода хода: блок `usage` в `turn --json`, `providers health`, `trace show|export`, расширенный `doctor`.
+Новые локальные команды и расширение вывода хода: аддитивные поля `usage` в `turn --json`, `providers health`, `trace show|export`, расширенный `doctor`.
 
 ## MODIFIED Requirements
 
 ### Requirement: Ход агента
 
-Команда `turn` SHALL выполнять один ход агента через модель, выбранную в конфигурации профиля, и выводить итоговый ответ. При отсутствии ключа модели команда MUST завершаться с кодом `1` и понятным сообщением, не выполняя сетевых вызовов. При флаге `--json` вывод SHALL содержать прежние поля (`response`, `model`, `provider`, `api_calls`) и блок `usage` с полями `iterations`, `tool_calls`, `tokens_in`, `tokens_out`, `retries`, `provider_switches`, `wall_s`, `trace_path`; недоступные значения SHALL быть `null`, а добавление блока SHALL NOT ломать старых потребителей.
+Команда `turn` SHALL выполнять один ход агента через модель, выбранную в конфигурации профиля, и выводить итоговый ответ. При отсутствии ключа модели команда MUST завершаться с кодом `1` и понятным сообщением, не выполняя сетевых вызовов. При флаге `--json` вывод SHALL содержать прежние поля (`response`, `model`, `provider`, `api_calls`) и блок `usage` с полями `iterations`, `tool_calls`, `tokens_in`, `tokens_out`, `retries`, `provider_switches`, `wall_s`, `trace_path`. Поля `retries`, `provider_switches`, `trace_path` SHALL присутствовать всегда (без новых секций — `0`, `0`, `null`); недоступные значения SHALL быть `null`, а добавление блока SHALL NOT ломать старых потребителей. Без новых секций конфигурации запросы к модели MUST оставаться байт-идентичными, а побочных эффектов (каталог `traces/`, `state/health.json`, hooks) быть не должно; прежние поля `usage` не меняются.
 
 #### Scenario: Успешный ход
 - **WHEN** ключ модели доступен и модель отвечает
@@ -18,7 +18,15 @@
 
 #### Scenario: Машинный вывод с usage
 - **WHEN** выполняется `prokop turn --json`
-- **THEN** в JSON есть блок `usage` с итерациями и токенами, а старые поля сохранены
+- **THEN** в JSON есть блок `usage` с итерациями и токенами, а старые поля и старые поля `usage` сохранены
+
+#### Scenario: Без новых секций конфигурации
+- **WHEN** секции `providers`, `trace`, `hooks` отсутствуют
+- **THEN** `usage.retries == 0`, `usage.provider_switches == 0`, `usage.trace_path is null`, запросы к модели байт-идентичны 0.13.0
+
+#### Scenario: Трасса включена
+- **WHEN** `trace.enabled: true` и ход завершён
+- **THEN** `usage.trace_path` указывает на файл трассы хода, а при выключенной трассе равен `null`
 
 ### Requirement: Инспекция навыков и провайдеров
 
@@ -51,3 +59,15 @@
 #### Scenario: Пробный запрос только с --live
 - **WHEN** выполняется `prokop doctor` без флага `--live`
 - **THEN** сетевых запросов к провайдерам не выполняется
+
+#### Scenario: Предупреждения doctor
+- **WHEN** `router.enabled: true` и задан `providers.fallback`, либо в `hooks` указаны `command`/`exec`/`plugins`
+- **THEN** `doctor` выводит предупреждение, не исполняет hook-команду и не обращается к сети
+
+#### Scenario: Ссылка на ключ не разрешима
+- **WHEN** в `providers.<имя>.keys` указана переменная окружения, которой нет
+- **THEN** `doctor` сообщает имя переменной и завершается кодом `1`, не раскрывая значений ключей
+
+#### Scenario: Просмотр трассы
+- **WHEN** выполнено `prokop trace show <session> --type tool_call` или `prokop trace export <session> --format jsonl|md`
+- **THEN** выводятся только события инструментов в порядке `seq` (или экспорт трассы), без сети и ключа; при отсутствии трассы команда завершается кодом `1` с понятным сообщением
