@@ -93,6 +93,8 @@ prokop tui                           # терминальный интерфей
 prokop sessions list|show|search     # сессии профиля
 prokop skills list                   # навыки
 prokop providers list                # провайдеры моделей
+prokop providers health              # кулдауны и нерабочие ключи (без сети)
+prokop trace show|export <сессия>    # просмотр и экспорт трассы хода (opt-in)
 prokop cron list|add|tick            # планировщик
 prokop mcp list|tools|call           # внешние MCP-серверы
 prokop checkpoints list|create|restore|prune   # снимки состояния и откат
@@ -102,10 +104,84 @@ prokop graph validate|run|resume|show   # граф шагов: проверка,
 ```
 
 Локальные команды (`doctor`, `config`, `sessions`, `skills`, `providers`,
-`cron`, `mcp`, `checkpoints`, `security`, `memory`) работают без ключа модели и
-без сети. Флаг `--json` даёт машиночитаемый вывод, коды возврата пригодны для
-скриптов: `0` — успех, `1` — ошибка пользователя/конфигурации, `2` — ошибка
-исполнения.
+`trace`, `cron`, `mcp`, `checkpoints`, `security`, `memory`) работают без ключа
+модели и без сети. Флаг `--json` даёт машиночитаемый вывод, коды возврата
+пригодны для скриптов: `0` — успех, `1` — ошибка пользователя/конфигурации,
+`2` — ошибка исполнения.
+
+## Отказоустойчивость провайдеров (0.14.0)
+
+Без новых секций конфигурации поведение прежнее: запросы к модели
+байт-идентичны, `traces/` не создаётся, `state/health.json` не пишется.
+Секции включаются явно:
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+providers:
+  retry:
+    max_attempts: 3          # попыток на вызов (владелец ретраев — ResilientTransport)
+    base_s: 1.0              # экспоненциальный бэкофф с полным jitter
+    cap_s: 30.0
+    retry_after_cap_s: 60.0  # учитывать Retry-After не дольше этого потолка
+  deepseek:
+    keys: [env:DEEPSEEK_API_KEY_2, DEEPSEEK_API_KEY_3]  # только имена переменных
+    key_strategy: fill_first                            # fill_first | round_robin
+  fallback:
+    chain:
+      - {provider: deepseek-alt, model: deepseek-v4-flash}
+      - {provider: backup, model: some-model}
+    triggers: [rate_limit, transient, network, auth]    # invalid/context запрещены
+    cooldown_s: 60
+    max_cooldown_s: 600
+    max_wait_s: 120
+  trace:
+    enabled: true            # opt-in; по умолчанию false
+    capture: redacted        # metadata | redacted | full
+    retention_days: 30
+    max_mb: 500
+    max_value_bytes: 2048
+  hooks:
+    queue_size: 1000         # асинхронная очередь наблюдателей
+    timeout_s: 30
+    drain_timeout_s: 10
+```
+
+- **Пул ключей:** `profile.env_vars` и `providers.<имя>.keys` задают
+  переменные окружения (ссылки `env:ИМЯ` или имя переменной); значения ключей
+  в конфиге запрещены (`ConfigError`), в логах/трассе/`health` — только
+  `key_id` (первых 8 символов sha256). На 429 ключ уходит на кулдаун и берётся
+  следующий без ожидания; 401/403 помечает ключ нерабочим до перезапуска.
+- **Фолбэк-цепочка:** после исчерпания попыток и ключей по триггеру
+  переключается на следующую пару `provider/model`; внутри хода запасной
+  провайдер залипает, новый ход снова начинается с первичного (если тот не на
+  кулдауне). Системный промпт и история не меняются.
+- **Роутер:** при `router.enabled: true` без явных `--provider/--model`
+  переключением владеет `RoutedTransport`, а `providers.fallback` игнорируется
+  (`doctor` предупреждает); с явными флагами роутер обходится и применяется
+  `providers.fallback`.
+- **Трасса хода (opt-in):** JSONL-события `turn_start`, `model_call`, `retry`,
+  `provider_switch`, `tool_call`, `compression`, `hook_error`, `turn_end` в
+  `~/.prokop/<профиль>/traces/<session_id>.jsonl`; секреты редактируются на
+  записи во всех режимах, `redacted` — умолчание при включении.
+- **Hooks:** `on_tool_result`, `on_turn_end`, `on_session_end` —
+  наблюдатели из кода; `command`/`exec`/`plugins` в конфиге не исполняются и
+  предупреждаются в `doctor`.
+
+```bash
+prokop providers health --json       # без сети и ключа, только key_id
+prokop trace show <сессия> --type tool_call --turn <id> --json
+prokop trace export <сессия> --format md      # или jsonl
+prokop doctor                        # без сети: цепочка, ссылки ключей, трасса, hooks
+prokop doctor --live                 # пробный запрос к провайдерам (расходует токены)
+```
+
+`prokop turn --json` всегда содержит в `usage` поля `retries`,
+`provider_switches` и `trace_path` (`0`, `0`, `null`, если новые секции не
+заданы). Ошибки провайдера классифицируются (`rate_limit`, `auth`,
+`transient`, `network`, `invalid`, `context`), инструменты не исполняются
+повторно при повторах/переключении. Ограничения: hooks-команды и плагины не
+загружаются, стриминг токенов в транспорте и `stream_reset` вне 0.14,
+`session_model_usage` схема не меняется.
 
 ## Внешние MCP-серверы
 
@@ -335,7 +411,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **2563 passed**, 3 skipped (собрано 2566; на Linux/macOS — 2 skipped).
+На момент публикации — **2942 passed**, 3 skipped (собрано 2945; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

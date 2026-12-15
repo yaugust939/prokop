@@ -6,7 +6,7 @@
 ## Метод
 
 - **prokop**: исходники `src/prokop` (~7.7 тыс. строк) и пакета доступа
-  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 2563 passed (3 skipped),
+  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 2942 passed (3 skipped),
   поведенческие спеки в `openspec/specs`.
 - **Аналог**: публичная документация и агентский гайд зрелого
   аналогичного ядра (разделы возможностей и платформы обмена сообщениями).
@@ -25,7 +25,7 @@
 | Навыки (процедурная память) | `skills/*` | структура, доступ, самоулучшение, куратор жизненного цикла |
 | Память | `memory/*` | контракт провайдеров, менеджер, впрыск контекста |
 | Сессии и поиск | `store/*` | SQLite + FTS5, переносимость |
-| Провайдеры моделей | `providers/*`, `transport/*` | профили, реестр, смена модели без правки кода |
+| Провайдеры моделей | `providers/*`, `transport/*` | профили, реестр, смена модели без правки кода; **устойчивость (0.14.0, opt-in)**: `ProviderError` (`rate_limit`/`auth`/`transient`/`network`/`invalid`/`context`), единый владелец ретраев `ResilientTransport` (jitter, `Retry-After`, `max_wait_s`), пул ключей, фолбэк-цепочка, `state/health.json`; при `router.enabled` без явных флагов переключением владеет `RoutedTransport` |
 | Сжатие контекста | `loop/compressor.py` | есть; у аналога — с кэшированием промпта |
 | Планировщик | `cron/*` | разбор расписаний, тикер, «без агента», доставка, переживание перезапуска |
 | Делегирование | `subagents/*` | W10 (0.4.0): инструмент `delegate` (набор `subagents`, по умолчанию выключен), изоляция, роли лист/оркестратор, глубина 1..5, бюджеты ребёнка/дерева в исполнении, сессионная доставка сводки, read-only `inherit` |
@@ -56,12 +56,12 @@
 | Checkpoints и откат | `checkpoints-and-rollback.md` | **закрыт**: `prokop checkpoints` — снимки путей, откат со страховочным снимком, потолки и игнорирование; инструмент `checkpoint` для агента | — |
 | Web-search / X-search / browser | `web-search.md`, `x-search.md`, `browser.md` | нет (есть у хоста opencode) | **P2** |
 | Vision / TTS / voice / wake-word / image-gen | 5 разделов | **частично (0.13.0)**: голос opt-in — STT/TTS `http` OpenAI-совместимый и `command`, `VoiceService`/`VoiceIngest`, входящий голос Telegram → транскрипт, CLI `voice transcribe|say`, чек `doctor`; нет ответа голосом в мессенджерах, MAX/VK аудио, микрофона/стриминга, wake-word; vision — слот `auxiliary.vision` | **P2** (частично) |
-| Плагины и hooks | `plugins.md`, `hooks.md` | нет | **P2** |
+| Плагины и hooks | `plugins.md`, `hooks.md` | **частично (0.14.0)**: hooks-наблюдатели `on_tool_result`/`on_turn_end`/`on_session_end` из кода (асинхронная очередь, таймаут, слив, изоляция ошибок); `command`/`exec`/`plugins` из конфига не исполняются (предупреждение `doctor`); сторонние плагины — нет | **P2** (частично) |
 | API-server (OpenAI-совместимый) | `api-server.md` | нет | **P2** |
 | Web-dashboard | `web-dashboard.md` | нет | **P2** |
 | ACP | `acp.md` | нет | **P2** |
-| Credential pools | `credential-pools.md` | нет | **P2** |
-| Fallback-провайдеры, роутинг | `fallback-providers.md`, `provider-routing.md` | реестр есть, роутинга/фолбэка нет | **P2** |
+| Credential pools | `credential-pools.md` | **закрыт (0.14.0)**: `providers.<имя>.keys` (`env:ИМЯ`)/`env_vars`/`key_strategy: fill_first\|round_robin`, 429 → следующий ключ без ожидания, 401/403 → ключ нерабочий, `key_id=sha256[:8]` без значений секретов, `prokop providers health` | — |
+| Fallback-провайдеры, роутинг | `fallback-providers.md`, `provider-routing.md` | **закрыт (0.14.0 + 0.11.0)**: `providers.fallback.chain`/`triggers`/кулдауны/залипание в ходе, `state/health.json`, классификация ошибок и `Retry-After`; роутинг — `routing/*` (0.11.0), при `router.enabled: true` без явных флагов владеет `RoutedTransport`, с явными — `providers.fallback` | — |
 | Code-execution (песочница кода) | `code-execution.md` | нет | **P2** |
 | LSP | `lsp.md` | нет | **P2** |
 | Batch-processing, deliverable-mode | 2 раздела | нет | **P2** |
@@ -97,6 +97,9 @@
 | Реализации контрактов | `prokop-integrations` | файловый провайдер памяти (постоянная память профиля + инструменты) и адаптер Telegram (полный контракт платформы); `memory.provider` наконец подключён |
 | Адаптер MAX | `max-adapter` | полноценная реализация контракта платформы для российского мессенджера: подключение, отправка с разбиением, индикатор набора, медиа в два шага, длинный опрос с указателем, нормализация событий, адресация диалога через `user:` |
 | Контейнерный бэкенд | `prokop-docker-backend` | Docker **opt-in**: секция `backends`, одноразовый контейнер на команду, уровни `restricted`/`workspace`/`privileged`, окружение по именам, `cwd` в `/workspace`, выбор бэкенда профилем для `run_command`/`until_bash`, чек `doctor`. Серверлесс остаётся гэпом |
+| Провайдеры: фолбэк и пул ключей | `prokop-resilience` | `providers.fallback.chain` с триггерами и кулдаунами, `providers.<имя>.keys`/`env_vars`/`key_strategy`, `ResilientTransport` как единственный владелец ретраев (jitter + `Retry-After`), `ProviderError` с категориями, `state/health.json`, `providers health`; при `router.enabled` без явных флагов `providers.fallback` игнорируется |
+| Трасса хода (opt-in) | `prokop-resilience` | `trace.enabled: false` по умолчанию; JSONL в `traces/` с событиями `turn_start`/`model_call`/`retry`/`provider_switch`/`tool_call`/`compression`/`hook_error`/`turn_end`, редакция секретов на записи (`metadata`/`redacted`/`full`), ретеншн, `trace show|export` (`--turn`/`--type`/`--format`), `usage.trace_path` |
+| Hooks жизненного цикла (наблюдатели) | `prokop-resilience` | `on_tool_result`/`on_turn_end`/`on_session_end` из кода, ограниченная очередь, таймаут, слив (`drain_timeout_s`), изоляция ошибок (`hook_error`); `command`/`exec`/`plugins` из конфига не исполняются — остаётся гэпом |
 
 ## Как закрывать
 

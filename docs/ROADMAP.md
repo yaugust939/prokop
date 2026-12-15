@@ -78,6 +78,16 @@
 > `voice transcribe|say`, чек `voice` в `doctor` без сети. В очереди остался
 > Task Engine; ответ голосом в мессенджерах, MAX/VK аудио, микрофон и
 > wake-word — вне 0.13.0.
+>
+> **Примечание (2026-12-15, релиз 0.14.0):** **отказоустойчивость** сделана
+> в ядре (`prokop-resilience`, opt-in секции `providers`/`trace`/`hooks`):
+> классификация ошибок и `Retry-After`, `ResilientTransport` как единый
+> владелец ретраев, пул ключей, `providers.fallback.chain` с кулдаунами и
+> `state/health.json`, трасса хода JSONL (`trace.enabled: false`), hooks-
+> наблюдатели, `exec_id`; CLI `providers health`, `trace show|export`,
+> `doctor --live`, аддитивный `usage`. В очереди остался Task Engine;
+> hooks-команды/плагины, стриминг/`stream_reset` и восстановление после аварии
+> процесса — вне 0.14.0.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

@@ -1124,6 +1124,110 @@ SSH), определяет секция `backends` профиля — см. ра
 «Терминальный бэкенд (SSH, opt-in)» (argv, `remote_workdir`, коды 255,
 `doctor` без сети, нет синхронизации воркспейса).
 
+### Отказоустойчивость (провайдеры, ключи, трасса, hooks)
+
+Новые секции профиля — строгие и **opt-in**; без них поведение 0.13.0
+сохраняется (те же запросы к модели, `traces/` не создаётся, `state/health.json`
+не пишется, hooks без наблюдателей не запускают потоков).
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+providers:
+  retry:
+    max_attempts: 3          # попыток на один вызов модели (ретраи — в ResilientTransport)
+    base_s: 1.0
+    cap_s: 30.0
+    retry_after_cap_s: 60.0
+  deepseek:
+    env_vars: [DEEPSEEK_API_KEY]
+    keys: [env:DEEPSEEK_API_KEY_2, DEEPSEEK_API_KEY_3]  # имена переменных, не значения
+    key_strategy: fill_first    # fill_first | round_robin
+  fallback:
+    chain:
+      - {provider: deepseek-alt, model: deepseek-v4-flash}
+      - {provider: backup, model: some-model}
+    triggers: [rate_limit, transient, network, auth]  # invalid и context запрещены
+    cooldown_s: 60
+    max_cooldown_s: 600
+    max_wait_s: 120
+trace:
+  enabled: true               # по умолчанию false
+  capture: redacted           # metadata | redacted | full
+  retention_days: 30
+  max_mb: 500
+  max_value_bytes: 2048
+hooks:
+  queue_size: 1000
+  timeout_s: 30
+  drain_timeout_s: 10
+```
+
+**Классификация ошибок.** `providers/errors.py`: `ProviderError` с категориями
+`rate_limit` (429, `Retry-After`), `auth` (401/403), `transient` (5xx/408/
+таймаут ответа), `network` (разрыв/DNS/TLS), `invalid` (прочие 4xx),
+`context` (400/413 с признаком превышения контекста). `invalid` и `context` не
+повторяются и не переключают провайдера. `str`/`repr` ошибки не содержат
+значений ключей.
+
+**Ретраи и фолбэк.** Единственный владелец ретраев — `ResilientTransport`
+(цикл делает одну попытку при `handles_retries=True`): полный jitter
+`[0, min(cap_s, base_s·2^n)]`, `Retry-After` с потолком
+`retry_after_cap_s`, общий потолок `fallback.max_wait_s` в бюджете настенных
+часов. 429 → ключ на кулдаун, следующий ключ берётся без ожидания; 401/403 →
+ключ помечается нерабочим. После исчерпания попыток/ключей — переход по
+`fallback.chain` по `triggers`; провайдер на кулдауне с удвоением до
+`max_cooldown_s` (состояние best-effort в `state/health.json`). Внутри хода
+запасной провайдер залипает, новый ход снова начинается с первичного; системный
+промпт и история побайтово те же, имя модели в стабильный префикс не входит.
+Инструменты не исполняются повторно (`exec_id`, результат в истории до
+следующего вызова модели).
+
+**Пул ключей.** `providers.<имя>.keys` — ссылки `env:ИМЯ` (или имя переменной),
+плюс существующий `profile.env_vars`. Значения секретов в конфиге отклоняются
+(`ConfigError`). В логах, трассе, health и ошибках — только `key_id`
+(`sha256(value)[:8]`).
+
+**Трасса хода.** При `trace.enabled: true` события пишутся в
+`~/.prokop/<профиль>/traces/<session_id>.jsonl` (append-only, `v=1`, растущий
+`seq`): `turn_start`, `model_call`, `retry`, `provider_switch`, `tool_call`,
+`compression`, `hook_error`, `turn_end`. Режим `capture`: `metadata` (без
+текстов/аргументов), `redacted` (по умолчанию при включении: усечение
+`max_value_bytes` с sha256, редакция секретов), `full` (полные тексты, секреты
+всё равно маскируются). Ошибка записи не прерывает ход; ретеншн по
+`retention_days`/`max_mb` не трогает активный файл. Без писателя событий нет,
+`usage.trace_path = null`.
+
+**Hooks.** `on_tool_result`, `on_turn_end`, `on_session_end` — наблюдатели,
+регистрируемые только кодом; асинхронная очередь (`queue_size`), таймаут
+(`timeout_s`), слив (`drain_timeout_s`) в разовых запусках CLI, изоляция ошибок
+(`hook_error` в трассе). Ключи `command`/`exec`/`plugins` в конфиге не
+исполняются — запоминаются для предупреждения `doctor`; словарь-значение —
+`ConfigError`. Без наблюдателей фоновые задачи не создаются.
+
+**Роутер.** При `router.enabled: true` без явных `--provider/--model`
+переключением владеет `RoutedTransport`, а `providers.fallback` игнорируется
+(`doctor` предупреждает); с явными флагами роутер обходится и применяется
+`providers.fallback`.
+
+**CLI.**
+
+```bash
+prokop providers health [--json]              # кулдауны/нерабочие ключи по key_id, без сети
+prokop trace show <сессия|ход> [--turn ID] [--type tool_call] [--json]
+prokop trace export <сессия|ход> --format md   # или jsonl
+prokop doctor                                  # без сети: цепочка, ссылки ключей, трасса, hooks
+prokop doctor --live                           # пробный запрос (расходует токены, предупреждает)
+```
+
+`prokop turn --json`: в `usage` всегда есть `retries`, `provider_switches`,
+`trace_path` (`0`, `0`, `null` без новых секций); прежние поля и их значения
+сохранены. Отсутствующая трасса в `trace show|export` → код `1`; ссылка на
+незаданную переменную из `providers.<имя>.keys` в `doctor` → код `1` с именем
+переменной (без значений). Ограничения 0.14.0: hooks-команды/плагины из
+конфига не исполняются, стриминг токенов в транспорте и `stream_reset` вне
+релиза, схема `session_model_usage` не меняется, воспроизведение трассы
+требует `capture: full`.
+
 ### Граф и рой: `graph run` за 3 строки
 Граф — python-файл с `build() -> Graph`; CLI проверяет его и исполняет.
 ```bash
@@ -1147,7 +1251,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 2563 passed, 3 skipped
+python -m pytest tests -q        # 2942 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

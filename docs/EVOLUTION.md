@@ -68,6 +68,7 @@
 | **11. Модельный роутер** | пакет `routing/` (**opt-in**, `router.enabled: false`): локальный эвристический классификатор (`text`/`code`/`long_context`/`tools`/`vision`/`subagent`, без сети и LLM), `Router.decide`/`RoutingSession` с маршрутами и причинами пропуска (`no_key`, `unsupported_api`, `no_vision`, `no_context_length`/`context_length`, `no_price`), `RoutedTransport` с fallback по `ErrorKind` (`transient`/`billing` по умолчанию; `local` запрещён), липким кандидатом и байт-стабильным промптом; стоимость по `usage` в единицах `*_per_1k` без валюты; `CostBudget` сессии/дня (`refuse` по умолчанию или `downgrade`) с ledger `<профиль>/usage/cost.json` под `FileLock`; роутинг субагентов по маршруту `subagent` (явный `child_model`/`verify_model` важнее); CLI `models list|route`, `usage`, чек `router` в `doctor`, аддитивные `usage`/`route` в `turn --json`, события `model.route`/`model.fallback`. TUI и явные `--model`/`--provider` без роутера | 5–6 | 0.11.0 |
 | **12. Удалённый бэкенд (P2, SSH)** | `backends.type: ssh` (**opt-in**, секция `backends.ssh`): системный клиент `ssh` через `subprocess` (без paramiko), один процесс на команду (`-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes` по умолчанию), `remote_workdir` с отображением `cwd` и POSIX-цитированием `cd … || { … } && exec …`, env не форвардится; `255` классифицируется по stderr (`network`/`auth`/`host_key`/`identity`/`config`, `host_key` — с `ssh-keyscan`), белый список `-o`, строгая секция `backends.ssh`, чек `doctor` без сети (`ssh -G`); выбор профилем в `run_command` и `until_bash`. Синхронизации воркспейса и `ControlMaster` нет | 3–4 | 0.12.0 |
 | **13. Голос (STT/TTS, opt-in)** | Секция `voice` (**opt-in**, `enabled: false`), строгий конфиг; движки `http` (OpenAI-совместимый: `POST {url}/audio/transcriptions` multipart и `POST {url}/audio/speech` JSON, loopback по умолчанию, внешний URL только с `allow_remote: true`, `Authorization: Bearer` из `token_env`) и `command` (argv без shell, `{input}`/`{language}`/`{output}`, текст TTS на stdin UTF-8, allowlist `engine_env`, `kill_tree` по таймауту, лимит результата 50 MiB); `VoiceService` (stat до чтения, расширения, ≤10000 символов, атомарная запись), `VoiceIngest`; шов гейтвея: Telegram `AUDIO` → `getFile` + скачивание (20 MiB) → транскрипт в ход, ошибка → ответ + `voice_failures`; CLI `voice transcribe|say` (коды 1/2), чек `voice` в `doctor` без сети; MAX/VK — `unsupported`; без ответа голосом в мессенджерах и микрофона | 4–5 | 0.13.0 |
+| **14. Отказоустойчивость (resilience, opt-in)** | Секции `providers`/`trace`/`hooks` (**opt-in**, без них поведение 0.13.0): `ProviderError` с категориями `rate_limit`/`auth`/`transient`/`network`/`invalid`/`context`, `Retry-After`, `key_id=sha256[:8]`; `ResilientTransport` — единственный владелец ретраев (цикл делает одну попытку), полный jitter, потолки `retry_after_cap_s`/`max_wait_s`; пул ключей `providers.<имя>.keys`/`env_vars`/`key_strategy` (429 → следующий ключ, 401/403 → disable); `providers.fallback.chain` с триггерами, кулдаунами (удвоение до `max_cooldown_s`), залипанием в ходе и `state/health.json`; `exec_id` против повторного исполнения инструментов; трасса хода JSONL (`trace.enabled: false`, `capture: redacted|metadata|full`, редакция секретов на записи, ретеншн, события `turn_start`/`model_call`/`retry`/`provider_switch`/`tool_call`/`compression`/`hook_error`/`turn_end`); hooks `on_tool_result`/`on_turn_end`/`on_session_end` (очередь, таймаут, слив, изоляция; `command`/`exec`/`plugins` не исполняются); CLI `providers health`, `trace show|export` (`--turn`/`--type`/`--format`), `doctor` (цепочка, ключи, трасса, конфликт с роутером, предупреждения hooks, `--live` с предупреждением о токенах), аддитивные `usage.{retries,provider_switches,trace_path}` всегда (`0/0/null`); совместимость с роутером: без явных флагов владеет `RoutedTransport`, с явными — `providers.fallback`; тестовая оснастка (`FaultInjectingTransport`, мини-сервер, `ReplayTransport`). Вне 0.14: hooks-команды/плагины, стриминг и `stream_reset`, восстановление после аварии процесса, экспорт в OpenTelemetry, запись тела ответа в `model_call` для replay | 5–6 | 0.14.0 |
 
 **P2 (после контура):** Docker opt-in — **сделано в 0.9.0** (контейнерный бэкенд,
 уровни изоляции, `doctor`); gateway RU (VK/MAX/Telegram) — **сделано в 0.10.0**
@@ -81,7 +82,12 @@ fallback, стоимость/бюджет, CLI `models`/`usage`, роутинг 
 OpenAI-совместимый и `command`, входящий голос Telegram, `VoiceService`/
 `VoiceIngest`, CLI `voice transcribe|say`, чек `doctor`; без ответа голосом в
 мессенджерах, MAX/VK аудио, микрофона/стриминга и wake-word) — бэкенды
-`local`/`docker`/`ssh` закрыты. Остаётся Task Engine.
+`local`/`docker`/`ssh` закрыты. Отказоустойчивость — **сделано в 0.14.0**
+(`prokop-resilience`: фолбэк-цепочка, пул ключей, классификация ошибок и
+`Retry-After`, трасса хода opt-in, hooks-наблюдатели, `providers health`,
+`trace show|export`, `doctor --live`, аддитивный `usage`; без hooks-команд и
+плагинов, стриминга/`stream_reset` и восстановления после аварии процесса).
+Остаётся Task Engine.
 
 ## 5. Контур — главное (самообучение / оркестрация / субагенты)
 
@@ -188,6 +194,30 @@ OpenAI-совместимый и `command`, входящий голос Telegram
   чек `voice` в `doctor` без сети. Ограничения: MAX/VK не загружают аудио
   (`unsupported`), ответ голосом в мессенджерах, микрофон и live-стриминг —
   нет, движки не устанавливаются, command-движок синхронный в async-контексте.
+- **Отказоустойчивость (opt-in, сделано 15.12, 0.14.0).** Секции `providers`,
+  `trace`, `hooks` строгие и выключены по умолчанию: без них запросы к модели
+  байт-идентичны, `traces/` и `state/health.json` не создаются. Ошибки
+  провайдера классифицируются по статусу/исключению (`rate_limit`, `auth`,
+  `transient`, `network`, `invalid`, `context`), `Retry-After` учитывается с
+  потолком; `ResilientTransport` — единственный владелец ретраев (полный
+  jitter, пул ключей: 429 → следующий ключ без ожидания, 401/403 → disable;
+  `providers.fallback.chain` с триггерами, кулдаунами, залипанием в ходе и
+  health-файлом), цикл делает одну попытку и не дублирует инструменты
+  (`exec_id`). Трасса хода — JSONL в `traces/` при `trace.enabled: true`
+  (`capture: redacted` по умолчанию, редакция секретов на записи, ретеншн,
+  ошибка записи не роняет ход). Hooks — наблюдатели из кода
+  (`on_tool_result`/`on_turn_end`/`on_session_end`) с очередью, таймаутом,
+  сливом и изоляцией ошибок; ключи `command`/`exec`/`plugins` не исполняются.
+  CLI: `providers health`, `trace show|export` (фильтры `--turn`/`--type`,
+  `--format md|jsonl`), `doctor` (цепочка, ключи, трасса, предупреждения,
+  `--live` с расходом токенов), `turn --json` с всегда присутствующими
+  `usage.retries`/`provider_switches`/`trace_path`. Роутер при
+  `router.enabled: true` без явных флагов владеет переключением сам
+  (`providers.fallback` игнорируется), с явными флагами применяется
+  `providers.fallback`. Ограничения: hooks-команды/плагины, стриминг и
+  `stream_reset`, восстановление после аварии процесса, экспорт трасс во
+  внешние системы и запись тела ответа в `model_call` для `ReplayTransport` —
+  вне 0.14.
 
 ## 6. Память — доработки
 
@@ -207,11 +237,11 @@ OpenAI-совместимый и `command`, входящий голос Telegram
 | # | Идея | Приоритет/стоимость |
 |---|---|---|
 | 1 | Перенос в GitVerse + `openspec validate --all --strict` в CI (снять 25 коммитов и 2 месяца без прогона) | P0, Шаг 1 |
-| 2 | Provider fallback-цепочка + пул ключей | P1, 5–6 дн |
-| 3 | Retry с jitter + `Retry-After`, классификация transient/permanent | P1 |
+| 2 | Provider fallback-цепочка + пул ключей — **сделано 0.14.0** (`providers.fallback`, `providers.<имя>.keys`, `provider-resilience`) | P1, 5–6 дн |
+| 3 | Retry с jitter + `Retry-After`, классификация transient/permanent — **сделано 0.14.0** (`ResilientTransport`, `ProviderError`) | P1 |
 | 4 | Graceful degradation: падение памяти/индекса/MCP не роняет ход | P1, тестами |
 | 5 | Идемпотентные миграции + версия схемы в `doctor` (`sessions.db`→`state.db`) | P1 (W2) |
-| 6 | Chaos-тесты + replay-транспорты (`FaultInjectingTransport`/`ReplayTransport`) | P2, 3–4 дн |
+| 6 | Chaos-тесты + replay-транспорты (`FaultInjectingTransport`/`ReplayTransport`) — оснастка и сценарии в 0.14.0 (`tests/fakes/resilience.py`), запись тела ответа в трассу для replay — следующий шаг | P2, 3–4 дн |
 | 7 | Жизненный цикл subprocess: таймауты, `taskkill`/`killpg`, sweeper осиротевших | P1, в W9 |
 | 8 | Детерминированные тесты (замороженные часы, реальный SQLite, `Barrier` вместо `sleep`) | P1 |
 

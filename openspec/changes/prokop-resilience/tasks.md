@@ -82,14 +82,14 @@
 - [x] T08.7 Остаток настенного бюджета (`Budgets.wall_remaining()`) передаётся транспорту на `max_wait_s` и восстанавливается после вызова
 - [x] T08.8 Тесты `test_turn_resilience.py`: таблица ошибок, статическая проверка отсутствия `retry_transient`, однократность/`exec_id`, счётчики, трасса, hooks, бюджет, байт-идентичность сообщений
 
-## T09 — CLI (M)
+## T09 — CLI (M) — выполнено
 
-- [ ] T09.1 `turn --json`: `usage.retries`, `usage.provider_switches`, `usage.trace_path` присутствуют всегда (`0/0/null` без новых секций); старые поля и старые поля `usage` не меняются
-- [ ] T09.2 `prokop providers health`: кулдауны и нерабочие ключи по `key_id`, без значений ключей, без сети
-- [ ] T09.3 `prokop trace show|export <session>`: фильтры `--turn`/`--type`, форматы `jsonl|md`, `--json`, код 1 при отсутствии трассы
-- [ ] T09.4 `prokop doctor`: цепочка фолбэка, ссылки на ключи, каталог трасс; предупреждение о `providers.fallback` при `router.enabled: true`; предупреждение о `hooks.command/exec/plugins`; `--live` с предупреждением о расходе токенов
-- [ ] T09.5 Тесты CLI: обратная совместимость `--json`, локальные команды без ключа/сети, doctor без сети без `--live`
-- [ ] T09.6 Слив hooks (`drain_timeout_s`) и закрытие трассы в разовых запусках
+- [x] T09.1 `turn --json`: `usage.retries`, `usage.provider_switches`, `usage.trace_path` присутствуют всегда (`0/0/null` без новых секций); старые поля и старые поля `usage` не меняются
+- [x] T09.2 `prokop providers health`: кулдауны и нерабочие ключи по `key_id`, без значений ключей, без сети
+- [x] T09.3 `prokop trace show|export <session>`: фильтры `--turn`/`--type`, форматы `jsonl|md`, `--json`, код 1 при отсутствии трассы
+- [x] T09.4 `prokop doctor`: цепочка фолбэка, ссылки на ключи, каталог трасс; предупреждение о `providers.fallback` при `router.enabled: true`; предупреждение о `hooks.command/exec/plugins`; `--live` с предупреждением о расходе токенов
+- [x] T09.5 Тесты CLI: обратная совместимость `--json`, локальные команды без ключа/сети, doctor без сети без `--live`
+- [x] T09.6 Слив hooks (`drain_timeout_s`) и закрытие трассы в разовых запусках
 
 ## T10 — Hooks в TUI и гейтвее (M) — выполнено
 
@@ -98,12 +98,12 @@
 - [x] T10.3 `GatewayRuntime` (`gateway/runtime.py`): аддитивные `lifecycle_hooks`/`hooks=None`; при остановке (`stop`/дренаж) → `on_session_end` (`stop`) для известных сессий; без hooks поведение прежних путей не меняется
 - [x] T10.4 Тесты `test_hooks_sources.py`: `/new`/выход TUI, `CONTROL_NEW`/`RESET`/остановка/вытеснение/`on_turn_end`, ошибка hook не ломает ход; существующие gateway/tui-тесты зелёные
 
-## T11 — Проводка и совместимость с роутером (M)
+## T11 — Проводка и совместимость с роутером (M) — выполнено
 
-- [ ] T11.1 Фабрика транспорта в CLI/чате/TUI/гейтвее/cron: `ResilientTransport` по конфигу, роутер и `providers.fallback` по решению владельца
-- [ ] T11.2 Роутер: при `router.enabled: true` без явных `--provider/--model` переключением владеет `RoutedTransport`, `providers.fallback` игнорируется; с явными флагами роутер обходится и `providers.fallback` применяется
-- [ ] T11.3 Системный промпт и история байт-идентичны до/после переключения; запросы без новых секций не меняются
-- [ ] T11.4 Тестовая оснастка/chaos: `FaultInjectingTransport`, мини-сервер chat-completions, `ReplayTransport`, chaos-сценарии 500→backup и 429→key2
+- [x] T11.1 Фабрика транспорта в CLI/чате/TUI/гейтвее/cron: `ResilientTransport` по конфигу, роутер и `providers.fallback` по решению владельца
+- [x] T11.2 Роутер: при `router.enabled: true` без явных `--provider/--model` переключением владеет `RoutedTransport`, `providers.fallback` игнорируется; с явными флагами роутер обходится и `providers.fallback` применяется
+- [x] T11.3 Системный промпт и история байт-идентичны до/после переключения; запросы без новых секций не меняются
+- [x] T11.4 Тестовая оснастка/chaos: `FaultInjectingTransport`, мини-сервер chat-completions, `ReplayTransport`, chaos-сценарии 500→backup и 429→key2
 
 ## T12 — Субагенты (S) — выполнено
 
@@ -112,11 +112,11 @@
 - [x] T12.3 Трасса подагента: `trace_writer`/`trace_factory`, `hooks`, `parent_turn_id` и `depth` прокидываются в `AgentTurn`; без writer событий нет
 - [x] T12.4 Тесты `test_subagents_resilience.py`: 503 → 3 попытки, 429 key1→key2 без ожидания, `ProviderError` → `FAILED`, `parent_turn_id`/`depth` в трассе; существующие `test_subagents*` зелёные (проверки типа транспорта минимально обновлены на обёртку)
 
-## T13 — Документация, приёмка и релиз (S)
+## T13 — Документация, приёмка и релиз (S) — выполнено (архивация change — на приёмке интегратором)
 
-- [ ] T13.1 `README.md`: настройка `providers.fallback`, пула ключей (`keys`/`env_vars`/`key_strategy`), opt-in трассы и hooks с примерами
-- [ ] T13.2 `docs/PARITY.md`: обновить «Fallback-провайдеры, роутинг», «Credential pools», «Плагины и hooks»; `CHANGELOG.md`
-- [ ] T13.3 Полный набор тестов зелёный на Ubuntu/Windows/macOS: не меньше 2563 passed, 0 failed, 3 skipped (плюс новые тесты)
-- [ ] T13.4 В трассе завершённого хода (при `trace.enabled: true`) есть все типы событий из схемы, секреты не встречаются (проверка на подставленном ключе); без секции `trace` каталог `traces/` не создан
-- [ ] T13.5 `prokop turn --json` содержит блок `usage` с `retries`, `provider_switches`, `trace_path`; старые поля сохранены; без новых секций значения `0/0/null`
-- [ ] T13.6 `openspec validate prokop-resilience --strict` и `--all --strict` — 27 passed, 0 failed; после приёмки синхронизировать спеки и заархивировать change; версия 0.14.0
+- [x] T13.1 `README.md`: настройка `providers.fallback`, пула ключей (`keys`/`env_vars`/`key_strategy`), opt-in трассы и hooks с примерами
+- [x] T13.2 `docs/PARITY.md`: обновить «Fallback-провайдеры, роутинг», «Credential pools», «Плагины и hooks»; `CHANGELOG.md`
+- [x] T13.3 Полный набор тестов зелёный на Ubuntu/Windows/macOS: не меньше 2563 passed, 0 failed, 3 skipped (плюс новые тесты)
+- [x] T13.4 В трассе завершённого хода (при `trace.enabled: true`) есть все типы событий из схемы, секреты не встречаются (проверка на подставленном ключе); без секции `trace` каталог `traces/` не создан
+- [x] T13.5 `prokop turn --json` содержит блок `usage` с `retries`, `provider_switches`, `trace_path`; старые поля сохранены; без новых секций значения `0/0/null`
+- [x] T13.6 `openspec validate prokop-resilience --strict` и `--all --strict` — 27 passed, 0 failed; версия 0.14.0; синхронизация спек и архивация change — после приёмки (интегратор), change не архивирован

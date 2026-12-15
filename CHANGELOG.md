@@ -7,6 +7,129 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-15
+
+### Добавлено
+
+- **Отказоустойчивость провайдеров (opt-in, 0.14.0).** Новые строгие секции
+  профиля `providers`, `trace`, `hooks`; без них поведение 0.13.0 сохранено
+  (байт-идентичные запросы к модели, `traces/` не создаётся,
+  `state/health.json` не пишется).
+- **Классификация ошибок провайдера.** `providers/errors.py`: `ProviderError` с
+  категориями `rate_limit`, `auth`, `transient`, `network`, `invalid`,
+  `context`, полями `status`/`retry_after`/`provider`/`key_id`; разбор статуса
+  и исключений `httpx`, `Retry-After` (секунды и HTTP-date), `key_id =
+  sha256[:8]`, редакция ключей в `str`/`repr`. HTTP-транспорт поднимает
+  `ProviderError` вместо строкового `RuntimeError`, делает ровно одну попытку
+  на вызов и отдаёт `usage_present` (недоступные токены — `null` в трассе).
+- **Единый владелец ретраев — `ResilientTransport`.** Цикл (`loop/turn.py`) не
+  повторяет вызов при `handles_retries=True`; политика `providers.retry`:
+  `max_attempts=3`, `base_s=1.0`, `cap_s=30.0`, полный jitter, `Retry-After`
+  с потолком `retry_after_cap_s=60.0`, общий `fallback.max_wait_s=120` в
+  бюджете настенных часов; 429 → ротация ключа без ожидания, 401/403 → ключ
+  нерабочий; `invalid`/`context` не повторяются и не переключают провайдера.
+- **Фолбэк-цепочка и здоровье.** `providers.fallback`: `chain[{provider,
+  model}]`, `triggers` (по умолчанию `rate_limit, transient, network, auth`;
+  `invalid`/`context` запрещены `ConfigError`), `cooldown_s=60`,
+  `max_cooldown_s=600`, `max_wait_s=120`. Залипание запасного провайдера в
+  пределах хода, новый ход снова с первичного; кулдаун удваивается до потолка;
+  состояние best-effort пишется атомарно в `state/health.json` v1; системный
+  промпт и история при переключении байт-идентичны.
+- **Пул ключей.** `providers.<имя>.keys` (`env:ИМЯ` или имя переменной),
+  `env_vars`, `key_strategy: fill_first|round_robin`; значения ключей в
+  конфиге запрещены, в логах/трассе/health — только `key_id`.
+- **Трасса хода (opt-in).** `trace.enabled: false` по умолчанию; при включении
+  `capture: redacted` (есть `metadata` и `full`), `retention_days=30`,
+  `max_mb=500`, `max_value_bytes=2048`. JSONL в
+  `~/.prokop/<профиль>/traces/<session_id>.jsonl` с событиями `turn_start`,
+  `model_call`, `retry`, `provider_switch`, `tool_call`, `compression`,
+  `hook_error`, `turn_end`; `seq` растёт, `v=1`, редакция секретов на записи
+  во всех режимах, ошибка записи не прерывает ход, ретеншн не трогает активный
+  файл; при `capture: full` доступен `ReplayTransport` для тестов (в
+  `redacted`/`metadata` отказывается запускаться с указанием нужен `full`).
+- **Hooks жизненного цикла.** `hooks/`: `ToolResultEvent`/`TurnEndEvent`/
+  `SessionEndEvent` (frozen), `HookRegistry` (регистрация только кодом),
+  `HookDispatcher` — неблокирующий `emit`, ограниченная очередь
+  (`queue_size=1000`), таймаут (`timeout_s=30`), слив
+  (`drain_timeout_s=10`), изоляция ошибок (`hook_error` в трассе: `timeout`,
+  `queue_full`, `drain_timeout`); без наблюдателей потоки не создаются.
+  Ключи `command`/`exec`/`plugins` не исполняются и предупреждаются `doctor`.
+- **Однократность инструментов.** Детерминированный `exec_id`, множество
+  выполненных вызовов хода, результат пишется в историю сразу; повтор/смена
+  провайдера не исполняют инструмент второй раз.
+- **CLI.** `prokop providers health [--json]` (без сети, только `key_id`);
+  `prokop trace show <сессия|ход> [--turn] [--type] [--json]` и
+  `prokop trace export <сессия|ход> --format md|jsonl`, код `1` при отсутствии
+  трассы; `doctor` проверяет цепочку, ссылки ключей, каталог трасс, hooks и
+  предупреждает о конфликте `providers.fallback` с `router.enabled: true`;
+  `doctor --live` делает пробный запрос с предупреждением о расходе токенов;
+  `turn --json` всегда содержит `usage.{retries,provider_switches,trace_path}`
+  (`0/0/null` без новых секций), прежние поля сохранены.
+- **Совместимость с роутером и источниками.** При `router.enabled: true` без
+  явных `--provider/--model` переключением владеет `RoutedTransport`, а
+  `providers.fallback` игнорируется (без двойных ретраев: ровно
+  `max_attempts` на кандидата); с явными флагами роутер обходится и
+  `providers.fallback` применяется. Ходы TUI/гейтвея/субагентов получают
+  события жизненного цикла, устойчивый транспорт и (у субагентов) трассу с
+  `parent_turn_id`/`depth`.
+- **Тестовая оснастка.** `tests/fakes/resilience.py`:
+  `FaultInjectingTransport`, мини-сервер `chat/completions` на stdlib
+  (`MiniChatServer`, только loopback) и `ReplayTransport`; chaos-сценарии
+  500→backup и 429→key2 через настоящий HTTP-транспорт без внешней сети.
+- **OpenSpec change `prokop-resilience`**: capabilities `provider-resilience`,
+  `turn-trace`, `lifecycle-hooks`, дельты `transport`, `providers`, `store`,
+  `agent-loop`, `cli`.
+
+### Изменено
+
+- Версия пакета — 0.14.0 (`pyproject.toml`, `prokop.__version__`).
+- `config.py` — сырые секции `providers`/`trace`/`hooks`; строгий разбор в
+  `providers/config.py`, `trace/config.py`, `hooks/config.py`; пути
+  `traces/`/`state/health.json` в `paths.py`.
+- `loop/errors.py` — `ErrorKind.AUTH`, маппинг `ProviderError`; `loop/turn.py` —
+  отключён дублирующий `retry_transient`, счётчики, `exec_id`, трасса, hooks.
+- `security/redact.py` — `make_scrubber`, маскирование `sk-...` → `***`.
+- `tui/app.py`, `gateway/engine.py`, `gateway/runtime.py`, `subagents/*` —
+  события жизненного цикла и устойчивый транспорт (аддитивно).
+- `docs/GUIDE.md` — раздел «Отказоустойчивость (провайдеры, ключи, трасса,
+  hooks)»; обновлены `README.md`, `docs/EVOLUTION.md`, `docs/PRODUCT_SPEC.md`,
+  `docs/PARITY.md`, `docs/ROADMAP.md`, `BACKLOG.md`, `docs/FAQ.md`.
+
+### Тесты
+
+- Полный прогон: **2942 passed, 3 skipped, 0 failed** (собрано 2945) на
+  Windows; было 2916 passed, 3 skipped до финальной волны 0.14.0 (база `main`
+  `fb3f6c3` — 2563 passed, 3 skipped; +379 тестов). Новые наборы волны:
+  `test_provider_errors.py`, `test_resilience_config.py`,
+  `test_http_transport_errors.py`, `test_keypool.py`, `test_resilient_transport.py`,
+  `test_health.py`, `test_trace_schema.py`, `test_trace_writer.py`,
+  `test_trace_retention.py`, `test_hooks.py`, `test_turn_resilience.py`,
+  `test_hooks_sources.py`, `test_subagents_resilience.py`,
+  `test_cli_resilience.py`, `test_cli_health.py`, `test_routing_resilience.py`,
+  `test_resilience_tooling.py` (27 тестов в финальной волне T09/T11).
+  Тесты без внешней сети: `MockTransport`, мини-сервер на loopback, фейковые
+  транспорты и часы.
+
+### Известные ограничения
+
+- Hooks-команды (`command`/`exec`) и сторонние плагины (`plugins`) из конфига
+  не загружаются и не исполняются — только наблюдатели из кода; ключи
+  принимаются для предупреждения `doctor`.
+- Стриминг токенов в HTTP-транспорте и событие `stream_reset` вне 0.14.0;
+  повторы относятся только к целому вызову модели.
+- Схема `session_model_usage` не меняется: `provider`/`key_id` живут в трассе
+  и `state/health.json`, а не в БД.
+- Воспроизведение `ReplayTransport` требует трассы с `capture: full`;
+  стандартный ход пишет `model_call` без тела ответа, поэтому для реальной
+  трассы запись ответа модели в `model_call` — следующий шаг (вне границ T11).
+- Продолжение хода после аварийного завершения процесса и экспорт трасс во
+  внешние системы (OpenTelemetry и т.п.) — нет.
+- Роутинг по стоимости/скорости/возможностям модели — отдельный change;
+  `providers.fallback` при включённом роутере без явных флагов игнорируется
+  осознанно.
+- Живые провайдеры в CI не проверяются: `doctor --live` и chaos-тесты идут
+  через подставной транспорт/мини-сервер.
+
 ## [0.13.0] - 2026-12-14
 
 ### Добавлено

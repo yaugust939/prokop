@@ -1,6 +1,6 @@
 [project]
 name = "prokop"
-version = "0.13.0"
+version = "0.14.0"
 description = "prokop — ядро универсального агента (реализация по поведенческой спецификации OpenSpec)"
 requires-python = ">=3.11"
 dependencies = [
