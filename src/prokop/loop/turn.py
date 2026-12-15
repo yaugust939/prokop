@@ -58,6 +58,7 @@ from prokop.tools.dispatcher import (
     mark_preapproved,
 )
 from prokop.tools.registry import ToolRegistry
+from prokop.tools.scope import bind_turn_scope, reset_turn_scope
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
 #: Максимум ходов цикла на один вызов (защита от бесконечности).
@@ -619,19 +620,23 @@ class AgentTurn:
         """Выполнить ход до финального ответа или остановки."""
         result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
-        self.budgets.start()
-        self._begin_transport_turn()
-        self._journal("turn.start", turn_id=self.turn_id, session_id=self.session_id)
-        self._trace_turn_start()
+        scope_binding = bind_turn_scope(self.turn_id, self.session_id)
+        try:
+            self.budgets.start()
+            self._begin_transport_turn()
+            self._journal("turn.start", turn_id=self.turn_id, session_id=self.session_id)
+            self._trace_turn_start()
 
-        final_input = await self._prologue(user_input)
-        self.messages.append(Message(role="user", content=final_input))
+            final_input = await self._prologue(user_input)
+            self.messages.append(Message(role="user", content=final_input))
 
-        await self._loop(result)
-        await self._finalize()
-        result = self._finish(result, started_at)
-        await self._emit_turn_end_hook(result)
-        return result
+            await self._loop(result)
+            await self._finalize()
+            result = self._finish(result, started_at)
+            await self._emit_turn_end_hook(result)
+            return result
+        finally:
+            reset_turn_scope(scope_binding)
 
     def _ensure_system_prompt(self) -> None:
         """Собрать системный промпт, если он отсутствует или устарел.
@@ -682,83 +687,87 @@ class AgentTurn:
         """
         result = TurnResult(turn_id=self.turn_id)
         started_at = time.monotonic()
-        self.budgets.start()
-        self._begin_transport_turn()
-        self._ensure_system_prompt()
-        self._journal(
-            "turn.resume",
-            turn_id=self.turn_id,
-            approved=bool(approved),
-        )
-        self._trace_turn_start()
+        scope_binding = bind_turn_scope(self.turn_id, self.session_id)
+        try:
+            self.budgets.start()
+            self._begin_transport_turn()
+            self._ensure_system_prompt()
+            self._journal(
+                "turn.resume",
+                turn_id=self.turn_id,
+                approved=bool(approved),
+            )
+            self._trace_turn_start()
 
-        paused_gate: Optional[dict[str, Any]] = None
-        for name, args, call_id in self._unfinished_calls():
-            gate_row: Optional[dict[str, Any]] = None
-            if gates is not None:
-                try:
-                    gate_row = gates(call_id)
-                except Exception as exc:  # noqa: BLE001 — нет записи — спросим хук
-                    log.warning("Запись гейта не прочитана (%s): %s", call_id, exc)
-                    gate_row = None
+            paused_gate: Optional[dict[str, Any]] = None
+            for name, args, call_id in self._unfinished_calls():
+                gate_row: Optional[dict[str, Any]] = None
+                if gates is not None:
+                    try:
+                        gate_row = gates(call_id)
+                    except Exception as exc:  # noqa: BLE001 — нет записи — спросим хук
+                        log.warning("Запись гейта не прочитана (%s): %s", call_id, exc)
+                        gate_row = None
 
-            if gate_row is not None:
-                status = str(gate_row.get("status") or "")
-                if status == "approved":
-                    await self._call_tool(name, args, call_id, approval=_allow_all)
-                elif status == "pending":
-                    # Ответа ещё нет — повторная пауза на том же гейте.
-                    paused_gate = gate_row
+                if gate_row is not None:
+                    status = str(gate_row.get("status") or "")
+                    if status == "approved":
+                        await self._call_tool(name, args, call_id, approval=_allow_all)
+                    elif status == "pending":
+                        # Ответа ещё нет — повторная пауза на том же гейте.
+                        paused_gate = gate_row
+                        break
+                    else:
+                        self._reject_call(
+                            name,
+                            call_id,
+                            str(gate_row.get("answer") or note),
+                        )
+                    continue
+
+                if gates is None:
+                    # Прямой вызов API без резолвера: решение — из флага.
+                    if approved:
+                        await self._call_tool(name, args, call_id, approval=_allow_all)
+                    else:
+                        self._reject_call(name, call_id, note)
+                    continue
+
+                # Записи гейта нет: спросить хук (второй вызов того же сообщения).
+                gate, failed = self._ask_gate(name, args, call_id)
+                if gate is not None:
+                    self._journal(
+                        "gate.pause",
+                        gate_id=gate.get("id"),
+                        tool_name=name,
+                        tool_call_id=call_id,
+                    )
+                    paused_gate = gate
                     break
-                else:
+                if failed and self._config_gated(name):
+                    # Fail-closed: гейт обязателен, но хук сломан — не исполняем.
                     self._reject_call(
                         name,
                         call_id,
-                        str(gate_row.get("answer") or note),
+                        "гейт недоступен: вызов отклонён",
+                        reason="вызов отклонён: гейт недоступен",
                     )
-                continue
+                    continue
+                await self._call_tool(name, args, call_id)
 
-            if gates is None:
-                # Прямой вызов API без резолвера: решение — из флага.
-                if approved:
-                    await self._call_tool(name, args, call_id, approval=_allow_all)
-                else:
-                    self._reject_call(name, call_id, note)
-                continue
-
-            # Записи гейта нет: спросить хук (второй вызов того же сообщения).
-            gate, failed = self._ask_gate(name, args, call_id)
-            if gate is not None:
-                self._journal(
-                    "gate.pause",
-                    gate_id=gate.get("id"),
-                    tool_name=name,
-                    tool_call_id=call_id,
-                )
-                paused_gate = gate
-                break
-            if failed and self._config_gated(name):
-                # Fail-closed: гейт обязателен, но хук сломан — не исполняем.
-                self._reject_call(
-                    name,
-                    call_id,
-                    "гейт недоступен: вызов отклонён",
-                    reason="вызов отклонён: гейт недоступен",
-                )
-                continue
-            await self._call_tool(name, args, call_id)
-
-        if paused_gate is not None:
-            result.paused = True
-            result.gate_id = str(paused_gate.get("id") or "") or None
-            result.completed = False
-            result.final_response = None
-        else:
-            await self._loop(result)
-        await self._finalize()
-        result = self._finish(result, started_at)
-        await self._emit_turn_end_hook(result)
-        return result
+            if paused_gate is not None:
+                result.paused = True
+                result.gate_id = str(paused_gate.get("id") or "") or None
+                result.completed = False
+                result.final_response = None
+            else:
+                await self._loop(result)
+            await self._finalize()
+            result = self._finish(result, started_at)
+            await self._emit_turn_end_hook(result)
+            return result
+        finally:
+            reset_turn_scope(scope_binding)
 
     async def _loop(self, result: TurnResult) -> None:
         """Основной цикл: вызов модели → redirect → инструменты → ответ."""
