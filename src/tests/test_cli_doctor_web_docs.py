@@ -212,3 +212,143 @@ def test_doctor_does_not_touch_network(tmp_path, monkeypatch):
     assert code == 0
     assert _check(checks, "веб")["ok"] is True
     assert _check(checks, "документы")["ok"] is True
+
+
+# --- doctor: браузерный провайдер и JS-рендер (0.17.0) ------------------------
+
+_DOCS_LIBS = {"reportlab", "docx"}
+
+
+def _spy_find_spec(monkeypatch, available: set[str]):
+    """Подменить ``_find_spec_available`` (без импорта пакетов и браузера)."""
+    seen: list[str] = []
+
+    def fake(name: str) -> bool:
+        seen.append(name)
+        return name in available
+
+    monkeypatch.setattr(commands, "_find_spec_available", fake)
+    return seen
+
+
+def test_doctor_web_browser_provider_with_playwright(tmp_path, monkeypatch):
+    seen = _spy_find_spec(monkeypatch, _DOCS_LIBS | {"playwright"})
+    config = Config()
+    config.web = {"enabled": True, "provider": "browser"}
+    code, text, checks = run_doctor(make_ctx(tmp_path, config))
+    assert code == 0
+    web = _check(checks, "веб")
+    assert web["ok"] is True
+    assert web["detail"].startswith("включён: провайдер browser")
+    assert web["detail"].endswith("; браузер: playwright")
+    assert "JS-рендер" not in web["detail"]
+    assert "OK веб: включён: провайдер browser" in text
+    assert "playwright" in seen
+
+
+def test_doctor_web_browser_provider_without_playwright_warns(tmp_path, monkeypatch):
+    seen = _spy_find_spec(monkeypatch, _DOCS_LIBS)
+    config = Config()
+    config.web = {"enabled": True, "provider": "browser"}
+    code, text, checks = run_doctor(make_ctx(tmp_path, config))
+    assert code == 0
+    web = _check(checks, "веб")
+    assert web["ok"] is False
+    detail = web["detail"]
+    assert detail.startswith("предупреждение:")
+    assert "playwright" in detail
+    assert "pip install 'prokop[browser]'" in detail
+    assert "playwright install chromium" in detail
+    assert "включён: провайдер browser" in detail
+    assert "-- веб: предупреждение:" in text
+    assert "playwright" in seen
+
+
+def test_doctor_web_fetch_render_fallback_with_playwright(tmp_path, monkeypatch):
+    _spy_find_spec(monkeypatch, _DOCS_LIBS | {"playwright"})
+    config = Config()
+    config.web = {"enabled": True, "provider": "ddg", "fetch_render": "fallback"}
+    code, text, checks = run_doctor(make_ctx(tmp_path, config))
+    assert code == 0
+    web = _check(checks, "веб")
+    assert web["ok"] is True
+    assert web["detail"].startswith("включён: провайдер ddg")
+    assert web["detail"].endswith("; браузер: playwright; JS-рендер: fallback")
+    assert "OK веб: включён: провайдер ddg" in text
+
+
+def test_doctor_web_fetch_render_always_and_browser_provider(tmp_path, monkeypatch):
+    _spy_find_spec(monkeypatch, _DOCS_LIBS | {"playwright"})
+    config = Config()
+    config.web = {
+        "enabled": True,
+        "provider": "browser",
+        "fetch_render": "always",
+    }
+    _, _, checks = run_doctor(make_ctx(tmp_path, config))
+    web = _check(checks, "веб")
+    assert web["ok"] is True
+    assert "; браузер: playwright; JS-рендер: always" in web["detail"]
+
+
+def test_doctor_web_fetch_render_without_playwright_warns(tmp_path, monkeypatch):
+    _spy_find_spec(monkeypatch, _DOCS_LIBS)
+    config = Config()
+    config.web = {"enabled": True, "provider": "ddg", "fetch_render": "always"}
+    _, text, checks = run_doctor(make_ctx(tmp_path, config))
+    web = _check(checks, "веб")
+    assert web["ok"] is False
+    assert "playwright" in web["detail"]
+    assert "pip install 'prokop[browser]'" in web["detail"]
+    assert "playwright install chromium" in web["detail"]
+    assert "-- веб: предупреждение:" in text
+
+
+def test_doctor_web_without_browser_does_not_check_playwright(tmp_path, monkeypatch):
+    seen = _spy_find_spec(monkeypatch, _DOCS_LIBS)
+    config = Config()
+    config.web = {"enabled": True, "provider": "ddg"}
+    code, text, checks = run_doctor(make_ctx(tmp_path, config))
+    assert code == 0
+    web = _check(checks, "веб")
+    assert web["ok"] is True
+    assert web["detail"] == (
+        "включён: провайдер ddg; лимиты: timeout 10с, результатов 5, "
+        "чтение 4000 симв. / 2000000 Б, вызовов на ход 8, кэш 300с / 128"
+    )
+    assert "playwright" not in seen
+    assert "playwright" not in web["detail"] and "JS-рендер" not in web["detail"]
+    assert "OK веб: включён: провайдер ddg; лимиты:" in text
+
+
+def test_doctor_web_disabled_with_browser_settings_stays_ok(tmp_path, monkeypatch):
+    seen = _spy_find_spec(monkeypatch, _DOCS_LIBS)
+    config = Config()
+    config.web = {
+        "enabled": False,
+        "provider": "browser",
+        "fetch_render": "always",
+    }
+    code, _, checks = run_doctor(make_ctx(tmp_path, config))
+    assert code == 0
+    web = _check(checks, "веб")
+    assert web["ok"] is True
+    assert web["detail"] == "выключен (web.enabled: false)"
+    assert "playwright" not in seen
+
+
+def test_doctor_web_browser_invalid_section_warns(tmp_path, monkeypatch):
+    seen = _spy_find_spec(monkeypatch, _DOCS_LIBS | {"playwright"})
+    config = Config()
+    config.web = {
+        "enabled": True,
+        "provider": "browser",
+        "browser": {"engine": "google"},
+    }
+    _, text, checks = run_doctor(make_ctx(tmp_path, config))
+    web = _check(checks, "веб")
+    assert web["ok"] is False
+    assert "секция web некорректна" in web["detail"]
+    assert "web.browser.engine" in web["detail"]
+    assert "-- веб: предупреждение: секция web некорректна" in text
+    assert "playwright" not in seen

@@ -1923,7 +1923,11 @@ def _web_check(ctx: Context, config: Config) -> tuple[bool, str]:
 
     Выключенный веб — ``OK``; включённый валидируется строгим разбором
     секции ``web``. Для ``brave``/``serpapi`` проверяется наличие переменной
-    окружения ключа (имя из ``api_key_env``) в окружении команды.
+    окружения ключа (имя из ``api_key_env``) в окружении команды. Если
+    задействован браузер (``provider: browser`` или ``fetch_render`` не
+    ``off``), проверяется наличие пакета ``playwright`` через
+    ``importlib.util.find_spec`` (без импорта и без браузера): нет —
+    предупреждение с подсказкой ``prokop[browser]``/``playwright install chromium``.
     """
     try:
         from prokop.web.config import web_config_from_dict
@@ -1949,6 +1953,18 @@ def _web_check(ctx: Context, config: Config) -> tuple[bool, str]:
             problems.append(
                 f"предупреждение: провайдер {web_cfg.provider} требует переменную "
                 f"окружения {env_name or 'api_key_env'} (не задана)"
+            )
+    browser_needed = web_cfg.provider == "browser" or web_cfg.fetch_render != "off"
+    if browser_needed:
+        if _find_spec_available("playwright"):
+            summary += "; браузер: playwright"
+            if web_cfg.fetch_render != "off":
+                summary += f"; JS-рендер: {web_cfg.fetch_render}"
+        else:
+            problems.append(
+                "предупреждение: для браузерного провайдера или JS-рендера нужен "
+                "playwright — установите extra browser: pip install 'prokop[browser]' "
+                "и playwright install chromium"
             )
     if problems:
         return False, "; ".join(problems) + f"; {summary}"
