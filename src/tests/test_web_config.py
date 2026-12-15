@@ -33,7 +33,7 @@ def test_defaults_web_disabled_and_ddg():
         assert cfg.max_calls_per_turn == 8
         assert cfg.cache_ttl_s == 300
         assert cfg.cache_max_entries == 128
-        assert set(PROVIDERS) == {"ddg", "searxng", "mojeek", "brave", "serpapi"}
+        assert set(PROVIDERS) == {"ddg", "searxng", "mojeek", "brave", "serpapi", "browser"}
 
 
 def test_full_valid_config_parsed():
@@ -65,7 +65,9 @@ def test_full_valid_config_parsed():
     assert cfg.cache_max_entries == 500
 
 
-@pytest.mark.parametrize("provider", ["ddg", "mojeek", "searxng", "brave", "serpapi"])
+@pytest.mark.parametrize(
+    "provider", ["ddg", "mojeek", "searxng", "brave", "serpapi", "browser"]
+)
 def test_all_providers_accepted_with_requirements(provider):
     data: dict = {"provider": provider}
     if provider == "searxng":
