@@ -71,42 +71,46 @@
 - [x] T07.4 `drain(timeout)` с `drain_timeout_s` и `hook_error: drain_timeout`; `close()` идемпотентен; без наблюдателей фоновые потоки/задачи не создаются
 - [x] T07.5 Тесты (`test_hooks.py`): бросающий/зависший hook не влияет на второй и на ход; `queue_full`; порядок событий; `drain_timeout`; мутация нагрузки; быстрый возврат `emit`; приёмник ошибок
 
-## T08 — Обработка ошибок в цикле (M)
+## T08 — Цикл хода (L) — выполнено
 
-- [ ] T08.1 `loop/errors.py`: маппинг `ProviderError` в `ErrorKind` (категории `rate_limit`/`transient`/`network` → retryable, `auth`/`invalid`/`context` → неретраемые), сохраняя разбор строк `RuntimeError("429: ...")` для старых тестов
-- [ ] T08.2 `loop/errors.py`: `backoff_delay`/`retry_transient` не дублируют политику `ResilientTransport`; тесты маппинга и старых строк
+- [x] T08.1 `loop/errors.py`: `ErrorKind.AUTH`; `classify_error(ProviderError)` → `TRANSIENT` (rate_limit/transient/network), `AUTH`, `INVALID_REQUEST` (invalid/context); строковый fallback `RuntimeError` сохранён
+- [x] T08.2 `loop/turn.py`: `retry_transient` убран из `_call_model` (нет в файле); один вызов транспорта при `handles_retries=True`, совместимая обёртка для старых транспортов без флага
+- [x] T08.3 Однократность: детерминированный `exec_id` (`turn_id` + `call_id`/индекс), множество выполненных, повторный/дублирующийся вызов не исполняет инструмент повторно и берёт сохранённый результат; fallback после исполненного инструмента не дублирует побочный эффект
+- [x] T08.4 `TurnResult.retries`/`provider_switches` из `usage_snapshot()`/атрибутов транспорта; `trace_path` (null без писателя); аддитивные поля не меняют прежние
+- [x] T08.5 Точки трассы (при переданном `TraceWriter`/фабрике): `turn_start`, `model_call` (токены null при `usage_present=False`), `retry`/`provider_switch` из отчёта транспорта, `tool_call`, `compression`, `hook_error`, `turn_end`; без писателя ничего не пишется
+- [x] T08.6 Hooks: `on_tool_result` после каждого инструмента (включая `denied`/cached), `on_turn_end` после финализации (все исходы); `on_hook_error` → `hook_error` в трассе; ошибка hooks не меняет результат
+- [x] T08.7 Остаток настенного бюджета (`Budgets.wall_remaining()`) передаётся транспорту на `max_wait_s` и восстанавливается после вызова
+- [x] T08.8 Тесты `test_turn_resilience.py`: таблица ошибок, статическая проверка отсутствия `retry_transient`, однократность/`exec_id`, счётчики, трасса, hooks, бюджет, байт-идентичность сообщений
 
-## T09 — Цикл хода и хранилище (M)
+## T09 — CLI (M)
 
-- [ ] T09.1 Отключить дублирующий `retry_transient` в `_call_model`; цикл получает результат/структурированную ошибку от транспорта
-- [ ] T09.2 Счётчики результата хода: `iterations`, `tool_calls`, `tokens_in/out` (nullable), `retries`, `provider_switches`, `wall_s`, `trace_path`
-- [ ] T09.3 Однократное исполнение инструментов: `exec_id` и множество выполненных в ходе; недочитанный/неразобранный ответ отбрасывается целиком, инструменты не запускаются
-- [ ] T09.4 Результат инструмента пишется в историю (и ссылка/позиция в store) до следующего вызова модели; `store.record_usage` сохраняется без изменения схемы `session_model_usage`
-- [ ] T09.5 Тесты: инструмент выполняется один раз при смене провайдера и ошибке ответа; число запросов соответствует `max_attempts`; байт-идентичные запросы без новых секций
+- [ ] T09.1 `turn --json`: `usage.retries`, `usage.provider_switches`, `usage.trace_path` присутствуют всегда (`0/0/null` без новых секций); старые поля и старые поля `usage` не меняются
+- [ ] T09.2 `prokop providers health`: кулдауны и нерабочие ключи по `key_id`, без значений ключей, без сети
+- [ ] T09.3 `prokop trace show|export <session>`: фильтры `--turn`/`--type`, форматы `jsonl|md`, `--json`, код 1 при отсутствии трассы
+- [ ] T09.4 `prokop doctor`: цепочка фолбэка, ссылки на ключи, каталог трасс; предупреждение о `providers.fallback` при `router.enabled: true`; предупреждение о `hooks.command/exec/plugins`; `--live` с предупреждением о расходе токенов
+- [ ] T09.5 Тесты CLI: обратная совместимость `--json`, локальные команды без ключа/сети, doctor без сети без `--live`
+- [ ] T09.6 Слив hooks (`drain_timeout_s`) и закрытие трассы в разовых запусках
 
-## T10 — CLI (M)
+## T10 — Hooks в TUI и гейтвее (M) — выполнено
 
-- [ ] T10.1 `turn --json`: `usage.retries`, `usage.provider_switches`, `usage.trace_path` присутствуют всегда (`0/0/null` без новых секций); старые поля и старые поля `usage` не меняются
-- [ ] T10.2 `prokop providers health`: кулдауны и нерабочие ключи по `key_id`, без значений ключей, без сети
-- [ ] T10.3 `prokop trace show|export <session>`: фильтры `--turn`/`--type`, форматы `jsonl|md`, `--json`, код 1 при отсутствии трассы
-- [ ] T10.4 `prokop doctor`: цепочка фолбэка, ссылки на ключи, каталог трасс; предупреждение о `providers.fallback` при `router.enabled: true`; предупреждение о `hooks.command/exec/plugins`; `--live` с предупреждением о расходе токенов
-- [ ] T10.5 Тесты CLI: обратная совместимость `--json`, локальные команды без ключа/сети, doctor без сети без `--live`
+- [x] T10.1 TUI (`tui/app.py`): `/new` → `on_session_end` (причина `new`, число ходов, session_id); выход (`/quit`, EOF) → `on_session_end` (причина `exit`); принимает `hooks`/`lifecycle_hooks` (и источник на контексте); ошибка hooks не влияет на TUI
+- [x] T10.2 `Gateway` (`gateway/engine.py`): аддитивный `lifecycle_hooks` (и алиас `hooks` для диспетчера); `on_turn_end` после каждого хода (ok/failed) с итерациями/счётчиками/токенами/`trace_path`; `CONTROL_NEW`/`CONTROL_RESET` → `on_session_end` (причина `new`/`reset`, число ходов); вытеснение из кэша → `on_session_end` (`evicted`); `emit_session_end_all("stop")`
+- [x] T10.3 `GatewayRuntime` (`gateway/runtime.py`): аддитивные `lifecycle_hooks`/`hooks=None`; при остановке (`stop`/дренаж) → `on_session_end` (`stop`) для известных сессий; без hooks поведение прежних путей не меняется
+- [x] T10.4 Тесты `test_hooks_sources.py`: `/new`/выход TUI, `CONTROL_NEW`/`RESET`/остановка/вытеснение/`on_turn_end`, ошибка hook не ломает ход; существующие gateway/tui-тесты зелёные
 
 ## T11 — Проводка и совместимость с роутером (M)
 
-- [ ] T11.1 Фабрика транспорта в CLI/чате/TUI/гейтвее/cron/субагентах: `ResilientTransport` только при непустых секциях `providers`
+- [ ] T11.1 Фабрика транспорта в CLI/чате/TUI/гейтвее/cron: `ResilientTransport` по конфигу, роутер и `providers.fallback` по решению владельца
 - [ ] T11.2 Роутер: при `router.enabled: true` без явных `--provider/--model` переключением владеет `RoutedTransport`, `providers.fallback` игнорируется; с явными флагами роутер обходится и `providers.fallback` применяется
-- [ ] T11.3 Точки вызова hooks: `on_turn_end` после финализации, `on_tool_result` после инструмента (включая `denied`), `on_session_end` при `/new`, выходе CLI/TUI и вытеснении в гейтвее; слив очереди в разовых запусках
-- [ ] T11.4 Трасса подключается в цикл и диспетчер инструментов только при `trace.enabled: true`; `state/health.json` пишется best-effort только при наличии health-состояния
-- [ ] T11.5 Тесты: системный промпт и история байт-идентичны до/после переключения; запросы без новых секций не меняются; hooks не влияют на результат и время ответа
+- [ ] T11.3 Системный промпт и история байт-идентичны до/после переключения; запросы без новых секций не меняются
+- [ ] T11.4 Тестовая оснастка/chaos: `FaultInjectingTransport`, мини-сервер chat-completions, `ReplayTransport`, chaos-сценарии 500→backup и 429→key2
 
-## T12 — Тестовая оснастка, chaos-тесты и бенчмарк (M)
+## T12 — Субагенты (S) — выполнено
 
-- [ ] T12.1 `FaultInjectingTransport` со сценариями 429/5xx/таймаут
-- [ ] T12.2 Мини-сервер chat-completions на stdlib без сети/ключей; `ReplayTransport` для трасс с `capture: full` (отказ для `metadata`/`redacted`)
-- [ ] T12.3 Chaos: основной провайдер отдаёт 500 → ход завершается на запасном, сессия цела, инструменты выполнены один раз
-- [ ] T12.4 Chaos: 429 на первом ключе → ход продолжается на втором ключе без переключения провайдера
-- [ ] T12.5 Адаптер `prokop` бенчмарка читает `usage.retries`, `usage.provider_switches`, `usage.trace_path`; режим внедрения сбоев — следующий шаг после `prokop-bench-v2`
+- [x] T12.1 `subagents/child.py`: `build_child_transport` возвращает `ResilientTransport` (ретраи + `KeyPool`, `chain=[]` — без цепочки провайдеров), `providers_config` пробрасывается (или дефолты); без новых секций прежние запросы/health-файл не создаётся
+- [x] T12.2 `subagents/runtime.py`: дефолтная фабрика получает `providers_config`; `CountingTransport` прозрачно делегирует `handles_retries`/`retries`/`provider_switches`/`usage_snapshot`; кастомные фабрики вызываются как прежде
+- [x] T12.3 Трасса подагента: `trace_writer`/`trace_factory`, `hooks`, `parent_turn_id` и `depth` прокидываются в `AgentTurn`; без writer событий нет
+- [x] T12.4 Тесты `test_subagents_resilience.py`: 503 → 3 попытки, 429 key1→key2 без ожидания, `ProviderError` → `FAILED`, `parent_turn_id`/`depth` в трассе; существующие `test_subagents*` зелёные (проверки типа транспорта минимально обновлены на обёртку)
 
 ## T13 — Документация, приёмка и релиз (S)
 
