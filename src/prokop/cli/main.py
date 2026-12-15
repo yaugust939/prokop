@@ -15,7 +15,7 @@ import sys
 from typing import Any, Optional, Sequence
 
 from prokop import __version__
-from prokop.cli import commands, tasks_cmd
+from prokop.cli import commands, docs_cmd, tasks_cmd
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context, Result
 from prokop.cli.stdio import configure_stdio
 from prokop.config import ConfigError
@@ -490,6 +490,56 @@ def build_parser() -> argparse.ArgumentParser:
     tasks_prune_p.add_argument("--days", type=int, default=None, help="старше скольких дней")
     _add_json_flag(tasks_prune_p)
 
+    # docs: сборка документов из Markdown (HTML/PDF/DOCX)
+    docs_p = sub.add_parser("docs", help="документы: сборка из Markdown (HTML/PDF/DOCX)")
+    docs_sub = docs_p.add_subparsers(dest="docs_command", metavar="<подкоманда>")
+    docs_build_p = docs_sub.add_parser(
+        "build", help="собрать документ из Markdown-файла"
+    )
+    docs_build_p.add_argument(
+        "--input", dest="input_path", required=True, help="входной Markdown-файл"
+    )
+    docs_build_p.add_argument(
+        "--out",
+        dest="out_path",
+        required=True,
+        help="путь результата (.html/.pdf/.docx)",
+    )
+    docs_build_p.add_argument(
+        "--format",
+        dest="format",
+        choices=("html", "pdf", "docx"),
+        required=True,
+        help="формат результата",
+    )
+    docs_build_p.add_argument(
+        "--template",
+        choices=("report", "spec", "guide"),
+        default="report",
+        help="шаблон оформления (по умолчанию report)",
+    )
+    docs_build_p.add_argument(
+        "--title",
+        default=None,
+        help="заголовок документа (по умолчанию — имя входного файла)",
+    )
+    docs_build_p.add_argument("--author", default="", help="автор документа")
+    docs_build_p.add_argument(
+        "--date", default="", help="дата документа (по умолчанию — сегодня)"
+    )
+    docs_build_p.add_argument("--version", default="", help="версия документа")
+    docs_build_p.add_argument(
+        "--lang",
+        choices=("ru", "en"),
+        default="ru",
+        help="язык подписей (по умолчанию ru)",
+    )
+    _add_json_flag(docs_build_p)
+    docs_templates_p = docs_sub.add_parser(
+        "templates", help="перечислить шаблоны документов"
+    )
+    _add_json_flag(docs_templates_p)
+
     # chat
     chat_p = sub.add_parser("chat", help="интерактивный цикл ходов")
     chat_p.add_argument("--model", help="модель (иначе из конфигурации)")
@@ -830,6 +880,29 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "prune":
             return tasks_cmd.tasks_prune(ctx, days=args.days)
         raise CliError(f"неизвестная подкоманда tasks {sub!r}", EXIT_USAGE)
+
+    if command == "docs":
+        sub = _require_subcommand(
+            args.docs_command,
+            "docs",
+            "build --input <файл> --out <путь> --format html|pdf|docx | templates",
+        )
+        if sub == "build":
+            return docs_cmd.docs_build(
+                ctx,
+                input_path=args.input_path,
+                out_path=args.out_path,
+                format=args.format,
+                template=args.template,
+                title=args.title,
+                author=args.author,
+                date=args.date,
+                version=args.version,
+                lang=args.lang,
+            )
+        if sub == "templates":
+            return docs_cmd.docs_templates(ctx)
+        raise CliError(f"неизвестная подкоманда docs {sub!r}", EXIT_USAGE)
 
     if command == "chat":
         return commands.chat(ctx, provider=args.provider, model=args.model)
