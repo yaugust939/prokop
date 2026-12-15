@@ -32,6 +32,8 @@
 - **WHEN** транспорт переключается на запасного провайдера в пределах хода
 - **THEN** системный промпт и история сообщений побайтово совпадают с отправленными основному провайдеру, пересборки промпта нет
 
+## ADDED Requirements
+
 ### Requirement: Взаимодействие роутера и providers.fallback
 
 При `router.enabled: true` без явных `--provider/--model` переключением провайдера/модели SHALL владеть `RoutedTransport`, а `providers.fallback` MUST игнорироваться (doctor предупреждает). При явных флагах `--provider/--model` роутер обходится и `providers.fallback` SHALL применяться.
