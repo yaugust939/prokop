@@ -52,7 +52,7 @@ _AUTHORIZATION_RE = re.compile(
 )
 
 #: ``sk-***`` после mask_text приводим к полному ``***``.
-_SK_MASKED_RE = re.compile(r"\bsk-\*{3}\b")
+_SK_MASKED_RE = re.compile(r"\bsk-\*{3}")
 
 #: Поля с именами *key*/*token*/*secret*/*password* в тексте (в т.ч. JSON).
 _SECRET_FIELD_RE = re.compile(

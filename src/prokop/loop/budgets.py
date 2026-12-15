@@ -110,6 +110,12 @@ class Budgets:
             return False
         return self.elapsed() >= self.run_budget_seconds
 
+    def wall_remaining(self) -> float | None:
+        """Остаток настенного бюджета в секундах (``None`` — лимита нет)."""
+        if self.run_budget_seconds is None:
+            return None
+        return max(0.0, self.run_budget_seconds - self.elapsed())
+
     def wind_down_note(self) -> str | None:
         """Одноразовая заметка при пересечении порога времени."""
         if self.run_budget_seconds is None or self._note_injected:

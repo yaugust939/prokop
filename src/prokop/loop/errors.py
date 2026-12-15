@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
+from prokop.providers.errors import ProviderError
+
 #: Жёсткий лимит исключений, «выпадающих» из ретраев.
 MAX_ESCAPED_EXCEPTIONS = 3
 
@@ -23,6 +25,7 @@ class ErrorKind(Enum):
     """Категория ошибки."""
 
     TRANSIENT = "transient"          # rate-limit, перегрузка, таймаут
+    AUTH = "auth"                    # недействительный ключ/доступ (401/403)
     BILLING = "billing"              # квоты/биллинг
     INVALID_REQUEST = "invalid_request"
     LOCAL = "local"                  # детерминированная локальная ошибка
@@ -47,6 +50,15 @@ class TurnError:
 
 def classify_error(exc: Exception) -> TurnError:
     """Классифицировать исключение в ошибку хода."""
+    if isinstance(exc, ProviderError):
+        message = exc.message or exc.category
+        if exc.category in ("rate_limit", "transient", "network"):
+            return TurnError(ErrorKind.TRANSIENT, message, retryable=True)
+        if exc.category == "auth":
+            return TurnError(ErrorKind.AUTH, message, retryable=False)
+        if exc.category in ("invalid", "context"):
+            return TurnError(ErrorKind.INVALID_REQUEST, message, retryable=False)
+        return TurnError(ErrorKind.UNKNOWN, message, retryable=False)
     text = str(exc).lower()
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return TurnError(ErrorKind.TRANSIENT, "таймаут", retryable=True)

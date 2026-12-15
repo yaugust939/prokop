@@ -19,13 +19,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from prokop.hooks.events import ToolResultEvent, TurnEndEvent
 from prokop.learning.nudge import (
     NUDGE_TOOL_CALL_ID,
     NUDGE_TOOL_NAME,
@@ -40,14 +43,19 @@ from prokop.loop.compressor import (
     plan_compression,
 )
 from prokop.loop.control import TurnControl
-from prokop.loop.errors import classify_error, retry_transient
+from prokop.loop.errors import ErrorKind, backoff_delay, classify_error
 from prokop.loop.messages import Message, clone_messages, sanitize_text, to_api_messages
 from prokop.loop.streaming import StreamCallbacks
 from prokop.loop.system_prompt import SystemPromptState, build_system_prompt, is_stale
 from prokop.logging_setup import get_logger
 from prokop.memory.injection import inject_into_user_message
 from prokop.memory.manager import MemoryManager
-from prokop.tools.dispatcher import handle_function_call, mark_preapproved
+from prokop.providers.errors import ProviderError
+from prokop.tools.dispatcher import (
+    TOOL_ERROR_MARKER,
+    handle_function_call,
+    mark_preapproved,
+)
 from prokop.tools.registry import ToolRegistry
 from prokop.transport.base import ModelResponse, ModelTransport, TransportConfig
 
@@ -71,6 +79,11 @@ DEFAULT_COMPRESS_MAX_ATTEMPTS = MAX_COMPRESSION_ATTEMPTS
 LEARNING_HOOK_TIMEOUT = 0.02
 
 log = get_logger("loop.turn")
+
+
+async def _await_value(value: Any) -> Any:
+    """Дождаться awaitable-результата (для фоновых задач hooks)."""
+    return await value
 
 
 def _accepts_messages(hook: Any) -> bool:
@@ -118,6 +131,11 @@ class TurnResult:
     gate_id: Optional[str] = None
     #: Идентификатор хода (для паузы/продолжения и записи состояния).
     turn_id: Optional[str] = None
+    #: Аддитивные счётчики устойчивости (источник — транспорт, иначе 0).
+    retries: int = 0
+    provider_switches: int = 0
+    #: Путь к JSONL-трассе хода (``None``, если трасса не включена).
+    trace_path: Optional[str] = None
 
 
 class AgentTurn:
@@ -153,6 +171,16 @@ class AgentTurn:
         session_id: Optional[str] = None,
         gate: Optional[Any] = None,
         journal: Optional[Any] = None,
+        trace_writer: Optional[Any] = None,
+        trace: Optional[Any] = None,
+        trace_factory: Optional[Any] = None,
+        hooks: Optional[Any] = None,
+        hook_dispatcher: Optional[Any] = None,
+        lifecycle_hooks: Optional[Any] = None,
+        source: Optional[str] = None,
+        parent_turn_id: Optional[str] = None,
+        depth: int = 0,
+        profile: Optional[str] = None,
     ) -> None:
         self.transport = transport
         self.tool_registry = tool_registry
@@ -197,6 +225,360 @@ class AgentTurn:
         #: Хук журнала прогона: ``callable(type, **fields)`` или объект с
         #: ``append(type, **fields)``. Сбой журнала не роняет ход.
         self.journal = journal
+        #: Источник хода для hooks/трассы (``cli``/``gateway``/``cron``/``subagent``).
+        self.source = source or platform or "cli"
+        self.parent_turn_id = parent_turn_id
+        try:
+            self.depth = max(0, int(depth))
+        except (TypeError, ValueError):
+            self.depth = 0
+        self.profile_name = profile or provider or ""
+        #: Диспетчер hooks (наблюдатели) и opt-in писатель трассы.
+        self.hooks = hooks or hook_dispatcher or lifecycle_hooks
+        self._trace_writer = self._resolve_trace_writer(trace_writer, trace, trace_factory)
+        self._trace_lock = threading.Lock()
+        #: Реестр выполненных вызовов инструментов (``exec_id`` → результат).
+        self._executed_exec_ids: set[str] = set()
+        self._executed_results: dict[str, str] = {}
+        self.executed_exec_ids = self._executed_exec_ids
+        self._tool_seq = 0
+        self._model_call_seq = 0
+        self._transport_events_seen = 0
+        self._install_hook_error_sink()
+
+    # --- трасса и hooks ---------------------------------------------------
+
+    def _resolve_trace_writer(
+        self, trace_writer: Any, trace: Any, trace_factory: Any
+    ) -> Any:
+        candidate = trace_writer if trace_writer is not None else trace
+        if candidate is not None:
+            if callable(getattr(candidate, "emit", None)) or callable(
+                getattr(candidate, "write", None)
+            ):
+                return candidate
+            if callable(candidate):
+                trace_factory = trace_factory or candidate
+        if trace_factory is not None and callable(trace_factory):
+            try:
+                writer = trace_factory(
+                    session_id=self.session_id, turn_id=self.turn_id
+                )
+            except TypeError:
+                try:
+                    writer = trace_factory()
+                except Exception as exc:  # noqa: BLE001 — трасса не роняет ход
+                    log.warning("trace: фабрика трассы не создала писателя: %s", exc)
+                    return None
+            except Exception as exc:  # noqa: BLE001
+                log.warning("trace: фабрика трассы не создала писателя: %s", exc)
+                return None
+            if writer is not None and (
+                callable(getattr(writer, "emit", None))
+                or callable(getattr(writer, "write", None))
+            ):
+                return writer
+        return None
+
+    def _trace_event(self, event_type: str, **fields: Any) -> None:
+        writer = self._trace_writer
+        if writer is None:
+            return
+        data: dict[str, Any] = {}
+        if self.session_id is not None:
+            data["session_id"] = self.session_id
+        if self.turn_id:
+            data["turn_id"] = self.turn_id
+        if self.parent_turn_id is not None:
+            data["parent_turn_id"] = self.parent_turn_id
+        if self.depth:
+            data["depth"] = self.depth
+        data.update(fields)
+        try:
+            with self._trace_lock:
+                emit = getattr(writer, "emit", None)
+                if callable(emit):
+                    emit(event_type, **data)
+                else:
+                    write = getattr(writer, "write", None)
+                    if callable(write):
+                        write({"type": event_type, **data})
+        except Exception as exc:  # noqa: BLE001 — трасса не роняет ход
+            log.warning("trace: событие %s не записано: %s", event_type, exc)
+
+    async def _emit_hook(self, event: Any) -> None:
+        if self.hooks is None:
+            return
+        try:
+            emit = getattr(self.hooks, "emit", None)
+            if not callable(emit):
+                return
+            result = emit(event)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001 — hooks не влияют на ход
+            log.warning("hooks: событие не доставлено: %s", exc)
+
+    def _install_hook_error_sink(self) -> None:
+        dispatcher = self.hooks
+        writer = self._trace_writer
+        if dispatcher is None or writer is None:
+            return
+        if not hasattr(dispatcher, "on_hook_error"):
+            return
+        previous = getattr(dispatcher, "on_hook_error", None)
+
+        def _sink(record: Any = None, *args: Any, **kwargs: Any) -> None:
+            hook_name: Any = None
+            event_name: Any = None
+            error_text: Any = None
+            if isinstance(record, dict) or hasattr(record, "get"):
+                hook_name = record.get("hook")
+                event_name = record.get("event")
+                error_text = record.get("error")
+            elif args:
+                hook_name = record
+                event_name = args[0] if len(args) >= 1 else None
+                error_text = args[1] if len(args) >= 2 else None
+            elif record is not None:
+                hook_name = getattr(record, "hook", None)
+                event_name = getattr(record, "event", None)
+                error_text = getattr(record, "error", None)
+            if kwargs:
+                hook_name = kwargs.get("hook", hook_name)
+                event_name = kwargs.get("event", event_name)
+                error_text = kwargs.get("error", error_text)
+            self._trace_event(
+                "hook_error",
+                hook=hook_name,
+                event=event_name,
+                error=str(error_text if error_text is not None else "error"),
+            )
+            if callable(previous):
+                attempts = []
+                if isinstance(record, dict) or hasattr(record, "get") or record is not None:
+                    attempts.append(lambda: previous(record))
+                if args:
+                    attempts.append(lambda: previous(record, *args, **kwargs))
+                attempts.append(
+                    lambda: previous(
+                        hook=hook_name, event=event_name, error=error_text
+                    )
+                )
+                for call in attempts:
+                    try:
+                        result = call()
+                        if inspect.isawaitable(result):
+                            try:
+                                asyncio.get_running_loop().create_task(result)
+                            except RuntimeError:
+                                asyncio.run(result)
+                        break
+                    except Exception:
+                        continue
+
+        try:
+            dispatcher.on_hook_error = _sink
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _trace_turn_start(self) -> None:
+        self._trace_event(
+            "turn_start",
+            source=self.source,
+            profile=self.profile_name,
+            provider=self.provider,
+            model=self.model,
+            budgets={
+                "iterations": self.budgets.iteration_budget,
+                "wall_seconds": self.budgets.run_budget_seconds,
+                "cost": self.budgets.cost_budget,
+            },
+        )
+
+    def _transport_snapshot(self) -> dict[str, Any]:
+        transport = self.transport
+        snapshot: dict[str, Any] = {}
+        getter = getattr(transport, "usage_snapshot", None)
+        if callable(getter):
+            try:
+                value = getter()
+            except Exception:  # noqa: BLE001
+                value = None
+            if isinstance(value, dict):
+                snapshot.update(value)
+        for key in ("retries", "provider_switches"):
+            if key not in snapshot:
+                try:
+                    snapshot[key] = int(getattr(transport, key, 0) or 0)
+                except (TypeError, ValueError):
+                    snapshot[key] = 0
+        current_provider = getattr(transport, "current_provider", None)
+        if current_provider is None:
+            current = getattr(transport, "current_target", None)
+            current_provider = getattr(current, "provider", None)
+        if current_provider is not None:
+            snapshot.setdefault("_current_provider", current_provider)
+        return snapshot
+
+    def _take_transport_events(self) -> list[Any]:
+        transport = self.transport
+        for name in ("drain_events", "take_events", "pop_events", "consume_events"):
+            fn = getattr(transport, name, None)
+            if callable(fn):
+                try:
+                    value = fn()
+                except Exception:  # noqa: BLE001
+                    return []
+                return list(value) if isinstance(value, (list, tuple)) else []
+        events = getattr(transport, "events", None)
+        if isinstance(events, list):
+            start = self._transport_events_seen
+            new = list(events[start:])
+            self._transport_events_seen = len(events)
+            return new
+        return []
+
+    def _emit_transport_events(
+        self,
+        before: dict[str, Any],
+        after: dict[str, Any],
+        error: Any,
+        error_category: Optional[str],
+    ) -> None:
+        reported_retries = 0
+        reported_switches = 0
+        for item in self._take_transport_events():
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or item.get("event") or "")
+            if kind == "retry":
+                category = (
+                    item.get("category")
+                    or item.get("reason")
+                    or item.get("cause")
+                    or error_category
+                    or "transient"
+                )
+                delay = item.get("delay_s", item.get("delay", 0.0))
+                try:
+                    delay_val = float(delay or 0.0)
+                except (TypeError, ValueError):
+                    delay_val = 0.0
+                attempt = item.get("attempt", 0)
+                self._trace_event(
+                    "retry",
+                    category=str(category),
+                    delay_s=delay_val,
+                    attempt=attempt if attempt is not None else 0,
+                )
+                reported_retries += 1
+            elif kind == "provider_switch":
+                from_provider = (
+                    item.get("from_provider")
+                    or item.get("from")
+                    or self.provider
+                )
+                to_provider = (
+                    item.get("to_provider") or item.get("to") or self.provider
+                )
+                reason = item.get("reason") or error_category or "fallback"
+                self._trace_event(
+                    "provider_switch",
+                    from_provider=str(from_provider),
+                    to_provider=str(to_provider),
+                    reason=str(reason),
+                )
+                reported_switches += 1
+
+        before_fallbacks = before.get("fallbacks")
+        after_fallbacks = after.get("fallbacks")
+        if isinstance(after_fallbacks, list):
+            start_index = len(before_fallbacks) if isinstance(before_fallbacks, list) else 0
+            for item in after_fallbacks[start_index:]:
+                if not isinstance(item, dict):
+                    continue
+                from_provider = (
+                    item.get("from_provider")
+                    or item.get("from_model")
+                    or item.get("from")
+                    or self.provider
+                )
+                to_provider = (
+                    item.get("to_provider")
+                    or item.get("to_model")
+                    or item.get("to")
+                    or self.provider
+                )
+                reason = item.get("reason") or item.get("error_kind") or error_category or "fallback"
+                self._trace_event(
+                    "provider_switch",
+                    from_provider=str(from_provider),
+                    to_provider=str(to_provider),
+                    reason=str(reason),
+                )
+                reported_switches += 1
+
+        retries_delta = max(
+            0, int(after.get("retries", 0) or 0) - int(before.get("retries", 0) or 0)
+        )
+        switches_delta = max(
+            0,
+            int(after.get("provider_switches", 0) or 0)
+            - int(before.get("provider_switches", 0) or 0),
+        )
+        switches_delta = max(switches_delta, reported_switches)
+        for index in range(max(0, retries_delta - reported_retries)):
+            self._trace_event(
+                "retry",
+                category=str(error_category or "transient"),
+                delay_s=0.0,
+                attempt=index + 2,
+            )
+        from_provider = before.get("_current_provider") or self.provider
+        to_provider = after.get("_current_provider") or self.provider
+        for _ in range(max(0, switches_delta - reported_switches)):
+            self._trace_event(
+                "provider_switch",
+                from_provider=str(from_provider),
+                to_provider=str(to_provider),
+                reason=str(error_category or "fallback"),
+            )
+
+    def _current_key_id(self) -> Optional[str]:
+        transport = self.transport
+        candidates = [transport]
+        for attr in ("inner", "_inner"):
+            nested = getattr(transport, attr, None)
+            if nested is not None:
+                candidates.append(nested)
+        current_target = getattr(transport, "current_target", None)
+        pool = getattr(current_target, "keypool", None)
+        if pool is not None:
+            candidates.append(pool)
+        for candidate in candidates:
+            fn = getattr(candidate, "current_key_id", None)
+            if callable(fn):
+                try:
+                    value = fn()
+                except Exception:  # noqa: BLE001
+                    value = None
+                if isinstance(value, str) and value:
+                    return value
+            value = getattr(candidate, "key_id", None)
+            if isinstance(value, str) and value:
+                return value
+            pool_attr = getattr(candidate, "keypool", None)
+            if pool_attr is not None:
+                fn2 = getattr(pool_attr, "current_key_id", None)
+                if callable(fn2):
+                    try:
+                        nested_value = fn2()
+                    except Exception:  # noqa: BLE001
+                        nested_value = None
+                    if isinstance(nested_value, str) and nested_value:
+                        return nested_value
+        return None
 
     # --- пролог ---------------------------------------------------------
 
@@ -225,13 +607,16 @@ class AgentTurn:
         started_at = time.monotonic()
         self.budgets.start()
         self._journal("turn.start", turn_id=self.turn_id, session_id=self.session_id)
+        self._trace_turn_start()
 
         final_input = await self._prologue(user_input)
         self.messages.append(Message(role="user", content=final_input))
 
         await self._loop(result)
         await self._finalize()
-        return self._finish(result, started_at)
+        result = self._finish(result, started_at)
+        await self._emit_turn_end_hook(result)
+        return result
 
     def _ensure_system_prompt(self) -> None:
         """Собрать системный промпт, если он отсутствует или устарел.
@@ -289,6 +674,7 @@ class AgentTurn:
             turn_id=self.turn_id,
             approved=bool(approved),
         )
+        self._trace_turn_start()
 
         paused_gate: Optional[dict[str, Any]] = None
         for name, args, call_id in self._unfinished_calls():
@@ -354,7 +740,9 @@ class AgentTurn:
         else:
             await self._loop(result)
         await self._finalize()
-        return self._finish(result, started_at)
+        result = self._finish(result, started_at)
+        await self._emit_turn_end_hook(result)
+        return result
 
     async def _loop(self, result: TurnResult) -> None:
         """Основной цикл: вызов модели → redirect → инструменты → ответ."""
@@ -435,6 +823,24 @@ class AgentTurn:
         result.messages = self.messages
         result.wall_s = time.monotonic() - started_at
         result.turn_id = self.turn_id
+        snapshot = self._transport_snapshot()
+        result.retries = int(snapshot.get("retries", 0) or 0)
+        result.provider_switches = int(snapshot.get("provider_switches", 0) or 0)
+        writer = self._trace_writer
+        writer_path = getattr(writer, "path", None) if writer is not None else None
+        result.trace_path = str(writer_path) if writer_path is not None else None
+        status = self._turn_status(result)
+        self._trace_event(
+            "turn_end",
+            status=status,
+            iterations=result.api_calls,
+            wall_s=float(result.wall_s),
+            tokens_in=int(result.tokens_in),
+            tokens_out=int(result.tokens_out),
+            tool_calls=int(result.tool_calls),
+            retries=result.retries,
+            provider_switches=result.provider_switches,
+        )
         self._journal(
             "turn.end",
             turn_id=self.turn_id,
@@ -445,6 +851,42 @@ class AgentTurn:
             tool_calls=result.tool_calls,
         )
         return result
+
+    def _turn_status(self, result: TurnResult) -> str:
+        if result.failed:
+            return "failed"
+        if result.interrupted or result.paused:
+            return "aborted"
+        try:
+            if self.budgets.wall_time_exceeded() or self.budgets.cost_exceeded():
+                return "budget"
+        except Exception:  # noqa: BLE001
+            pass
+        return "ok"
+
+    async def _emit_turn_end_hook(self, result: TurnResult) -> None:
+        if self.hooks is None:
+            return
+        event = TurnEndEvent(
+            session_id=self.session_id or "",
+            turn_id=self.turn_id,
+            status=self._turn_status(result),
+            iterations=int(result.api_calls),
+            tool_calls=int(result.tool_calls),
+            tokens_in=int(result.tokens_in),
+            tokens_out=int(result.tokens_out),
+            retries=int(result.retries),
+            provider_switches=int(result.provider_switches),
+            wall_s=float(result.wall_s),
+            trace_path=result.trace_path,
+            parent_turn_id=self.parent_turn_id,
+            depth=self.depth,
+            source=self.source,
+            response=result.final_response,
+            final_response=result.final_response,
+            profile=self.profile_name,
+        )
+        await self._emit_hook(event)
 
     # --- гейты и журнал -----------------------------------------------------
 
@@ -548,6 +990,42 @@ class AgentTurn:
             rejected=True,
             chars=len(content),
         )
+        exec_id = self._next_exec_id(call_id)
+        self._record_tool_trace(
+            name=name,
+            call_id=call_id,
+            exec_id=exec_id,
+            args={"note": note},
+            output=content,
+            duration_ms=0.0,
+            outcome="denied",
+            decision="deny",
+        )
+        if self.hooks is not None:
+            event = ToolResultEvent(
+                session_id=self.session_id or "",
+                turn_id=self.turn_id,
+                tool=name,
+                outcome="denied",
+                duration_ms=0.0,
+                message_id=len(self.messages) - 1,
+                parent_turn_id=self.parent_turn_id,
+                depth=self.depth,
+                source=self.source,
+                tool_call_id=call_id,
+                decision="deny",
+            )
+            try:
+                result = self.hooks.emit(event)
+                if inspect.isawaitable(result):
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop is not None:
+                        loop.create_task(_await_value(result))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("hooks: событие отказа не доставлено: %s", exc)
 
     # --- сжатие контекста ---------------------------------------------------
 
@@ -599,22 +1077,128 @@ class AgentTurn:
             )
             return
         self.messages = compressed
+        self._trace_event(
+            "compression",
+            messages_before=before,
+            messages_after=len(compressed),
+            tokens=0,
+        )
 
     # --- вызов модели -------------------------------------------------------
 
+    async def _single_transport_call(self, config: TransportConfig) -> ModelResponse:
+        """Одна попытка вызова транспорта с остатком настенного бюджета на ожидание."""
+        transport = self.transport
+        remaining = None
+        try:
+            remaining = self.budgets.wall_remaining()
+        except Exception:  # noqa: BLE001
+            remaining = None
+        restore: list[tuple[str, Any]] = []
+        if remaining is not None:
+            for attr in ("_max_wait_s", "max_wait_s"):
+                if hasattr(transport, attr):
+                    old = getattr(transport, attr)
+                    if isinstance(old, (int, float)) and not isinstance(old, bool):
+                        try:
+                            restore.append((attr, old))
+                            setattr(transport, attr, min(float(old), max(0.0, remaining)))
+                        except Exception:  # noqa: BLE001
+                            pass
+        try:
+            return await transport.call(config)
+        finally:
+            for attr, old in restore:
+                try:
+                    setattr(transport, attr, old)
+                except Exception:  # noqa: BLE001
+                    pass
+
     async def _call_model(self):
-        """Один вызов модели с ретраями транзиентных ошибок."""
+        """Один вызов модели; повторы принадлежат транспорту (``handles_retries``).
+
+        Для старых транспортов без ``handles_retries`` сохраняется прежняя
+        совместимая обёртка (до 3 попыток по retryable-ошибкам).
+        """
         config = TransportConfig(
             model=self.model,
             messages=self._api_messages(),
             tools=self.tool_schemas,
             max_tokens=self.max_tokens,
         )
+        before = self._transport_snapshot()
+        started = time.monotonic()
+        self._model_call_seq += 1
+        response: Optional[ModelResponse] = None
+        error: Optional[Any] = None
+        error_category: Optional[str] = None
 
-        async def factory():
-            return await self.transport.call(config)
+        handles_retries = bool(getattr(self.transport, "handles_retries", False))
+        if handles_retries:
+            try:
+                response = await self._single_transport_call(config)
+            except Exception as exc:  # noqa: BLE001 — классифицируем
+                classified = classify_error(exc)
+                if classified.kind is ErrorKind.LOCAL:
+                    raise
+                error = classified
+                error_category = (
+                    exc.category
+                    if isinstance(exc, ProviderError)
+                    else classified.kind.value
+                )
+        else:
+            for attempt in range(3):
+                try:
+                    response = await self._single_transport_call(config)
+                    error = None
+                    error_category = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    classified = classify_error(exc)
+                    if classified.kind is ErrorKind.LOCAL:
+                        raise
+                    error = classified
+                    error_category = (
+                        exc.category
+                        if isinstance(exc, ProviderError)
+                        else classified.kind.value
+                    )
+                    if not classified.retryable or attempt == 2:
+                        break
+                    await asyncio.sleep(backoff_delay(attempt))
 
-        response, error = await retry_transient(factory)
+        duration_ms = (time.monotonic() - started) * 1000.0
+        after = self._transport_snapshot()
+        self._emit_transport_events(before, after, error, error_category)
+        retries_delta = max(
+            0, int(after.get("retries", 0) or 0) - int(before.get("retries", 0) or 0)
+        )
+
+        provider = self.provider
+        model = self.model
+        finish_reason = None
+        tokens_in = None
+        tokens_out = None
+        if response is not None:
+            provider = getattr(response, "provider", None) or self.provider
+            model = getattr(response, "model", None) or self.model
+            finish_reason = getattr(response, "finish_reason", None)
+            if getattr(response, "usage_present", False):
+                tokens_in = getattr(response, "tokens_in", None)
+                tokens_out = getattr(response, "tokens_out", None)
+        self._trace_event(
+            "model_call",
+            provider=provider,
+            model=model,
+            key_id=self._current_key_id(),
+            attempt=1 + retries_delta,
+            latency_ms=round(duration_ms, 3),
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            finish_reason=finish_reason,
+            error_category=error_category,
+        )
         return response, error
 
     def _response_cost(self, response: ModelResponse) -> float:
@@ -677,6 +1261,83 @@ class AgentTurn:
             await self._call_tool(name, args, call_id)
         return None
 
+    def _next_exec_id(self, call_id: str) -> str:
+        """Детерминированный ``exec_id``: ``turn_id`` + ``call_id`` или индекс."""
+        self._tool_seq += 1
+        suffix = call_id if call_id else f"idx-{self._tool_seq}"
+        return f"{self.turn_id}:{suffix}"
+
+    def _tool_outcome(self, output: Any) -> str:
+        text = str(output or "")
+        if TOOL_ERROR_MARKER in text:
+            return "error"
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            return "ok"
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return "error"
+        return "ok"
+
+    def _record_tool_trace(
+        self,
+        *,
+        name: str,
+        call_id: str,
+        exec_id: str,
+        args: Any,
+        output: str,
+        duration_ms: float,
+        outcome: str,
+        decision: str,
+    ) -> None:
+        raw = str(output or "")
+        data = raw.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        message_ref = len(self.messages) - 1
+        self._trace_event(
+            "tool_call",
+            tool=name,
+            call_id=call_id,
+            exec_id=exec_id,
+            arguments=args,
+            decision=decision,
+            policy=decision,
+            duration_ms=round(float(duration_ms), 3),
+            outcome=outcome,
+            result_size=len(data),
+            result_bytes=len(data),
+            result_sha256=digest,
+            message_id=message_ref,
+            message_ref=message_ref,
+        )
+
+    async def _emit_tool_hook(
+        self,
+        *,
+        name: str,
+        call_id: str,
+        outcome: str,
+        duration_ms: float,
+        message_id: Any,
+        decision: str,
+    ) -> None:
+        await self._emit_hook(
+            ToolResultEvent(
+                session_id=self.session_id or "",
+                turn_id=self.turn_id,
+                tool=name,
+                outcome=outcome,
+                duration_ms=float(duration_ms),
+                message_id=message_id,
+                parent_turn_id=self.parent_turn_id,
+                depth=self.depth,
+                source=self.source,
+                tool_call_id=call_id,
+                decision=decision,
+            )
+        )
+
     async def _call_tool(
         self,
         name: str,
@@ -689,9 +1350,45 @@ class AgentTurn:
 
         ``approval`` передаётся диспетчеру: при продолжении после паузы
         человек уже ответил на гейт, и второй раз спрашивать нельзя.
+        Повторный вызов с тем же ``exec_id`` не исполняет инструмент заново:
+        возвращается сохранённый результат.
         """
+        exec_id = self._next_exec_id(call_id)
+        if exec_id in self._executed_results:
+            output = self._executed_results[exec_id]
+            self.messages.append(
+                Message(role="tool", content=output, tool_call_id=call_id, tool_name=name)
+            )
+            self._journal(
+                "tool.result",
+                tool_name=name,
+                tool_call_id=call_id,
+                cached=True,
+                chars=len(output or ""),
+            )
+            self._record_tool_trace(
+                name=name,
+                call_id=call_id,
+                exec_id=exec_id,
+                args=args,
+                output=output,
+                duration_ms=0.0,
+                outcome=self._tool_outcome(output),
+                decision="allow",
+            )
+            await self._emit_tool_hook(
+                name=name,
+                call_id=call_id,
+                outcome=self._tool_outcome(output),
+                duration_ms=0.0,
+                message_id=len(self.messages) - 1,
+                decision="allow",
+            )
+            return output
+
         self._journal("tool.call", tool_name=name, tool_call_id=call_id)
         self.callbacks.emit_tool_event("start", {"name": name})
+        started = time.monotonic()
 
         if self.memory is not None:
             memory_result = await self.memory.handle_tool_call(name, args)
@@ -705,6 +1402,28 @@ class AgentTurn:
                     tool_name=name,
                     tool_call_id=call_id,
                     chars=len(memory_result or ""),
+                )
+                self._executed_exec_ids.add(exec_id)
+                self._executed_results[exec_id] = memory_result
+                duration_ms = (time.monotonic() - started) * 1000.0
+                outcome = self._tool_outcome(memory_result)
+                self._record_tool_trace(
+                    name=name,
+                    call_id=call_id,
+                    exec_id=exec_id,
+                    args=args,
+                    output=memory_result,
+                    duration_ms=duration_ms,
+                    outcome=outcome,
+                    decision="allow",
+                )
+                await self._emit_tool_hook(
+                    name=name,
+                    call_id=call_id,
+                    outcome=outcome,
+                    duration_ms=duration_ms,
+                    message_id=len(self.messages) - 1,
+                    decision="allow",
                 )
                 return memory_result
 
@@ -730,6 +1449,28 @@ class AgentTurn:
             tool_name=name,
             tool_call_id=call_id,
             chars=len(output or ""),
+        )
+        self._executed_exec_ids.add(exec_id)
+        self._executed_results[exec_id] = output
+        duration_ms = (time.monotonic() - started) * 1000.0
+        outcome = self._tool_outcome(output)
+        self._record_tool_trace(
+            name=name,
+            call_id=call_id,
+            exec_id=exec_id,
+            args=args,
+            output=output,
+            duration_ms=duration_ms,
+            outcome=outcome,
+            decision="allow",
+        )
+        await self._emit_tool_hook(
+            name=name,
+            call_id=call_id,
+            outcome=outcome,
+            duration_ms=duration_ms,
+            message_id=len(self.messages) - 1,
+            decision="allow",
         )
         return output
 
