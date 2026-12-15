@@ -97,6 +97,9 @@ class InboundEvent:
     mentions_bot: bool = False
     #: Сообщение является ответом на сообщение бота.
     reply_to_bot: bool = False
+    #: Идентификатор сообщения платформы (для цитирования ответа); в конце
+    #: dataclass — позиционная совместимость со старыми конструкторами.
+    message_id: str | None = None
 
     @property
     def session_key(self) -> str:

@@ -356,3 +356,100 @@ def test_token_env_names_lists_enabled_platforms_only():
         DEFAULT_TOKEN_ENV["telegram"],
         "MY_MAX_TOKEN",
     ]
+
+
+# --- белый список чатов и require_mention по платформам ---------------------
+
+
+def test_platform_chat_and_mention_defaults():
+    config = gateway_config_from_dict({"platforms": {"max": {}}})
+    platform = config.platform("max")
+
+    assert platform.allowed_chats == []
+    assert platform.require_mention is None
+
+
+def test_allowed_chats_parsed_from_ints_and_strings():
+    config = gateway_config_from_dict(
+        {"platforms": {"max": {"allowed_chats": ["-100", 200, " 300 ", ""]}}}
+    )
+    assert config.platform("max").allowed_chats == ["-100", "200", "300"]
+
+
+def test_allowed_chats_must_be_list():
+    with pytest.raises(ConfigError):
+        gateway_config_from_dict({"platforms": {"max": {"allowed_chats": "-100"}}})
+    with pytest.raises(ConfigError):
+        gateway_config_from_dict(
+            {"platforms": {"max": {"allowed_chats": {"chat": "-100"}}}}
+        )
+    with pytest.raises(ConfigError):
+        gateway_config_from_dict({"platforms": {"max": {"allowed_chats": [True]}}})
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("false", False),
+        ("да", True),
+        ("нет", False),
+        (None, None),
+    ],
+)
+def test_platform_require_mention_parsed(raw, expected):
+    config = gateway_config_from_dict(
+        {"platforms": {"max": {"require_mention": raw}}}
+    )
+    assert config.platform("max").require_mention is expected
+
+
+def test_platform_require_mention_rejects_bad_values():
+    with pytest.raises(ConfigError):
+        gateway_config_from_dict({"platforms": {"max": {"require_mention": "может"}}})
+    with pytest.raises(ConfigError):
+        gateway_config_from_dict({"platforms": {"max": {"require_mention": ["да"]}}})
+
+
+def test_addressing_policy_per_platform_override_and_inheritance():
+    config = gateway_config_from_dict(
+        {
+            "require_mention": True,
+            "platforms": {
+                "max": {"require_mention": False},
+                "telegram": {"require_mention": None},
+                "vk": {"require_mention": "false"},
+            },
+        }
+    )
+
+    assert config.addressing_policy("max").require_mention is False
+    assert config.addressing_policy("telegram").require_mention is True
+    assert config.addressing_policy("vk").require_mention is False
+    assert config.addressing_policy("unknown").require_mention is True
+    assert config.addressing_policy().require_mention is True
+
+
+def test_global_require_mention_used_when_platform_silent():
+    config = gateway_config_from_dict(
+        {"require_mention": False, "platforms": {"max": {}}}
+    )
+    assert config.addressing_policy("max").require_mention is False
+    assert config.addressing_policy().require_mention is False
+
+
+def test_build_authorizer_honors_allowed_chats_with_allow_all():
+    config = gateway_config_from_dict(
+        {
+            "allow_all": True,
+            "platforms": {"max": {"allowed_chats": ["-100"]}},
+        }
+    )
+    gate = build_authorizer(config)
+
+    assert gate.authorize("max", "anyone", chat_id="-100").allowed is True
+    assert gate.authorize("max", "anyone", chat_id="-200").allowed is False
+    assert gate.authorize("max", "anyone").allowed is True
+    assert gate.authorize("telegram", "anyone", chat_id="-200").allowed is True

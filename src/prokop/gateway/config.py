@@ -59,7 +59,17 @@ SECTION_KEYS = frozenset(
 )
 
 #: Ключи описания одной платформы.
-PLATFORM_KEYS = frozenset({"enabled", "token_env", "group_id", "allow_all", "allowed"})
+PLATFORM_KEYS = frozenset(
+    {
+        "enabled",
+        "token_env",
+        "group_id",
+        "allow_all",
+        "allowed",
+        "allowed_chats",
+        "require_mention",
+    }
+)
 
 #: Допустимые режимы поведения при сообщении во время активного хода.
 TURN_MODES = frozenset({"interrupt", "queue"})
@@ -122,6 +132,53 @@ def _as_user_list(value: Any, *, name: str) -> list[str]:
     return result
 
 
+#: Строки, которые считаются «истиной» при строгом разборе флага.
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y", "да", "вкл"})
+
+
+def _as_optional_bool(value: Any, *, name: str) -> Optional[bool]:
+    """Строгий разбор необязательного флага: bool/строка/null.
+
+    ``None`` означает «наследовать глобальную настройку». Прочие типы и
+    нераспознанные строки — ошибка конфигурации.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_STRINGS:
+            return True
+        if text in _FALSE_STRINGS:
+            return False
+    raise ConfigError(
+        f"gateway.{name}: ожидается true/false или null, получено {value!r}"
+    )
+
+
+def _as_chat_list(value: Any, *, name: str) -> list[str]:
+    """Разобрать белый список чатов: список int/str, строка — ошибка."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raise ConfigError(
+            f"gateway.{name}: ожидается список чатов, получена строка"
+        )
+    if isinstance(value, Mapping) or not isinstance(value, Iterable):
+        raise ConfigError(f"gateway.{name}: ожидается список чатов")
+    result: list[str] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, str)):
+            raise ConfigError(
+                f"gateway.{name}: идентификатор чата должен быть числом или строкой"
+            )
+        text = str(item).strip()
+        if text:
+            result.append(text)
+    return result
+
+
 @dataclass
 class PlatformConfig:
     """Настройки одной платформы."""
@@ -136,6 +193,10 @@ class PlatformConfig:
     allow_all: bool = False
     #: Белый список отправителей платформы.
     allowed: list[str] = field(default_factory=list)
+    #: Белый список чатов платформы (пустой — без ограничений).
+    allowed_chats: list[str] = field(default_factory=list)
+    #: Требование упоминания на платформе (``None`` — наследовать глобальное).
+    require_mention: Optional[bool] = None
 
     @classmethod
     def from_dict(cls, name: str, data: Any) -> PlatformConfig:
@@ -184,6 +245,13 @@ class PlatformConfig:
             group_id=group_id,
             allow_all=_as_bool(data.get("allow_all"), False),
             allowed=_as_user_list(data.get("allowed"), name=f"platforms.{name}.allowed"),
+            allowed_chats=_as_chat_list(
+                data.get("allowed_chats"), name=f"platforms.{name}.allowed_chats"
+            ),
+            require_mention=_as_optional_bool(
+                data.get("require_mention"),
+                name=f"platforms.{name}.require_mention",
+            ),
         )
 
 
@@ -209,9 +277,18 @@ class GatewayConfig:
         """Включённые платформы в порядке объявления."""
         return [item for item in self.platforms.values() if item.enabled]
 
-    def addressing_policy(self) -> AddressingPolicy:
-        """Политика адресации для рантайма."""
-        return AddressingPolicy(require_mention=self.require_mention)
+    def addressing_policy(self, platform: Optional[str] = None) -> AddressingPolicy:
+        """Политика адресации для рантайма.
+
+        Для платформы с явным ``require_mention`` действует её значение,
+        иначе — глобальное. Вызов без платформы возвращает глобальную политику.
+        """
+        require_mention = self.require_mention
+        if platform is not None:
+            spec = self.platforms.get(platform)
+            if spec is not None and spec.require_mention is not None:
+                require_mention = spec.require_mention
+        return AddressingPolicy(require_mention=require_mention)
 
     def session_guard(self) -> SessionGuard:
         """Защита сессии с режимом из конфигурации."""
@@ -352,4 +429,6 @@ def build_authorizer(config: GatewayConfig) -> SenderGate:
             gate.allow_all = True
         for user_id in platform.allowed:
             gate.grant(platform.name, user_id)
+        for chat_id in platform.allowed_chats:
+            gate.allow_chat(platform.name, chat_id)
     return gate
