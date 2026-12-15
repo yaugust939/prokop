@@ -51,6 +51,16 @@ def test_paths_explicit_profile(home):
     assert paths.resolve_home("other").resolve() == home.resolve() / "other"
 
 
+def test_tasks_path_follows_profile(home):
+    """Каталог Task Engine — ``<профиль>/tasks``, вычисляется без создания."""
+    assert paths.TASKS_DIR == "tasks"
+    assert paths.resolve_tasks_path().resolve() == home.resolve() / "test" / "tasks"
+    assert paths.resolve_tasks_path("other").resolve() == (
+        home.resolve() / "other" / "tasks"
+    )
+    assert not paths.resolve_tasks_path().exists()
+
+
 def test_replace_file_survives_transient_lock(home, monkeypatch):
     """Атомарная подмена переживает кратковременную блокировку файла (Windows)."""
     import os

@@ -51,6 +51,9 @@ GATEWAY_DIR = "gateway"
 #: Имя подкаталога трасс хода (``<профиль>/traces/<session_id>.jsonl``).
 TRACES_DIR = "traces"
 
+#: Имя подкаталога Task Engine (``<профиль>/tasks/``).
+TASKS_DIR = "tasks"
+
 #: Имя подкаталога состояния устойчивости провайдеров и ключей.
 STATE_DIR = "state"
 
@@ -175,6 +178,16 @@ def resolve_traces_path(profile: str | None = None) -> Path:
     создаёт каталог лишь при ``trace.enabled: true``.
     """
     return resolve_home(profile) / TRACES_DIR
+
+
+def resolve_tasks_path(profile: str | None = None) -> Path:
+    """Возвращает каталог Task Engine профиля (``<дом>/tasks``).
+
+    Каталог не создаётся на диске — только вычисляется путь; Task Engine
+    opt-in и создаёт каталог лишь при работе с задачами. Реестр
+    ``orchestrator/tasks.json`` живёт отдельно и сюда не относится.
+    """
+    return resolve_home(profile) / TASKS_DIR
 
 
 def resolve_state_path(profile: str | None = None) -> Path:

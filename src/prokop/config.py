@@ -8,7 +8,8 @@
 подтверждение (по умолчанию выключены), ``runs.*`` — журнал прогонов,
 ``backends.*`` — терминальный бэкенд (по умолчанию локальный),
 ``providers.*`` — пул ключей и фолбэк, ``trace.*`` — трасса хода (opt-in),
-``hooks.*`` — наблюдатели жизненного цикла.
+``hooks.*`` — наблюдатели жизненного цикла, ``tasks.*`` — Task Engine
+(очередь задач, opt-in).
 
 Секция ``backends`` проверяется формой, а не только содержимым: скаляр или
 список вместо словаря — ошибка конфигурации (:class:`ConfigError`), потому что
@@ -173,6 +174,25 @@ def _parse_trace(data: Any) -> dict[str, Any]:
         raise ConfigError(
             "секция trace должна быть словарём, получено "
             f"{type(data).__name__}: задайте trace: {{enabled: true, capture: redacted}}"
+        )
+    return dict(data)
+
+
+def _parse_tasks(data: Any) -> dict[str, Any]:
+    """Разобрать секцию Task Engine (``tasks``).
+
+    Отсутствие секции — Task Engine выключен (пустой словарь): исполнение
+    задач (``run``/``resume``) расходует ход модели и включается явно.
+    ``add``/``list``/``show`` работают и без секции. Любая другая форма, кроме
+    словаря, — ошибка конфигурации: скаляр молча включил бы исполнение.
+    Строгий разбор ключей и диапазонов — в :mod:`prokop.tasks.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция tasks должна быть словарём, получено "
+            f"{type(data).__name__}: задайте tasks: {{enabled: false, max_parallel: 1}}"
         )
     return dict(data)
 
@@ -442,6 +462,9 @@ class Config:
     #: Хранится сырым словарём из YAML; строгий разбор — в
     #: :mod:`prokop.hooks.config`.
     hooks: dict[str, Any] = field(default_factory=dict)
+    #: Секция Task Engine (``tasks``): очередь задач, opt-in. Хранится сырым
+    #: словарём из YAML; строгий разбор — в :mod:`prokop.tasks.config`.
+    tasks: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -478,6 +501,7 @@ class Config:
         providers = _parse_providers(data.get("providers"))
         trace = _parse_trace(data.get("trace"))
         hooks = _parse_hooks(data.get("hooks"))
+        tasks = _parse_tasks(data.get("tasks"))
         return cls(
             model=model,
             memory=memory,
@@ -499,6 +523,7 @@ class Config:
             providers=providers,
             trace=trace,
             hooks=hooks,
+            tasks=tasks,
         )
 
 
