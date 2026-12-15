@@ -44,15 +44,15 @@
 - [x] T04.5 `paths.py`: `TRACES_DIR`, `STATE_DIR`, `HEALTH_FILENAME`, `resolve_traces_path`/`resolve_state_path`/`resolve_health_path` по профилю (без создания каталогов)
 - [x] T04.6 Тесты `test_resilience_config.py`: дефолты, строгий разбор, round-trip YAML, пути по профилю различаются
 
-## T05 — `ResilientTransport`, здоровье и фабрика (M)
+## T05 — `ResilientTransport`, здоровье и фабрика (L) — выполнено
 
-- [ ] T05.1 `providers/resilient.py`: декоратор над `ModelTransport`, политика `max_attempts`, полный jitter `random(0, min(cap, base*2^n))`, `Retry-After` с потолком `retry_after_cap_s`
-- [ ] T05.2 Учёт задержек в бюджете настенных часов хода; `max_wait_s` на фолбэк внутри хода
-- [ ] T05.3 Ротация ключей через `KeyPool` и фолбэк по `triggers`; залипание запасного провайдера до конца хода; возврат к первичному в следующем ходе
-- [ ] T05.4 Понятная финальная ошибка исчерпания цепочки: статус `failed`, категория, сессия освобождена, секреты вырезаны
-- [ ] T05.5 `providers/health.py`: состояние провайдеров/ключей в памяти (кулдауны с удвоением до `max_cooldown_s`, нерабочие ключи, пробный запрос); best-effort атомарная запись `state/health.json` без создания `state/` без нужды; чтение из другого процесса; повреждённый файл не прерывает ход
-- [ ] T05.6 `providers/factory.py`: фабрика транспорта по конфигу; без секций возвращает прежний транспорт (байт-идентичные запросы, без побочных эффектов)
-- [ ] T05.7 Тесты: число HTTP-запросов ≤ `max_attempts` (без перемножения), задержки/`Retry-After`, сценарии фолбэка, health без значений ключей
+- [x] T05.1 `providers/resilient.py`: декоратор над `ModelTransport` (`handles_retries=True`), политика `max_attempts`, полный jitter `random(0, min(cap, base*2^n))`, `Retry-After` с потолком `retry_after_cap_s`, `sleep_fn` инжектируется
+- [x] T05.2 `max_wait_s` — общий потолок ожидания на вызов; задержки не превышают бюджет; при превышении — переход по триггерам/ошибка
+- [x] T05.3 Ротация ключей через `KeyPool` (429 → кулдаун и следующий ключ без ожидания; 401/403 → disable), фолбэк по `triggers`; `invalid`/`context` не ретраятся и не переключают; залипание запасного провайдера до конца хода, новый экземпляр — снова с первичного; промпт/сообщения backup те же байты
+- [x] T05.4 Понятная финальная ошибка исчерпания цепочки: последний `ProviderError` без секретов; `close()` закрывает транспорты; `response.model`/`provider`/`usage_present` от успешного ответа
+- [x] T05.5 `providers/health.py`: `ProviderHealth`/`HealthState`, состояние провайдеров/ключей (`state`, `cooldown_until`, `failures`, `last_category`), ключи только по `key_id`; кулдауны с удвоением до `max_cooldown_s`; best-effort атомарная запись `state/health.json` v1 через `replace_file`; битый/отсутствующий файл → warning + пустое состояние; ошибка записи не прерывает ход; `snapshot()` для CLI/doctor
+- [x] T05.6 `providers/factory.py`: `build_provider_transport(...)` — первичная цель + `KeyPool` + `ResilientTransport` + цели цепочки; инжектируемая `transport_factory` вызывается как есть и не подменяется; без новых секций — прежние запросы и никаких побочных эффектов (health-файл не создаётся)
+- [x] T05.7 Тесты (`test_resilient_transport.py`, `test_health.py`): 503 → ровно `max_attempts` вызовов; 500 → backup и залипание/сброс на новом ходе; 429 key1→key2 без ожидания; `Retry-After` через `sleep_fn`; `invalid`/`context` не переключают; `auth` без ключей → backup/проброс; health валиден/битый/без секретов; точные счётчики `retries`/`provider_switches`
 
 ## T06 — Трасса хода и `make_scrubber` (L) — выполнено
 
@@ -63,13 +63,13 @@
 - [x] T06.5 `trace/reader.py`: чтение событий (`TraceVersionError` при `v != 1`), фильтры по типу/`turn_id`, `export_trace` в `jsonl|md`
 - [x] T06.6 Тесты (`test_trace_schema.py`, `test_trace_writer.py`, `test_trace_retention.py`): `seq` растёт, `v=2` → ошибка, канарейка отсутствует во всех режимах, усечение 1 МБ, ретеншн и активный файл, ошибка записи
 
-## T07 — Hooks (M)
+## T07 — Hooks (M) — выполнено
 
-- [ ] T07.1 `hooks/` (кроме `config.py`): диспетчер, реестр наблюдателей, события `on_tool_result`, `on_turn_end`, `on_session_end`
-- [ ] T07.2 Ограниченная очередь (`queue_size`), фоновая доставка, таймаут (`timeout_s`), изоляция исключений, `hook_error` в трассе, `queue_full`
-- [ ] T07.3 Неизменяемая нагрузка без секретов (`source`, `depth`, `session_id`, `turn_id`, `parent_turn_id`, статус, usage, `trace_path`); порядок событий одного hook
-- [ ] T07.4 Слив очереди в разовых запусках (`drain_timeout_s`), `hook_error: drain_timeout`; без наблюдателей фоновых задач нет
-- [ ] T07.5 Тесты: зависший hook не задерживает ход, исключение не ломает ход и других наблюдателей, очередь переполняется без блокировки
+- [x] T07.1 `hooks/{events,dispatcher,__init__}.py`: frozen-датаклассы `ToolResultEvent`/`TurnEndEvent`/`SessionEndEvent` (мутация → ошибка), `HookRegistry` (регистрация только кодом; команды/плагины из конфига не исполняются), `HookDispatcher`
+- [x] T07.2 `emit(event)` неблокирующий: ограниченная очередь (`queue_size`), фоновая доставка, таймаут (`timeout_s`), изоляция исключений/таймаутов, `HookError`/`on_hook_error` с `error` = `timeout|queue_full|drain_timeout|<текст>`
+- [x] T07.3 Неизменяемая нагрузка без секретов (`source`, `depth`, `session_id`, `turn_id`, `parent_turn_id`, статусы/счётчики, `trace_path`); FIFO-порядок событий одного hook
+- [x] T07.4 `drain(timeout)` с `drain_timeout_s` и `hook_error: drain_timeout`; `close()` идемпотентен; без наблюдателей фоновые потоки/задачи не создаются
+- [x] T07.5 Тесты (`test_hooks.py`): бросающий/зависший hook не влияет на второй и на ход; `queue_full`; порядок событий; `drain_timeout`; мутация нагрузки; быстрый возврат `emit`; приёмник ошибок
 
 ## T08 — Обработка ошибок в цикле (M)
 
