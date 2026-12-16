@@ -63,6 +63,6 @@
   актуальные счётчики — **4164 passed, 3 skipped** (собрано 4167).
   Проверка: `python -m pytest tests -q`, `python -m compileall -q prokop`,
   `python -m prokop.cli.main --version`, `openspec validate --all --strict`.
-- [ ] T5. **Интегратор (M).** `gigachat-proxy` в `SERV_AGENTS` (приём
+- [x] T5. **Интегратор (M).** `gigachat-proxy` в `SERV_AGENTS` (приём
   `image_url` data URL → `/v1/files` → `attachments`); деплой на LXC и
   лайв-проверка фото в MAX; мерж, архивирование change и тег `v0.20.0`.
