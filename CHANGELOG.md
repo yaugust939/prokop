@@ -7,6 +7,29 @@
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-16
+
+### Исправлено
+
+- **MAX: нативное markdown-форматирование ответов бота.** `MaxAdapter.send_text`
+  отправляет `POST /messages` с телом `{"text": part, "format": "markdown"}`
+  для каждой части (включая первую часть с `link`/reply); константа
+  `TEXT_FORMAT = "markdown"`. Сервер MAX сам разбирает markdown в
+  `body.markup`: жирный, курсив, зачёркнутый, подчёркнутый, код, ссылки,
+  заголовки и цитаты отображаются нативно; блоки кода и `code` → `monospaced`.
+  Неизвестные конструкции, таблицы и незакрытая разметка не дают ошибку
+  (200, `markup: null`, текст как есть). Разбиение длинных сообщений
+  (>4000 символов) сохраняет `format` на всех частях. `split_text`, лимит
+  4000, `reply_to` только на первой части, `send_media` (caption) и команды
+  `/start`/`/help`/`/id` не менялись.
+- **Тесты.** `test_max_adapter.py`: `format == "markdown"` в успешной
+  отправке, на всех частях длинного текста, на частях с reply/без reply и в
+  полном payload; `test_gateway_max_groups.py`: реальный путь
+  `GatewayRuntime` → `MaxAdapter.send_text` шлёт `body["format"] == "markdown"`
+  в группе (включая разбитый ответ) и в канале. Прогон
+  `tests/test_max_adapter.py tests/test_gateway_max_groups.py` — 121 passed;
+  полный прогон — **3906 passed, 3 skipped, 0 failed** (собрано 3909).
+
 ## [0.18.0] - 2026-12-16
 
 ### Добавлено

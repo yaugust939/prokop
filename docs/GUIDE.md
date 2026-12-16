@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.18.0
+python -c "import prokop; print(prokop.__version__)"   # 0.18.1
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -825,6 +825,17 @@ gateway:
 **Лимит текста.** Одно сообщение MAX — до 4000 символов; длинный ответ
 адаптер разбивает по границе строки. Цитирование исходного сообщения
 (`link={"type":"reply","mid":…}`) ставится только на первую часть.
+
+**Форматирование ответов (0.18.1).** Каждая часть ответа уходит в MAX с
+полем `format: "markdown"`: платформа сама разбирает markdown на сервере в
+`body.markup`, поэтому нативно отображаются жирный (`**bold**`), курсив
+(`*italic*`), зачёркнутый (`~~strike~~`), подчёркнутый (`++underline++`),
+код (`` `code` ``, блоки ``` ``` → `monospaced`), ссылки (`[text](url)`),
+заголовки (`# heading`) и цитаты (`> quote`). Неизвестные конструкции,
+таблицы и незакрытая разметка ошибкой не являются: MAX отвечает 200 и
+показывает обычный текст (`markup: null`). При разбиении длинного ответа
+`format` сохраняется на всех частях, `link`/reply — по-прежнему только на
+первой.
 
 **Отправка файлов (`send_file`, тулсет `chat`).** Агент отправляет файл в
 текущий чат события инструментом `send_file(path, caption)` (тулсет `chat`
@@ -1718,7 +1729,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 3905 passed, 3 skipped
+python -m pytest tests -q        # 3906 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок
