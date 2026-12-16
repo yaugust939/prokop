@@ -32,6 +32,9 @@ from typing import Any, Optional
 
 from prokop.logging_setup import get_logger
 from prokop.memory.provider import MemoryProvider, normalize_key, one_line
+from prokop.memory.recall import LOCAL as RECALL_LOCAL
+from prokop.memory.recall import format_recall_block, recall
+from prokop.memory.redact import redact_for_storage
 from prokop.memory.resolver import ForgetReport, forget as forget_memory, resolve
 from prokop.memory.retrieval import (
     MIN_TOKEN_LENGTH,  # реэкспорт: прежнее место константы (переехала в retrieval)
@@ -41,9 +44,22 @@ from prokop.memory.retrieval import (
     select_parts,
     tokens,
 )
+from prokop.memory.settings import SessionsConfig, SourcesConfig
+from prokop.memory.sources import (
+    DM_CHAT_TYPES,
+    SourceMemory,
+    SourceStore,
+    make_source_key,
+    parse_source_key,
+)
 from prokop.memory.store import DB_FILENAME as INDEX_FILENAME
-from prokop.memory.store import JSONL_WATERMARK_KEY, MemoryStore
-from prokop.paths import replace_file
+from prokop.memory.store import (
+    JSONL_WATERMARK_KEY,
+    MemoryStore,
+    normalize_allowed_sources,
+    source_allowed,
+)
+from prokop.paths import replace_file, sources_database_path
 from prokop.timeutil import utcnow
 
 log = get_logger("memory.file")
@@ -84,6 +100,12 @@ KEY_MAX_LENGTH = 256
 #: Максимальная длина значения факта (символы).
 VALUE_MAX_LENGTH = 4000
 
+#: Максимальная длина заметки источника (символы).
+NOTE_VALUE_MAX_LENGTH = 1000
+
+#: Сентинел «не передан»: отличить явный ``allowed_sources=None`` от значения по умолчанию.
+_SCOPE_DEFAULT = object()
+
 #: Минимальная длина токена, учитываемого при подборе.
 #: (каноническая реализация — :mod:`prokop.memory.retrieval`)
 
@@ -119,6 +141,10 @@ class FileMemoryProvider(MemoryProvider):
         budget_chars: int = DEFAULT_BUDGET_CHARS,
         digest_ttl_days: int = 0,
         min_score: float = DEFAULT_MIN_SCORE,
+        sessions_config: Optional[SessionsConfig] = None,
+        sources_config: Optional[SourcesConfig] = None,
+        state_db_path: Optional[Path] = None,
+        sources_db_path: Optional[Path] = None,
     ) -> None:
         self.home = Path(home)
         self.path = self.home / MEMORY_DIR / filename
@@ -135,6 +161,26 @@ class FileMemoryProvider(MemoryProvider):
         self.budget_chars = _positive_int(budget_chars, DEFAULT_BUDGET_CHARS)
         self.digest_ttl_days = max(int(digest_ttl_days or 0), 0)
         self.min_score = float(min_score)
+        self.sessions_config = sessions_config or SessionsConfig()
+        self.sources_config = sources_config or SourcesConfig()
+        self.state_db_path = (
+            Path(state_db_path)
+            if state_db_path is not None
+            else self.home / "state.db"
+        )
+        self.sources_db_path = (
+            Path(sources_db_path)
+            if sources_db_path is not None
+            else sources_database_path(self.home)
+        )
+        self.agent_context: Optional[dict[str, Any]] = None
+        self.platform: Optional[str] = None
+        self._scope_known = False
+        self._source_memory_obj: Optional[SourceMemory] = None
+        if self.sources_config.enabled:
+            self._source_memory_obj = SourceMemory(
+                SourceStore(self.sources_db_path), config=self.sources_config
+            )
         self._store: Optional[MemoryStore] = None
         self._index_broken = False
 
@@ -151,6 +197,61 @@ class FileMemoryProvider(MemoryProvider):
     ) -> None:
         if session_id:
             self.session_id = session_id
+        if platform:
+            self.platform = str(platform)
+        if agent_context is not None:
+            self.agent_context = (
+                dict(agent_context) if isinstance(agent_context, dict) else {}
+            )
+            self._scope_known = True
+            if not self.platform:
+                ctx_platform = self.agent_context.get("platform")
+                if ctx_platform:
+                    self.platform = str(ctx_platform)
+
+    # ── scope источника (память 3.0) ──────────────────────────────
+
+    def current_source_key(self) -> Optional[str]:
+        """Ключ текущего gateway-чата (``None`` вне gateway/для локального хода)."""
+        ctx = self.agent_context or {}
+        key = ctx.get("source_key")
+        if key:
+            return str(key)
+        chat_type = ctx.get("chat_type")
+        chat_id = ctx.get("chat_id")
+        platform = ctx.get("platform") or self.platform
+        if (
+            platform
+            and chat_type
+            and chat_id
+            and str(chat_type).lower() != "local"
+        ):
+            return make_source_key(platform, chat_type, chat_id)
+        return None
+
+    def _is_dm(self) -> bool:
+        """Текущий gateway-чат — личная переписка."""
+        ctx = self.agent_context or {}
+        chat_type = str(ctx.get("chat_type") or "").lower()
+        if chat_type in DM_CHAT_TYPES:
+            return True
+        key = self.current_source_key()
+        if not key:
+            return False
+        try:
+            _platform, key_type, _chat_id = parse_source_key(key)
+        except ValueError:
+            return False
+        return str(key_type).lower() in DM_CHAT_TYPES
+
+    def _allowed_sources(self) -> Optional[list[Optional[str]]]:
+        """Фильтр фактов по scope; ``None`` — старый вызов без контекста."""
+        if not self._scope_known:
+            return None
+        key = self.current_source_key()
+        if key:
+            return [None, "", key]
+        return [None, ""]
 
     def is_available(self) -> bool:
         return True
@@ -169,12 +270,35 @@ class FileMemoryProvider(MemoryProvider):
         )
 
     def prefetch_parts(self, query: str = "") -> list[dict[str, Any]]:
-        """Структурные части предзагрузки: индексный отбор или легаси-путь."""
+        """Структурные части предзагрузки: факты/дайджесты и блоки 3.0.
+
+        При ``memory.sessions.enabled`` добавляется блок прошлых сессий
+        (``Из прошлых сессий:``), при ``memory.sources.enabled`` — карточка
+        текущего источника (``Источник:``). Выключенные секции не меняют
+        прежний ответ 0.18.1.
+        """
+        parts = list(self._base_parts(query))
+        if self.sources_config.enabled:
+            card = self._source_card()
+            if card:
+                parts.append({"kind": "text", "key": None, "text": card})
+        if self.sessions_config.enabled and self.sessions_config.summaries:
+            block = self._recall_block(query)
+            if block:
+                parts.append({"kind": "text", "key": None, "text": block})
+        return parts
+
+    def _base_parts(self, query: str = "") -> list[dict[str, Any]]:
+        """Факты/дайджесты: индексный отбор или легаси-путь (с фильтром scope)."""
         store = self._index()
         if store is None:
             return self._legacy_parts(query)
         try:
-            candidates = store.candidates(query, limit=self._candidate_limit())
+            candidates = store.candidates(
+                query,
+                limit=self._candidate_limit(),
+                allowed_sources=self._allowed_sources(),
+            )
         except sqlite3.Error as exc:
             self._disable_index("поиск в индексе не удался", exc)
             return self._legacy_parts(query)
@@ -182,6 +306,89 @@ class FileMemoryProvider(MemoryProvider):
             candidates, now=utcnow(), digest_ttl_days=self.digest_ttl_days
         )
         return select_parts(records, query, self._retrieval_config())
+
+    def _source_card(self) -> str:
+        """Карточка текущего источника для впрыска (группы/каналы, ЛС по флагу)."""
+        key = self.current_source_key()
+        if not key:
+            return ""
+        if self._is_dm():
+            if not self.sources_config.inject_dm:
+                return ""
+        elif not self.sources_config.inject:
+            return ""
+        memory = self._source_memory_obj
+        if memory is None:
+            return ""
+        try:
+            card = memory.render_card(
+                key, max_chars=self.sources_config.prompt_budget_chars
+            )
+        except Exception as exc:  # noqa: BLE001 — карточка не роняет ход
+            log.warning("Карточка источника недоступна (%s)", type(exc).__name__)
+            return ""
+        return card if card and card.strip() else ""
+
+    def _recall_block(self, query: str) -> str:
+        """Блок прошлых сессий (``Из прошлых сессий:``) в бюджете recall."""
+        if not query or not str(query).strip():
+            return ""
+        if not self.state_db_path.exists():
+            return ""
+        key = self.current_source_key()
+        limit = int(self.sessions_config.recall_limit or 0)
+        if limit <= 0:
+            return ""
+        store = None
+        try:
+            from prokop.store.sessions import SessionStore
+
+            store = SessionStore(
+                self.state_db_path.parent, self.state_db_path.name
+            )
+            if key:
+                hits = recall(store, query, scope=key, limit=limit)
+                if self._is_dm():
+                    hits = self._merge_hits(
+                        hits,
+                        recall(store, query, scope=RECALL_LOCAL, limit=limit),
+                        limit=limit,
+                    )
+            else:
+                hits = recall(store, query, scope=RECALL_LOCAL, limit=limit)
+            if not hits:
+                return ""
+            return format_recall_block(
+                hits, max_chars=self.sessions_config.recall_budget_chars
+            )
+        except Exception as exc:  # noqa: BLE001 — recall не роняет ход
+            log.warning("Recall прошлых сессий недоступен (%s)", type(exc).__name__)
+            return ""
+        finally:
+            if store is not None:
+                with contextlib.suppress(Exception):
+                    store.close()
+
+    @staticmethod
+    def _merge_hits(
+        first: list[dict[str, Any]],
+        second: list[dict[str, Any]],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Слить хиты DM (текущий чат + локальные) без дублей по сессии."""
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for hit in [*first, *second]:
+            session_id = str(hit.get("session_id") or "")
+            if session_id and session_id in seen:
+                continue
+            if session_id:
+                seen.add(session_id)
+            merged.append(hit)
+            if len(merged) >= limit:
+                break
+        return merged
 
     async def sync_turn(
         self,
@@ -194,7 +401,7 @@ class FileMemoryProvider(MemoryProvider):
             self._append({"kind": "turn", "value": digest, "session": self.session_id})
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return [
+        schemas = [
             {
                 "type": "function",
                 "function": {
@@ -238,6 +445,59 @@ class FileMemoryProvider(MemoryProvider):
                 },
             },
         ]
+        if self.sources_config.enabled:
+            schemas.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "source_note",
+                            "description": (
+                                "Сохранить заметку о текущем чате-источнике "
+                                "(только в gateway-чате)."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "key": {
+                                        "type": "string",
+                                        "description": "Ключ заметки",
+                                    },
+                                    "value": {
+                                        "type": "string",
+                                        "description": "Значение заметки",
+                                    },
+                                },
+                                "required": ["key", "value"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "source_read",
+                            "description": (
+                                "Прочитать карточку, участников и заметки "
+                                "текущего чата-источника."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "query": {
+                                        "type": "string",
+                                        "description": "Фильтр по участникам/заметкам",
+                                    },
+                                    "limit": {
+                                        "type": "integer",
+                                        "description": "Сколько записей вернуть",
+                                    },
+                                },
+                            },
+                        },
+                    },
+                ]
+            )
+        return schemas
 
     async def handle_tool_call(self, name: str, args: dict[str, Any]) -> str:
         try:
@@ -260,15 +520,24 @@ class FileMemoryProvider(MemoryProvider):
                         {"error": f"значение длиннее {VALUE_MAX_LENGTH} символов"},
                         ensure_ascii=False,
                     )
-                self._append(
-                    {
-                        "kind": "fact",
-                        "key": key,
-                        "value": value,
-                        "session": self.session_id,
-                    }
+                payload: dict[str, Any] = {
+                    "kind": "fact",
+                    "key": key,
+                    "value": value,
+                    "session": self.session_id,
+                }
+                source_key = (
+                    self.current_source_key()
+                    if self.sources_config.enabled
+                    else None
                 )
-                return json.dumps({"ok": True, "key": key}, ensure_ascii=False)
+                if source_key:
+                    payload["source"] = source_key
+                self._append(payload)
+                answer: dict[str, Any] = {"ok": True, "key": key}
+                if source_key:
+                    answer["source"] = source_key
+                return json.dumps(answer, ensure_ascii=False)
 
             if name == "memory_search":
                 query = str(args.get("query") or "")
@@ -286,19 +555,131 @@ class FileMemoryProvider(MemoryProvider):
                 return json.dumps(
                     {"ok": self.forget(key), "key": key}, ensure_ascii=False
                 )
+
+            if name == "source_note":
+                return self._tool_source_note(args)
+
+            if name == "source_read":
+                return self._tool_source_read(args)
         except Exception as exc:  # noqa: BLE001 — ошибка инструмента не роняет ход
             log.warning("Инструмент памяти %s завершился ошибкой: %s", name, exc)
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
         return await super().handle_tool_call(name, args)
 
+    def _tool_source_note(self, args: dict[str, Any]) -> str:
+        """Инструмент ``source_note``: заметка о текущем gateway-чате."""
+        if not self.sources_config.enabled:
+            return json.dumps({"error": "память источников выключена"}, ensure_ascii=False)
+        source_key = self.current_source_key()
+        if not source_key:
+            return json.dumps(
+                {"error": "source_note доступен только в чате источника (gateway)"},
+                ensure_ascii=False,
+            )
+        key = one_line(args.get("key"))
+        if not key:
+            return json.dumps({"error": "не задан ключ"}, ensure_ascii=False)
+        if len(key) > KEY_MAX_LENGTH:
+            return json.dumps(
+                {"error": f"ключ длиннее {KEY_MAX_LENGTH} символов"},
+                ensure_ascii=False,
+            )
+        value = one_line(args.get("value"))
+        if not value:
+            return json.dumps({"error": "пустое значение"}, ensure_ascii=False)
+        if len(value) > NOTE_VALUE_MAX_LENGTH:
+            return json.dumps(
+                {"error": f"значение длиннее {NOTE_VALUE_MAX_LENGTH} символов"},
+                ensure_ascii=False,
+            )
+        value = redact_for_storage(value, max_chars=NOTE_VALUE_MAX_LENGTH)
+        memory = self._source_memory_obj
+        if memory is None:
+            return json.dumps(
+                {"error": "память источников не инициализирована"}, ensure_ascii=False
+            )
+        note = memory.set_note(source_key, key, value)
+        if note is None:
+            return json.dumps({"error": "пустое значение"}, ensure_ascii=False)
+        return json.dumps(
+            {"ok": True, "source_key": source_key, "key": key},
+            ensure_ascii=False,
+        )
+
+    def _tool_source_read(self, args: dict[str, Any]) -> str:
+        """Инструмент ``source_read``: карточка, участники и заметки чата."""
+        if not self.sources_config.enabled:
+            return json.dumps({"error": "память источников выключена"}, ensure_ascii=False)
+        source_key = self.current_source_key()
+        if not source_key:
+            return json.dumps(
+                {"error": "source_read доступен только в чате источника (gateway)"},
+                ensure_ascii=False,
+            )
+        memory = self._source_memory_obj
+        if memory is None:
+            return json.dumps(
+                {"error": "память источников не инициализирована"}, ensure_ascii=False
+            )
+        query = str(args.get("query") or "").strip().casefold()
+        limit = _positive_int(args.get("limit"), 0)
+        source = memory.get_source(source_key)
+        participants = memory.participants(source_key)
+        notes = memory.notes(source_key)
+        if query:
+            participants = [
+                row
+                for row in participants
+                if query
+                in " ".join(
+                    str(row.get(field) or "")
+                    for field in ("user_id", "name", "username")
+                ).casefold()
+            ]
+            notes = [
+                row
+                for row in notes
+                if query
+                in f"{row.get('key') or ''} {row.get('value') or ''}".casefold()
+            ]
+        if limit > 0:
+            participants = participants[:limit]
+            notes = notes[:limit]
+        card = memory.render_card(
+            source_key, max_chars=self.sources_config.prompt_budget_chars
+        )
+        return json.dumps(
+            {
+                "source_key": source_key,
+                "found": source is not None,
+                "source": source,
+                "card": card,
+                "participants": participants,
+                "notes": notes,
+                "participants_count": len(participants),
+                "notes_count": len(notes),
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+
     def backup_paths(self) -> list[str]:
         """Файл памяти и индекс: оба нужны для полного снимка профиля."""
-        return [str(self.path), str(self.index_path)]
+        paths = [str(self.path), str(self.index_path)]
+        if self.sources_config.enabled:
+            paths.append(str(self.sources_db_path))
+        return paths
 
     async def shutdown(self) -> None:
         """Закрыть соединение с индексом (файл — источник истины)."""
         self._close_store()
+        memory = self._source_memory_obj
+        if memory is not None:
+            close = getattr(getattr(memory, "store", None), "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
 
     # ── публичное (CLI, тесты) ────────────────────────────────────
 
@@ -311,18 +692,36 @@ class FileMemoryProvider(MemoryProvider):
         return [item.as_mapping() for item in resolved if item.kind == "fact"]
 
     def search(
-        self, query: str, *, limit: Optional[int] = None
+        self,
+        query: str,
+        *,
+        limit: Optional[int] = None,
+        allowed_sources: Any = _SCOPE_DEFAULT,
     ) -> list[dict[str, Any]]:
-        """Найти записи по запросу (по умолчанию — предел подгрузки)."""
+        """Найти записи по запросу (по умолчанию — предел подгрузки).
+
+        ``allowed_sources`` — фильтр scope для инструмента ``memory_search``;
+        без явного значения берётся scope текущего хода (старый вызов без
+        контекста фильтра не применяет).
+        """
         wanted = self.prefetch_limit if limit is None else max(int(limit), 0)
+        allowed = (
+            self._allowed_sources()
+            if allowed_sources is _SCOPE_DEFAULT
+            else allowed_sources
+        )
         store = self._index()
         if store is None:
-            return self._relevant(query, limit=wanted)
+            return self._relevant(query, limit=wanted, allowed_sources=allowed)
         try:
-            candidates = store.candidates(query, limit=self._candidate_limit(wanted))
+            candidates = store.candidates(
+                query,
+                limit=self._candidate_limit(wanted),
+                allowed_sources=allowed,
+            )
         except sqlite3.Error as exc:
             self._disable_index("поиск в индексе не удался", exc)
-            return self._relevant(query, limit=wanted)
+            return self._relevant(query, limit=wanted, allowed_sources=allowed)
         records = resolve(
             candidates, now=utcnow(), digest_ttl_days=self.digest_ttl_days
         )
@@ -343,12 +742,14 @@ class FileMemoryProvider(MemoryProvider):
         """Полное забывание через :func:`prokop.memory.resolver.forget`.
 
         Пути передаются фактические: провайдер может работать с нестандартным
-        именем файла памяти или расположением индекса.
+        именем файла памяти или расположением индекса. При включённых секциях
+        3.0 дополнительно чистятся саммари/заметки, содержащие забытый ключ.
         """
         report = forget_memory(
             self.home,
             key,
             all=all,
+            sessions_db=self.state_db_path,
             jsonl=self.path,
             index_db=self.index_path,
         )
@@ -356,7 +757,129 @@ class FileMemoryProvider(MemoryProvider):
         # ставим watermark по факту — следующий доступ не будет пересобирать.
         self._close_store()
         self._sync_watermark()
+        if not all and key:
+            if self.sessions_config.enabled:
+                self._forget_summaries_for_key(key)
+            if self.sources_config.enabled:
+                self._forget_source_notes_for_key(key)
         return report
+
+    def _forget_summaries_for_key(self, key: str) -> int:
+        """Удалить саммари, в тексте которых встречается забытый ключ."""
+        if not self.state_db_path.exists():
+            return 0
+        needle = normalize_key(key)
+        if not needle:
+            return 0
+        store = None
+        removed = 0
+        try:
+            from prokop.store.sessions import SessionStore
+
+            store = SessionStore(
+                self.state_db_path.parent, self.state_db_path.name
+            )
+            rows = store.connection().execute(
+                "SELECT session_id, summary FROM session_summaries"
+            ).fetchall()
+            for row in rows:
+                text = str(row["summary"] or "").casefold()
+                if needle in text:
+                    if store.delete_summary(str(row["session_id"])):
+                        removed += 1
+        except Exception as exc:  # noqa: BLE001 — чистка саммари не роняет forget
+            log.warning("Саммари по ключу не очищены (%s)", type(exc).__name__)
+        finally:
+            if store is not None:
+                with contextlib.suppress(Exception):
+                    store.close()
+        return removed
+
+    def _forget_source_notes_for_key(self, key: str) -> int:
+        """Удалить заметки источников с забытым ключом (без создания БД)."""
+        memory = self._source_memory_obj
+        if memory is None:
+            return 0
+        needle = normalize_key(key)
+        removed = 0
+        try:
+            for source in memory.list_sources():
+                source_key = str(source.get("source_key") or "")
+                if not source_key:
+                    continue
+                for note in memory.notes(source_key):
+                    if normalize_key(note.get("key")) == needle:
+                        if memory.store.delete_note(source_key, str(note.get("key"))):
+                            removed += 1
+        except Exception as exc:  # noqa: BLE001 — чистка заметок не роняет forget
+            log.warning("Заметки источников не очищены (%s)", type(exc).__name__)
+        return removed
+
+    def forget_source(self, source_key: str) -> dict[str, int]:
+        """Забыть один источник: scoped-факты, журнал, метаданные и саммари.
+
+        Чистит JSONL/индекс памяти (записи с ``source == source_key``) и
+        ``state.db`` (сообщения/``message_meta``/саммари этого чата). Без
+        файлов возвращает нули и не создаёт базы. ``sources.db`` чистит
+        вызывающий (CLI/обвязка) через :class:`SourceStore`.
+        """
+        key = str(source_key)
+        removed = {
+            "jsonl": 0,
+            "index": 0,
+            "messages": 0,
+            "meta": 0,
+            "summaries": 0,
+        }
+        if self.path.exists():
+            records = self._read()
+            kept = [
+                record
+                for record in records
+                if str(record.get("source") or "") != key
+            ]
+            dropped = len(records) - len(kept)
+            if dropped:
+                self._rewrite(kept)
+                removed["jsonl"] = dropped
+                self._close_store()
+                if self.index_path.exists():
+                    try:
+                        with MemoryStore(self.index_path) as store:
+                            before = store.counts()["records"]
+                            store.delete_all()
+                            if self.path.exists():
+                                store.migrate_jsonl(self.path)
+                            store.rebuild_superseded()
+                            removed["index"] = max(
+                                before - store.counts()["records"], 0
+                            )
+                            store.set_meta(
+                                JSONL_WATERMARK_KEY, self._file_stats() or ""
+                            )
+                    except sqlite3.Error as exc:
+                        log.warning("Индекс памяти не пересобран: %s", exc)
+        if self.state_db_path.exists():
+            store = None
+            try:
+                from prokop.store.sessions import SessionStore
+
+                store = SessionStore(
+                    self.state_db_path.parent, self.state_db_path.name
+                )
+                counts = store.delete_journal_source(key)
+                removed["messages"] = int(counts.get("messages") or 0)
+                removed["meta"] = int(counts.get("meta") or 0)
+                removed["summaries"] = int(counts.get("summaries") or 0)
+            except ValueError:
+                log.warning("Источник %s: некорректный ключ", key)
+            except Exception as exc:  # noqa: BLE001 — чистка журнала не роняет forget
+                log.warning("Журнал источника не очищен (%s)", type(exc).__name__)
+            finally:
+                if store is not None:
+                    with contextlib.suppress(Exception):
+                        store.close()
+        return removed
 
     # ── индекс ────────────────────────────────────────────────────
 
@@ -493,7 +1016,11 @@ class FileMemoryProvider(MemoryProvider):
     def _legacy_parts(self, query: str = "") -> list[dict[str, Any]]:
         """Прежний путь: подбор по токенам прямо по JSONL."""
         parts: list[dict[str, Any]] = []
-        for record in self._relevant(query, limit=self.prefetch_limit):
+        for record in self._relevant(
+            query,
+            limit=self.prefetch_limit,
+            allowed_sources=self._allowed_sources(),
+        ):
             if record.get("kind") == "fact":
                 parts.append(
                     {
@@ -662,8 +1189,21 @@ class FileMemoryProvider(MemoryProvider):
                 latest[key] = index
         return latest
 
-    def _relevant(self, query: str, *, limit: int) -> list[dict[str, Any]]:
+    def _relevant(
+        self,
+        query: str,
+        *,
+        limit: int,
+        allowed_sources: Optional[list[Optional[str]]] = None,
+    ) -> list[dict[str, Any]]:
         records = self._read()
+        allowed = normalize_allowed_sources(allowed_sources)
+        if allowed is not None:
+            records = [
+                record
+                for record in records
+                if source_allowed(record.get("source"), allowed)
+            ]
         if not records or limit <= 0:
             return []
 

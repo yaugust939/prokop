@@ -27,7 +27,12 @@ from prokop.memory.file_provider import (
 )
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
-from prokop.paths import resolve_memory_index_path
+from prokop.memory.settings import SessionsConfig, SourcesConfig
+from prokop.paths import (
+    database_path,
+    resolve_memory_index_path,
+    sources_database_path,
+)
 
 log = get_logger("memory.factory")
 
@@ -43,7 +48,7 @@ BUILTIN_ALIASES = (BUILTIN, "none", "off")
 #: Маркер одноразового уведомления о включении файловой памяти.
 NOTICE_FILENAME = ".enabled-notice"
 
-ProviderFactory = Callable[[Path, Mapping[str, Any]], MemoryProvider]
+ProviderFactory = Callable[..., MemoryProvider]
 
 
 def _positive_int(value: Any, default: int) -> int:
@@ -69,8 +74,26 @@ def _score(value: Any, default: float) -> float:
     return min(max(float(value), 0.0), 1.0)
 
 
-def _build_file(home: Path, options: Mapping[str, Any]) -> MemoryProvider:
+def _sections(
+    config: Optional[Config],
+) -> tuple[SessionsConfig, SourcesConfig]:
+    """Секции ``memory.sessions``/``memory.sources`` (по умолчанию выключены)."""
+    memory = getattr(config, "memory", None) if config is not None else None
+    sessions = getattr(memory, "sessions", None)
+    sources = getattr(memory, "sources", None)
+    return (
+        sessions if isinstance(sessions, SessionsConfig) else SessionsConfig(),
+        sources if isinstance(sources, SourcesConfig) else SourcesConfig(),
+    )
+
+
+def _build_file(
+    home: Path,
+    options: Mapping[str, Any],
+    config: Optional[Config] = None,
+) -> MemoryProvider:
     index_path = options.get("index_path")
+    sessions_cfg, sources_cfg = _sections(config)
     return FileMemoryProvider(
         home,
         filename=str(options.get("filename") or MEMORY_FILENAME),
@@ -81,6 +104,10 @@ def _build_file(home: Path, options: Mapping[str, Any]) -> MemoryProvider:
         budget_chars=_positive_int(options.get("budget_chars"), DEFAULT_BUDGET_CHARS),
         digest_ttl_days=_positive_int(options.get("digest_ttl_days"), 0),
         min_score=_score(options.get("min_score"), DEFAULT_MIN_SCORE),
+        sessions_config=sessions_cfg,
+        sources_config=sources_cfg,
+        state_db_path=database_path(home),
+        sources_db_path=sources_database_path(home),
     )
 
 
@@ -141,7 +168,10 @@ def _make_provider(name: str, config: Config, home: Path) -> Optional[MemoryProv
         return None
 
     try:
-        return factory(Path(home), config.memory.options or {})
+        options = config.memory.options or {}
+        if factory is _build_file:
+            return _build_file(Path(home), options, config)
+        return factory(Path(home), options)
     except Exception as exc:  # noqa: BLE001 — сбой провайдера не роняет агента
         log.warning("Провайдер памяти %r не инициализирован: %s", name, exc)
         return None
