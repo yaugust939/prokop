@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.19.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.20.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 4117 юнит-тестами (3 skipped, собрано 4120) и проверкой установки в контейнере.
+(`openspec/`), покрыто 4164 юнит-тестами (3 skipped, собрано 4167) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -280,6 +280,22 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   5/15/45/90 с с инъекцией `sleep_fn`); CLI `gateway status` показывает
   `allowed_chats`, эффективный `require_mention` и `toolsets.enabled`; шаблон
   навыка `docs/skills/max-community/SKILL.md`.
+  В 0.20.0 (**MAX входящие фото и зрение**, `prokop-max-media-vision`):
+  `MaxAdapter._content` предпочитает `payload.url` из Update (fallback —
+  `token`); `fetch_attachment` — только `http(s)://`, хосты MAX/CDN
+  (`MAX_TOKEN_HOSTS` + поддомены), `Authorization` только на них, literal
+  IP/чужой хост/не-URL отклоняются до запроса, лимит 20 MiB по
+  `content-length` и потоково, `filename`/`content_type`, сбой → `None` +
+  warning без токена/URL; `gateway/vision.py`: `VisionDescriber`,
+  `OpenAIVisionDescriber` (OpenAI-совместимый `/chat/completions`,
+  `image_url` data URL, ключ только из `api_key_env`) и `MediaIngest`
+  (`PHOTO` → fetch → describe → `[Изображение: описание]` с сохранением
+  подписи; заглушки без зрения/при сбое); `GatewayRuntime(media_ingest=...)`
+  вызывает ingest для `PHOTO` до хода (`media_ingest=None` — поведение
+  0.19.0); конфиг `auxiliary.vision` (`provider`/`model`/`base_url`/`timeout`/
+  `api_key_env`, дефолты `base_url`: `gigachat` → `http://127.0.0.1:8787/v1`,
+  `openai-compatible`, `openrouter`; строгий разбор `auxiliary`), проводка
+  `_build_gateway_runtime`/`gateway_run`.
 
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
@@ -318,7 +334,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 4117 юнит-тестов passed (3 skipped, собрано 4120; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 4164 юнит-теста passed (3 skipped, собрано 4167; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -425,6 +441,16 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   хранится; секреты/ПДн маскируются, логи без текста сообщений и токенов.
   Включение в профилях `default`/`max-test` — после релиза (в коде дефолт
   opt-in).
+- MAX входящие фото и зрение (0.20.0): во зрение идут только `PHOTO` —
+  документы/видео/аудио MAX не обрабатываются, голос MAX по-прежнему
+  `unsupported`; одно изображение на сообщение (лишние вложения не
+  отправляются); файлы > 20 MiB не скачиваются; временный URL MAX может
+  истечь до скачивания (тогда заглушка, ход не падает); vision — отдельный
+  вызов модели (токены/биллинг на стороне провайдера); без `auxiliary.vision`
+  бот получает заглушку и не падает (в том числе фото без подписи в ЛС);
+  провайдер `gigachat` требует поднятый OpenAI-совместимый прокси
+  (`gigachat-proxy`) с поддержкой `image_url` data URL (`/v1/files` →
+  `attachments`); сбои только warning без токена, query URL и содержимого.
 
 ## 8. Роадмап
 
@@ -593,6 +619,21 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   семантического поиска, web-UI/TUI-экранов, межпрофильного обмена, отдельных
   сессий субагентов, медиа/голоса; `graph`-ходы журнал не пишут. 4117 passed,
   3 skipped.
+- **0.20** — MAX входящие фото и зрение (`prokop-max-media-vision`):
+  `_content` предпочитает `payload.url` (fallback `token`), `fetch_attachment`
+  (хосты MAX/CDN, `Authorization` только на них, literal IP/чужой хост/не-URL
+  до запроса, лимит 20 MiB по `content-length` и потоково, `filename`/
+  `content_type`, сбой → `None` + warning без секретов); `gateway/vision.py`
+  (`VisionDescriber`, `OpenAIVisionDescriber` — OpenAI-совместимый
+  `image_url` data URL, `MediaIngest`: `PHOTO` → fetch → describe →
+  `[Изображение: описание]` с подписью, заглушки без зрения/при сбое);
+  `GatewayRuntime(media_ingest=...)` для `PHOTO` до хода (`None` — поведение
+  0.19.0); конфиг `auxiliary.vision` (`provider`/`model`/`base_url`/`timeout`/
+  `api_key_env`, дефолты `base_url` по провайдеру, строгий разбор
+  `auxiliary`); проводка `_build_gateway_runtime`/`gateway_run`. Ограничения:
+  только `PHOTO`, одно изображение на сообщение, > 20 MiB не скачиваются,
+  временный URL может истечь, vision — отдельный вызов модели, `gigachat`
+  требует прокси с `image_url`. 4164 passed, 3 skipped.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

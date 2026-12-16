@@ -7,6 +7,78 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-17
+
+### Добавлено
+
+- **MAX: входящие фото (`prokop-max-media-vision`).** `MaxAdapter._content`
+  для вложений предпочитает `payload.url` из Update MAX (временная прямая
+  ссылка), `payload.token` остаётся fallback (если в payload только токен —
+  поведение прежнее). `MaxAdapter.fetch_attachment` реализован: принимает
+  только `http(s)://`-URL, отклоняет до запроса literal IP, чужие хосты и
+  не-URL (голый токен → `None` + warning); допустимые хосты — MAX/CDN
+  (`platform-api2.max.ru`, `platform-api.max.ru`, `max.ru`, `oneme.ru`,
+  `okcdn.ru` и поддомены, `MAX_TOKEN_HOSTS`); `Authorization` уходит только
+  на эти хосты. Лимит `MAX_ATTACHMENT_BYTES = 20 MiB` проверяется по
+  `content-length` до чтения и потоково по накопленным чанкам; имя файла —
+  из пути URL или `attachment.<ext>` по `content-type`
+  (`image/jpeg`→`jpg`, `image/png`→`png`, иначе `bin`); HTTP ≠ 200, сеть,
+  таймаут, превышение лимита → `None` + warning без токена, query URL и
+  содержимого (`CancelledError` пробрасывается).
+- **Зрение в gateway (`gateway/vision.py`).** `VisionDescriber` (контракт
+  `describe(data, content_type, *, hint)`), `OpenAIVisionDescriber` —
+  OpenAI-совместимый `POST {base_url}/chat/completions` с `image_url` data URL
+  (`data:<mime>;base64,...`), `Authorization: Bearer <api_key>` только при
+  заданном ключе, `max_tokens=400`, `temperature=0.2`, таймаут по умолчанию
+  90 с, `aclose()` для собственного клиента; ошибки сети/HTTP/JSON/таймаута →
+  `None` + warning без ключа, base64 и содержимого. `MediaIngest`: для
+  сообщения `PHOTO` с вложениями скачивает первое вложение через
+  `adapter.fetch_attachment`, при настроенном описателе получает описание
+  (`asyncio.wait_for`, таймаут 30 с) и дописывает к подписи блок
+  `[Изображение: <описание>]` (подпись сохраняется); без зрения — заглушка
+  `[Пользователь прислал изображение; просмотр изображений не настроен]`,
+  при сбое/таймауте/пустом описании —
+  `[Пользователь прислал изображение; описание получить не удалось]`; тип
+  события остаётся `PHOTO`, текст всегда непустой; не-PHOTO и фото без
+  вложений не меняются.
+- **Рантайм и проводка.** `GatewayRuntime(..., media_ingest=None)` — новый
+  опциональный kwarg последним; в `_process` для `PHOTO` с вложениями после
+  `voice_ingest` и до `_ensure_chat_info`/привязки хода вызывается
+  `media_ingest.ingest` (сбой не роняет ход, пустой текст → запасной
+  `[Пользователь прислал изображение]`); `media_ingest=None` — поведение
+  0.19.0. Конфиг `auxiliary.vision`: `provider`/`model`/`base_url`/`timeout`/
+  `api_key_env`; `AuxiliaryModelConfig.api_key_env` (имя переменной
+  окружения, не значение) и строгий разбор секции `auxiliary`
+  (`_parse_auxiliary`: не-словарь, неизвестный ключ слота, нестроковый пустой
+  `api_key_env`, нечисловой/неположительный `timeout` → `ConfigError`).
+  `_build_gateway_runtime`: `_build_vision_describer` (дефолтные `base_url`:
+  `gigachat` → `http://127.0.0.1:8787/v1`, `openai-compatible` →
+  `https://api.openai.com/v1`, `openrouter` → `https://openrouter.ai/api/v1`;
+  при отсутствии `model` — `None`), `media_ingest=MediaIngest(describer)`;
+  `gateway_run` в `finally` закрывает describer (`aclose`, best-effort).
+- **Тесты.** `test_gateway_vision.py` (`OpenAIVisionDescriber` на
+  `MockTransport`, `MediaIngest`, интеграция `MaxAdapter` + `GatewayRuntime`
+  для фото в ЛС и группе, проводка `_build_gateway_runtime`, строгий разбор
+  конфига) и дополнения `test_max_adapter.py` (приоритет URL, `fetch_attachment`:
+  хосты/CDN, `Authorization`, лимит 20 MiB по `content-length` и потоково,
+  HTTP 403/сеть/исключение → `None`, токен и query не в логах). Полный
+  прогон — **4164 passed, 3 skipped, 0 failed** (собрано 4167; +47 к 0.19.0).
+  OpenSpec: 35/0 valid.
+
+### Ограничения (0.20.0)
+
+- Только `PHOTO`: документы/видео/аудио MAX в зрение не идут; голос MAX
+  по-прежнему `unsupported`.
+- Одно изображение на сообщение для vision-провайдера: в описание уходит
+  первое вложение, лишние не отправляются.
+- Файлы больше 20 MiB не скачиваются (заглушка «описание получить не удалось»).
+- Временный URL MAX может истечь до скачивания → заглушка, ход не падает.
+- Зрение — отдельный вызов модели: токены/биллинг на стороне vision-провайдера.
+- Без `auxiliary.vision` бот получает заглушку и не падает (в том числе фото
+  без подписи в ЛС).
+- Провайдер `gigachat` требует поднятый OpenAI-совместимый прокси с
+  поддержкой `image_url` (data URL → `POST /v1/files` → `attachments`).
+
 ## [0.19.0] - 2026-12-17
 
 ### Добавлено

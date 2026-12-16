@@ -167,6 +167,23 @@
 > Вне 0.19.0: LLM-саммаризация/embeddings/rerank, web-UI/TUI-экраны,
 > межпрофильный обмен, отдельные сессии субагентов, медиа/голос; `graph`-ходы
 > журнал не пишут. **4117 passed, 3 skipped** (собрано 4120).
+>
+> **Примечание (2026-12-17, релиз 0.20.0):** **MAX входящие фото и зрение**
+> сделаны (`prokop-max-media-vision`): `_content` предпочитает `payload.url`
+> из Update (fallback `token`), `fetch_attachment` качает вложение только с
+> хостов MAX/CDN (`Authorization` только на них, literal IP/чужой хост/не-URL
+> до запроса, лимит 20 MiB по `content-length` и потоково, сбой → `None` +
+> warning без секретов); `gateway/vision.py` (`OpenAIVisionDescriber` —
+> OpenAI-совместимый `image_url` data URL, `MediaIngest`: `PHOTO` → fetch →
+> describe → `[Изображение: описание]` с подписью, заглушки без зрения/при
+> сбое); `GatewayRuntime(media_ingest=...)` до хода для `PHOTO`
+> (`media_ingest=None` — поведение 0.19.0); конфиг `auxiliary.vision`
+> (`provider`/`model`/`base_url`/`timeout`/`api_key_env`, строгий разбор
+> `auxiliary`); проводка `_build_gateway_runtime`/`gateway_run`. Вне 0.20.0:
+> только `PHOTO`, одно изображение на сообщение, > 20 MiB не скачиваются,
+> временный URL может истечь, vision — отдельный вызов модели, `gigachat`
+> требует прокси с поддержкой `image_url`. **4164 passed, 3 skipped**
+> (собрано 4167).
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

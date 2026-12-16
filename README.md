@@ -10,6 +10,8 @@
 терминальные бэкенды, гейтвей). Реализовано по поведенческой спецификации
 (OpenSpec) — интерфейс и контракты зафиксированы в [`openspec/`](openspec).
 
+**Версия:** 0.20.0 — MAX: входящие фото и зрение (`auxiliary.vision`).
+
 > **Паспорт проекта, ветки, дорожная карта и правила работы:** [`ПРОЕКТ.md`](ПРОЕКТ.md).
 > Две дорожки параллельно: движок (`docs/ROADMAP.md`, вехи M1–M4) и проверка
 > мультиагентной концепции (`experiments/`). Решения — `docs/adr/`.
@@ -55,7 +57,9 @@
   чаты и каналы (`allowed_chats`, per-platform `require_mention`, встроенные
   команды `/start`/`/help`/`/id`, ответ в `chat_id` с `reply_to`), тулсет
   `chat` с инструментом `send_file` и шаблон навыка `max-community`; в 0.18.1 —
-  `format: "markdown"` в `send_text` (нативная разметка MAX);
+  `format: "markdown"` в `send_text` (нативная разметка MAX); в 0.20.0 —
+  входящие фото MAX (`fetch_attachment`, `MediaIngest`) и зрение через
+  OpenAI-совместимый `auxiliary.vision`; без него — честная заглушка;
 - `tasks` — Task Engine (0.15.0, **opt-in**): очередь задач профиля
   (`<профиль>/tasks/`), 9 статусов и жёсткая таблица переходов, зависимости
   `needs` (DAG), один ход на задачу (`executor: turn`), lease/recover, CLI
@@ -690,6 +694,37 @@ prokop gateway status --json
   `~/.prokop/<профиль>/skills/max-community/SKILL.md` — `prokop skills list`
   покажет `max-community`.
 
+### MAX: входящие фото и зрение (0.20.0)
+
+- **Фото в чате.** Вложение `image` MAX приходит с временным `payload.url`
+  (fallback — `token`); `MaxAdapter.fetch_attachment` скачивает его только с
+  хостов MAX/CDN (`platform-api2.max.ru`, `platform-api.max.ru`, `max.ru`,
+  `oneme.ru`, `okcdn.ru` и поддомены), `Authorization` уходит только на них,
+  лимит — 20 MiB. Для сообщения `PHOTO` рантайм до хода вызывает `MediaIngest`:
+  скачивание → описание через `auxiliary.vision` (OpenAI-совместимый
+  `image_url` data URL) → текст хода дополняется блоком
+  `[Изображение: <описание>]` с сохранением подписи.
+- **Конфиг `auxiliary.vision`.** Провайдер `gigachat` (через поднятый на
+  `127.0.0.1:8787` прокси `gigachat-proxy`), `openai-compatible` или
+  `openrouter`; `api_key_env` — только имя переменной окружения:
+  ```yaml
+  auxiliary:
+    vision:
+      provider: gigachat
+      model: GigaChat-2-Max
+      base_url: http://127.0.0.1:8787/v1
+      timeout: 90
+      # api_key_env: GIGACHAT_PROXY_KEY
+  ```
+- **Заглушки и границы.** Без `auxiliary.vision` фото не скачивается, но ход
+  не падает: `[Пользователь прислал изображение; просмотр изображений не
+  настроен]`; при сбое скачивания/описания —
+  `[Пользователь прислал изображение; описание получить не удалось]`. Во
+  зрение идут только `PHOTO` (документы/видео/аудио MAX — нет, голос MAX —
+  `unsupported`), одно изображение на сообщение, файлы > 20 MiB не
+  скачиваются; временный URL MAX может истечь; vision — отдельный вызов
+  модели (токены/биллинг). Подробнее — `docs/GUIDE.md`.
+
 ## Политики безопасности
 
 Правила задаются в профиле, решения принимаются в одной точке, каждое решение
@@ -802,7 +837,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **4117 passed**, 3 skipped (собрано 4120; на Linux/macOS — 2 skipped).
+На момент публикации — **4164 passed**, 3 skipped (собрано 4167; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

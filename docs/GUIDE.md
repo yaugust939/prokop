@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.19.0
+python -c "import prokop; print(prokop.__version__)"   # 0.20.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -1008,8 +1008,71 @@ prokop skills list --json      # в списке появится max-community
 тулсеты (включая `chat`) и курсоры — без сети и без ключа модели; `/id` в
 нужном чате даёт точные `chat_id`/`user_id`; журнал процесса (`journalctl`
 или вывод `gateway run`) содержит `bot_added`/`bot_removed` и ошибки
-доставки; `prokop doctor` проверяет конфигурацию без сети. Входящие медиа
-MAX не скачиваются (`fetch_attachment` → `None`).
+доставки; `prokop doctor` проверяет конфигурацию без сети. В 0.20.0 входящие
+фото MAX скачиваются и описываются через `auxiliary.vision` (см. ниже);
+документы/видео/аудио MAX во зрение не идут, голос MAX — `unsupported`.
+
+#### MAX: входящие фото и зрение (0.20.0)
+
+**Что происходит с фото.** MAX присылает входящее изображение вложением
+`{"type": "image", "payload": {"photo_id", "token", "url"}}`, где `url` —
+временная прямая ссылка из Update. Адаптер берёт `url` (fallback — `token`)
+и скачивает вложение через `fetch_attachment`: только `http(s)://`, только
+хосты MAX/CDN (`platform-api2.max.ru`, `platform-api.max.ru`, `max.ru`,
+`oneme.ru`, `okcdn.ru` и поддомены), `Authorization` уходит только на них,
+literal IP и чужий хост отклоняются до запроса, лимит — 20 MiB (по
+`content-length` и потоково). Для сообщения `PHOTO` с вложениями рантайм до
+хода вызывает `MediaIngest`: скачивает первое вложение → отправляет его
+vision-провайдеру (OpenAI-совместимый `POST {base_url}/chat/completions` с
+`image_url` data URL) → дописывает к тексту хода блок
+`[Изображение: <описание>]`, сохраняя подпись пользователя. Дальше обычный
+ход модели получает непустой текст. Тип события остаётся `PHOTO`.
+
+**Конфиг `auxiliary.vision`.**
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+auxiliary:
+  vision:
+    provider: gigachat              # gigachat | openai-compatible | openrouter
+    model: GigaChat-2-Max
+    base_url: http://127.0.0.1:8787/v1   # можно не задавать: дефолт по provider
+    timeout: 90                     # секунд, по умолчанию 90
+    # api_key_env: GIGACHAT_PROXY_KEY # опционально: имя переменной окружения с ключом
+```
+
+Дефолтные `base_url` по `provider`: `gigachat` →
+`http://127.0.0.1:8787/v1`, `openai-compatible` →
+`https://api.openai.com/v1`, `openrouter` → `https://openrouter.ai/api/v1`.
+`api_key_env` — только имя переменной окружения (значение ключа в файле не
+хранится); если ключ задан, уходит `Authorization: Bearer <ключ>`. Разбор
+секции `auxiliary` строгий: неизвестный ключ слота, не-словарь, пустой
+`api_key_env`, нечисловой/неположительный `timeout` → `ConfigError`.
+
+**`gigachat-proxy`.** Провайдер `gigachat` не обращается к GigaChat напрямую:
+нужен поднятый OpenAI-совместимый прокси (`SERV_AGENTS/gigachat-proxy`,
+`proxy.py`), который принимает `image_url` data URL и загружает изображение
+в GigaChat (`POST /v1/files` → `attachments` в сообщении; одно изображение
+на сообщение, jpeg/png/tiff/bmp ≤ 15 МБ). Прокси подгружает сертификаты НУЦ
+Минцифры из `certs/*.crt` рядом с собой (или `GIGACHAT_CA_BUNDLE`), слушает
+`127.0.0.1:8787` (`GIGACHAT_PROXY_HOST`/`GIGACHAT_PROXY_PORT`) и требует ключ
+авторизации GigaChat в `GIGACHAT_API_PERS` (опционально `GIGACHAT_SCOPE`).
+Проверка токена и `/v1/models` без запуска сервера: `python proxy.py --check`.
+Запуск — `python proxy.py` или systemd-юнит
+`deploy/systemd/gigachat-proxy.service`.
+
+**Заглушки и ограничения.** Без настроенного `auxiliary.vision` (нет
+`model`) фото не скачивается, а текст хода получает заглушку
+`[Пользователь прислал изображение; просмотр изображений не настроен]` — бот
+не падает и может честно ответить (в том числе фото без подписи в ЛС). Если
+зрение настроено, но скачать вложение или получить описание не удалось
+(сеть, HTTP ≠ 200, таймаут, лимит, истёкший временный URL, старый прокси) —
+`[Пользователь прислал изображение; описание получить не удалось]`. Во
+зрение идут только `PHOTO`: документы, видео и аудио MAX не обрабатываются
+(голос MAX по-прежнему `unsupported`); уходит только первое вложение (одно
+изображение на сообщение); файлы > 20 MiB не скачиваются. Зрение — отдельный
+вызов модели: токены и биллинг на стороне vision-провайдера. Сбои пишутся в
+лог warning без токена бота, query URL и содержимого изображения.
 
 ### Голос (STT/TTS, opt-in)
 
@@ -1869,7 +1932,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 4117 passed, 3 skipped
+python -m pytest tests -q        # 4164 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

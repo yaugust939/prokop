@@ -51,10 +51,18 @@
   `## ADDED Requirements` (зрение/медиа в гейтвее; входящие вложения MAX и
   `fetch_attachment`). Проверка: `openspec validate --all --strict`.
 
-- [ ] T4. **Релиз 0.20.0 и доки (M, после мержа 0.19.0).**
-  `src/prokop/__init__.py` и `src/pyproject.toml` → `0.20.0`; раздел
-  `CHANGELOG.md`; абзацы про фото/зрение и `auxiliary.vision` в
-  `docs/GUIDE.md`, `README.md`; запись в `docs/EVOLUTION.md`; актуальные
-  счётчики тестов; `gigachat-proxy` в `SERV_AGENTS` (приём `image_url`
-  data URL → `/v1/files` → `attachments`); деплой на LXC и лайв-проверка
-  фото в MAX; архивирование change и тег.
+- [x] T4. **Версия и доки 0.20.0 (M, после мержа 0.19.0).**
+  Ребейз `feat/media-vision` на `gitverse/main` 0.19.0 (конфликты
+  `config.py`, `gateway/runtime.py`, `cli/commands.py`, `gateway/max.py`
+  разрешены с сохранением обеих сторон); `src/prokop/__init__.py` и
+  `src/pyproject.toml` → `0.20.0`; раздел `CHANGELOG.md` (`[0.20.0]`);
+  подраздел «MAX: входящие фото и зрение (0.20.0)» и `auxiliary.vision` в
+  `docs/GUIDE.md`, `README.md`; `docs/PRODUCT_SPEC.md` (версия, 3.2,
+  ограничения, роадмап 0.20), `docs/EVOLUTION.md` (строка 20 и абзац),
+  `docs/ROADMAP.md`, `docs/PARITY.md`, `docs/FAQ.md`, `BACKLOG.md`;
+  актуальные счётчики — **4164 passed, 3 skipped** (собрано 4167).
+  Проверка: `python -m pytest tests -q`, `python -m compileall -q prokop`,
+  `python -m prokop.cli.main --version`, `openspec validate --all --strict`.
+- [ ] T5. **Интегратор (M).** `gigachat-proxy` в `SERV_AGENTS` (приём
+  `image_url` data URL → `/v1/files` → `attachments`); деплой на LXC и
+  лайв-проверка фото в MAX; мерж, архивирование change и тег `v0.20.0`.
