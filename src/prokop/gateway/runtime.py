@@ -60,8 +60,14 @@ from prokop.gateway.addressing import AddressingPolicy, is_addressed
 from prokop.gateway.auth import SenderGate
 from prokop.gateway.chat_scope import bind_chat_delivery, reset_chat_delivery
 from prokop.gateway.engine import Gateway, HandleResult
-from prokop.gateway.events import InboundEvent, MessageType
+from prokop.gateway.events import InboundEvent, MessageType, SystemEvent
 from prokop.gateway.guard import SessionGuard, TurnMode
+from prokop.gateway.origin import (
+    bind_turn_origin,
+    origin_from_event,
+    origin_from_session_key,
+    reset_turn_origin,
+)
 from prokop.gateway.state import GatewayState
 from prokop.lockfile import FileLock, LockError
 from prokop.logging_setup import get_logger
@@ -83,6 +89,9 @@ MAX_SEND_ATTEMPTS = 3
 
 #: Ответ в чат, если входящее голосовое не удалось распознать.
 VOICE_FAILURE_TEXT = "Не удалось распознать голосовое сообщение."
+
+#: Таймаут запроса ``chat_info`` при памяти источников, секунд.
+CHAT_INFO_TIMEOUT_SECONDS = 5.0
 
 
 class GatewayConnectionError(RuntimeError):
@@ -150,6 +159,8 @@ class GatewayRuntime:
         lifecycle_hooks: Optional[Any] = None,
         hooks: Optional[Any] = None,
         trace_retention: Optional[Callable[[], Any]] = None,
+        source_memory: Optional[Any] = None,
+        summary_updater: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.adapters: list[PollingAdapter] = self._polling_adapters(adapters)
         self.run_turn = run_turn
@@ -187,6 +198,15 @@ class GatewayRuntime:
         #: Ретеншн трасс (opt-in): синхронный/асинхронный вызов на старте и раз в сутки.
         self.trace_retention = trace_retention
         self._trace_retention_at: Optional[float] = None
+        #: Память источников (``SourceMemory``); ``None`` — поведение 0.18.1.
+        self.source_memory = source_memory
+        #: Обновление саммари сессии на дренаже (``summary_updater(session_id)``).
+        self.summary_updater = summary_updater
+        #: Сессии, по которым шли ходы (для обновления саммари на дренаже).
+        self._seen_sessions: list[str] = []
+        self._seen_session_set: set[str] = set()
+        #: Источники, по которым chat_info уже запрашивается (один вызов).
+        self._chat_info_inflight: set[str] = set()
         self.gateway = Gateway(
             self._tracked_turn,
             authorizer=authorizer,
@@ -404,6 +424,7 @@ class GatewayRuntime:
 
     def _accept(self, adapter: PollingAdapter, update: Any) -> None:
         """Нормализовать обновление и, если оно адресовано, поставить в работу."""
+        self._observe_update(adapter, update)
         try:
             event = adapter.normalize(update)
         except asyncio.CancelledError:
@@ -419,6 +440,8 @@ class GatewayRuntime:
         if event.event_id is not None and not self.state.remember_event(event.event_id):
             self.state.bump("duplicates")
             return
+        # Память источников: наблюдение до фильтра адресации (best-effort).
+        self._observe_event(event)
         policy = self.addressing_by_platform.get(
             str(getattr(adapter, "platform", "") or ""), self.addressing
         )
@@ -426,6 +449,78 @@ class GatewayRuntime:
             self.state.bump("not_addressed")
             return
         self._schedule(adapter, event)
+
+    # --- память источников (0.19.0, opt-in) ---------------------------------
+
+    def _source_memory_enabled(self) -> bool:
+        """Включена ли секция ``memory.sources`` у переданной памяти."""
+        if self.source_memory is None:
+            return False
+        config = getattr(self.source_memory, "config", None)
+        if config is None:
+            return True
+        return bool(getattr(config, "enabled", True))
+
+    def _observe_event(self, event: InboundEvent) -> None:
+        """Учесть нормализованное событие в памяти источников (best-effort)."""
+        if not self._source_memory_enabled():
+            return
+        try:
+            self.source_memory.observe_event(event)
+        except Exception as exc:  # noqa: BLE001 — память не роняет цикл
+            self.log.warning(
+                "source memory: observe_event не выполнен (%s)", type(exc).__name__
+            )
+
+    def _record_system_event(self, system_event: Any) -> None:
+        if not self._source_memory_enabled() or system_event is None:
+            return
+        try:
+            self.source_memory.record_system_event(system_event)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                "source memory: record_system_event не выполнен (%s)",
+                type(exc).__name__,
+            )
+
+    async def _consume_observed(self, adapter: PollingAdapter, awaitable: Any) -> None:
+        try:
+            system_event = await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                "наблюдение %s не удалось (%s)",
+                getattr(adapter, "platform", "?"),
+                type(exc).__name__,
+            )
+            return
+        self._record_system_event(system_event)
+
+    def _observe_update(self, adapter: PollingAdapter, update: Any) -> None:
+        """Системные события чата из сырого обновления (best-effort)."""
+        if not self._source_memory_enabled():
+            return
+        observer = getattr(adapter, "observe_update", None)
+        if not callable(observer):
+            return
+        try:
+            observed = observer(update)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                "наблюдение %s не удалось (%s)",
+                getattr(adapter, "platform", "?"),
+                type(exc).__name__,
+            )
+            return
+        if inspect.isawaitable(observed):
+            try:
+                asyncio.ensure_future(self._consume_observed(adapter, observed))
+            except RuntimeError:
+                pass
+            return
+        if isinstance(observed, SystemEvent) or observed is not None:
+            self._record_system_event(observed)
 
     # --- сериализация по сессии --------------------------------------------
 
@@ -472,6 +567,7 @@ class GatewayRuntime:
 
     async def _process(self, adapter: PollingAdapter, event: InboundEvent) -> None:
         async with self._sem():
+            self._remember_session(event.session_key)
             await self._typing(adapter, event)
             if (
                 self.voice_ingest is not None
@@ -481,6 +577,8 @@ class GatewayRuntime:
                 event = await self._ingest_voice(adapter, event)
                 if event is None:
                     return
+            await self._ensure_chat_info(adapter, event)
+            origin_token = bind_turn_origin(origin_from_event(event))
             binding = bind_chat_delivery(adapter, event.source.chat_id)
             try:
                 result = await self.gateway.handle(event)
@@ -492,6 +590,7 @@ class GatewayRuntime:
                 return
             finally:
                 reset_chat_delivery(binding)
+                reset_turn_origin(origin_token)
             text = result.text if isinstance(result, HandleResult) else None
             if not text:
                 return
@@ -506,6 +605,85 @@ class GatewayRuntime:
                     None if getattr(event, "is_callback", False) else event.message_id
                 ),
             )
+
+    async def _ensure_chat_info(self, adapter: PollingAdapter, event: InboundEvent) -> None:
+        """Один запрос ``chat_info`` на новый источник (best-effort, ≤5 с)."""
+        source_memory = self.source_memory
+        if not self._source_memory_enabled():
+            return
+        source = event.source
+        key = f"{source.platform}:{source.chat_type}:{source.chat_id}"
+        if key in self._chat_info_inflight:
+            return
+        self._chat_info_inflight.add(key)
+        try:
+            try:
+                needed = source_memory.needs_chat_info(key)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(
+                    "source memory: needs_chat_info не выполнен (%s)", type(exc).__name__
+                )
+                return
+            if not needed:
+                return
+            fetch = getattr(adapter, "chat_info", None)
+            if not callable(fetch):
+                return
+            try:
+                info = await asyncio.wait_for(
+                    fetch(source.chat_id), timeout=CHAT_INFO_TIMEOUT_SECONDS
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — сбой/таймаут не роняет ход
+                self.log.warning(
+                    "chat_info %s не получен (%s)",
+                    getattr(adapter, "platform", "?"),
+                    type(exc).__name__,
+                )
+                try:
+                    source_memory.mark_chat_info_attempt(key)
+                except Exception as inner:  # noqa: BLE001
+                    self.log.warning(
+                        "source memory: отметка chat_info не записана (%s)",
+                        type(inner).__name__,
+                    )
+                return
+            try:
+                source_memory.apply_chat_info(
+                    info,
+                    platform=source.platform,
+                    chat_type=source.chat_type,
+                    chat_id=source.chat_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(
+                    "source memory: chat_info не применён (%s)", type(exc).__name__
+                )
+        finally:
+            self._chat_info_inflight.discard(key)
+
+    def _remember_session(self, session: str) -> None:
+        if session and session not in self._seen_session_set:
+            self._seen_session_set.add(session)
+            self._seen_sessions.append(session)
+
+    async def _update_summaries(self) -> None:
+        """Обновить саммари сессий с ходами при дренаже (best-effort)."""
+        updater = self.summary_updater
+        if updater is None:
+            return
+        for session in list(self._seen_sessions):
+            try:
+                result = updater(session)
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(
+                    "саммари сессии не обновлено (%s)", type(exc).__name__
+                )
 
     async def _ingest_voice(
         self, adapter: PollingAdapter, event: InboundEvent
@@ -666,6 +844,7 @@ class GatewayRuntime:
             if adapter is None:
                 self.log.warning("нет адаптера для платформы %s", platform)
                 continue
+            origin_token = bind_turn_origin(origin_from_session_key(session))
             try:
                 raw = await self._tracked_turn(session, self.resume_prompt)
             except asyncio.CancelledError:
@@ -677,6 +856,8 @@ class GatewayRuntime:
                 # возобновления, иначе неудачное продолжение потеряется молча.
                 self.state.mark_pending(session, "возобновление не удалось")
                 continue
+            finally:
+                reset_turn_origin(origin_token)
             text = response_text(raw)
             if text:
                 await self._deliver(
@@ -715,6 +896,7 @@ class GatewayRuntime:
 
     async def _tracked_turn(self, session: str, text: str, **kwargs: Any) -> Any:
         """Ход с отметкой статуса сессии (``running`` до, ``idle`` после)."""
+        self._remember_session(session)
         generation = self._begin_turn(session)
         self.state.bump("turn_started")
         try:
@@ -741,6 +923,7 @@ class GatewayRuntime:
         self._stopping = True
         try:
             await self._wait_turns()
+            await self._update_summaries()
             try:
                 await self.gateway.emit_session_end_all("stop")
             except Exception as exc:  # noqa: BLE001 — hooks не мешают остановке

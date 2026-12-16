@@ -52,7 +52,7 @@ from prokop.gateway.adapters import (
     split_text,
 )
 from prokop.gateway.addressing import has_mention
-from prokop.gateway.events import Author, InboundEvent, MessageType, Source
+from prokop.gateway.events import Author, InboundEvent, MessageType, Source, SystemEvent
 from prokop.logging_setup import get_logger
 
 log = get_logger("gateway.vk")
@@ -600,6 +600,7 @@ class VkAdapter(PlatformAdapter):
             author=Author(
                 user_id=str(from_id if from_id is not None else peer_id),
                 name=None,
+                username=self._sender_username(message),
             ),
             source=Source(
                 platform=self.platform,
@@ -614,6 +615,22 @@ class VkAdapter(PlatformAdapter):
             mentions_bot=self._mentions_bot(text),
             reply_to_bot=self._reply_to_bot(reply_message),
         )
+
+    @staticmethod
+    def _sender_username(message: dict[str, Any]) -> Optional[str]:
+        """Никнейм отправителя, если платформа его прислала (у VK обычно нет)."""
+        for key in ("from_user", "sender"):
+            user = message.get(key)
+            if isinstance(user, dict):
+                value = str(user.get("screen_name") or user.get("username") or "").strip()
+                if value:
+                    return value
+        value = str(message.get("from_username") or "").strip()
+        return value or None
+
+    def observe_update(self, update: dict[str, Any]) -> Optional[SystemEvent]:
+        """VK не присылает системных событий бота в long poll — всегда ``None``."""
+        return None
 
     def _event_id(self, peer_id: Any, message: dict[str, Any]) -> Optional[str]:
         """Идентификатор события: чат + номер сообщения в беседе."""

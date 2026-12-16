@@ -55,6 +55,8 @@ class Author:
 
     user_id: str
     name: str | None = None
+    #: Никнейм платформы (MAX/Telegram); у VK обычно отсутствует.
+    username: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,3 +124,24 @@ class InboundEvent:
     def control(self) -> str | None:
         """Управляющая команда (стоп/новый/сброс) или ``None``."""
         return parse_control_command(self.text)
+
+
+@dataclass(frozen=True)
+class SystemEvent:
+    """Системное событие чата (``bot_added``/``bot_removed`` и аналоги).
+
+    Duck-typed поля для ``SourceMemory.record_system_event``: ``event``,
+    ``platform``, ``chat_type``, ``chat_id``, ``title``, ``username``,
+    ``member_count``, ``at``, ``user_id``, ``detail``.
+    """
+
+    event: str
+    platform: str
+    chat_type: str
+    chat_id: str
+    title: str | None = None
+    username: str | None = None
+    member_count: int | None = None
+    at: str | None = None
+    user_id: str | None = None
+    detail: str | None = None

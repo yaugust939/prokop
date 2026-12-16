@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -46,7 +47,7 @@ from prokop.gateway.adapters import (
     split_text,
 )
 from prokop.gateway.addressing import command_mentions_bot, has_mention
-from prokop.gateway.events import Author, InboundEvent, MessageType, Source
+from prokop.gateway.events import Author, InboundEvent, MessageType, Source, SystemEvent
 from prokop.logging_setup import get_logger
 
 log = get_logger("gateway.max")
@@ -240,6 +241,35 @@ def _display_name(user: Any) -> str:
     parts = [user.get("first_name"), user.get("last_name")]
     full = " ".join(str(part) for part in parts if part).strip()
     return full or str(user.get("username") or "").strip()
+
+
+def _username(user: Any) -> Optional[str]:
+    """Никнейм пользователя платформы (``None``, если не задан)."""
+    if not isinstance(user, dict):
+        return None
+    value = str(user.get("username") or "").strip()
+    return value or None
+
+
+def _timestamp_iso(value: Any) -> Optional[str]:
+    """Отметка платформы (мс/сек/ISO) → ISO UTC или ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return value or None
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        return None
+    if number > 1e11:
+        number = number / 1000.0
+    try:
+        return datetime.fromtimestamp(number, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def resolve_chat_type(raw: Any, *, is_channel: bool = False) -> str:
@@ -620,6 +650,61 @@ class MaxAdapter(PlatformAdapter):
             return None
         return None
 
+    def observe_update(self, update: dict[str, Any]) -> Optional[SystemEvent]:
+        """Системное событие чата из сырого обновления (``normalize`` не меняется).
+
+        ``bot_added``/``bot_removed`` → :class:`SystemEvent` с ``event``,
+        ``platform="max"``, ``chat_type``, ``chat_id``, ``title``,
+        ``member_count`` и ``at``. Прочие обновления — ``None``.
+        """
+        if not isinstance(update, dict):
+            return None
+        update_type = str(update.get("update_type") or "")
+        if update_type not in ("bot_added", "bot_removed"):
+            return None
+        chat = update.get("chat")
+        chat = chat if isinstance(chat, dict) else {}
+        chat_id = update.get("chat_id")
+        if chat_id is None:
+            chat_id = chat.get("chat_id", chat.get("id"))
+        if chat_id is None:
+            return None
+        raw_kind = chat.get("type") or update.get("chat_type")
+        is_channel = bool(
+            chat.get("is_channel")
+            or update.get("is_channel")
+            or str(raw_kind or "").lower() == "channel"
+        )
+        chat_type = resolve_chat_type(raw_kind, is_channel=is_channel)
+        title = chat.get("title") or update.get("title")
+        member_count = (
+            chat.get("participants_count")
+            if chat.get("participants_count") is not None
+            else chat.get("member_count")
+        )
+        if member_count is None:
+            member_count = update.get("participants_count")
+        try:
+            member_count_value = int(member_count) if member_count is not None else None
+        except (TypeError, ValueError):
+            member_count_value = None
+        user = update.get("user") if isinstance(update.get("user"), dict) else {}
+        if not user and isinstance(update.get("sender"), dict):
+            user = update["sender"]
+        user_id = user.get("user_id") if user else update.get("user_id")
+        return SystemEvent(
+            event=update_type,
+            platform=self.platform,
+            chat_type=chat_type,
+            chat_id=str(chat_id),
+            title=str(title) if title else None,
+            username=_username(user),
+            member_count=member_count_value,
+            at=_timestamp_iso(update.get("timestamp")),
+            user_id=str(user_id) if user_id is not None else None,
+            detail=None,
+        )
+
     def _normalize_bot_started(self, update: dict[str, Any]) -> Optional[InboundEvent]:
         """``bot_started`` → синтетическое событие ``/start`` в личном диалоге."""
         user = update.get("user") if isinstance(update.get("user"), dict) else {}
@@ -640,6 +725,7 @@ class MaxAdapter(PlatformAdapter):
             author=Author(
                 user_id=str(user.get("user_id") or chat_id),
                 name=_display_name(user) or None,
+                username=_username(user),
             ),
             source=Source(
                 platform=self.platform,
@@ -683,6 +769,7 @@ class MaxAdapter(PlatformAdapter):
         author = Author(
             user_id=str(sender.get("user_id") or recipient.get("user_id") or chat_id),
             name=_display_name(sender) or None,
+            username=_username(sender),
         )
         source = Source(
             platform=self.platform,
@@ -730,6 +817,7 @@ class MaxAdapter(PlatformAdapter):
             author=Author(
                 user_id=str(user.get("user_id") or chat_id),
                 name=_display_name(user) or None,
+                username=_username(user),
             ),
             source=Source(
                 platform=self.platform,

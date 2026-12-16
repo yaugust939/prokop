@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
@@ -31,7 +32,7 @@ from prokop.gateway.addressing import (
     command_mentions_bot,
     has_mention,
 )
-from prokop.gateway.events import Author, InboundEvent, MessageType, Source
+from prokop.gateway.events import Author, InboundEvent, MessageType, Source, SystemEvent
 from prokop.logging_setup import get_logger
 
 log = get_logger("gateway.telegram")
@@ -95,6 +96,14 @@ def _display_name(sender: dict[str, Any]) -> str:
     parts = [sender.get("first_name"), sender.get("last_name")]
     name = " ".join(str(part) for part in parts if part)
     return name or str(sender.get("username") or "")
+
+
+def _username(sender: Any) -> Optional[str]:
+    """Никнейм пользователя Telegram (``None``, если не задан)."""
+    if not isinstance(sender, dict):
+        return None
+    value = str(sender.get("username") or "").strip()
+    return value or None
 
 
 class TelegramAdapter(PlatformAdapter):
@@ -441,6 +450,7 @@ class TelegramAdapter(PlatformAdapter):
         author = Author(
             user_id=str(sender.get("id") or chat.get("id")),
             name=_display_name(sender) or None,
+            username=_username(sender),
         )
 
         thread_id = message.get("message_thread_id")
@@ -471,6 +481,76 @@ class TelegramAdapter(PlatformAdapter):
             event_id=str(update_id) if update_id is not None else None,
             mentions_bot=self._mentions_bot(message, text),
             reply_to_bot=self._reply_to_bot(reply),
+        )
+
+    def observe_update(self, update: dict[str, Any]) -> Optional[SystemEvent]:
+        """Системное событие чата по ``my_chat_member``/``chat_member``.
+
+        Переход статуса участника-бота: ``member``/``administrator`` →
+        ``bot_added``, ``left``/``kicked`` → ``bot_removed``. ``normalize``
+        не меняется (служебные обновления по-прежнему дают ``None``).
+        """
+        if not isinstance(update, dict):
+            return None
+        payload = None
+        for key in ("my_chat_member", "chat_member"):
+            candidate = update.get(key)
+            if isinstance(candidate, dict):
+                payload = candidate
+                break
+        if payload is None:
+            return None
+        chat = payload.get("chat")
+        if not isinstance(chat, dict) or chat.get("id") is None:
+            return None
+        old = payload.get("old_chat_member")
+        new = payload.get("new_chat_member")
+        old = old if isinstance(old, dict) else {}
+        new = new if isinstance(new, dict) else {}
+        old_status = str(old.get("status") or "").lower()
+        new_status = str(new.get("status") or "").lower()
+        added = {"member", "administrator", "creator"}
+        removed = {"left", "kicked"}
+        name: Optional[str] = None
+        if new_status in added and old_status not in added:
+            name = "bot_added"
+        elif new_status in removed and old_status not in removed:
+            name = "bot_removed"
+        elif new_status in added and not old_status and update.get("my_chat_member"):
+            name = "bot_added"
+        elif new_status in removed and not old_status and update.get("my_chat_member"):
+            name = "bot_removed"
+        if name is None:
+            return None
+        user = new.get("user") if isinstance(new.get("user"), dict) else {}
+        if not user and isinstance(payload.get("from"), dict):
+            user = payload["from"]
+        user_id = user.get("id") if user else None
+        timestamp = payload.get("date")
+        if timestamp is None:
+            timestamp = update.get("date")
+        at = None
+        if isinstance(timestamp, (int, float)):
+            try:
+                at = datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                at = None
+        member_count = chat.get("member_count")
+        try:
+            member_count_value = int(member_count) if member_count is not None else None
+        except (TypeError, ValueError):
+            member_count_value = None
+        return SystemEvent(
+            event=name,
+            platform=self.platform,
+            chat_type=CHAT_KINDS.get(str(chat.get("type") or ""), "dm"),
+            chat_id=str(chat.get("id")),
+            title=str(chat.get("title")) if chat.get("title") else None,
+            username=str(chat.get("username")) if chat.get("username") else None,
+            member_count=member_count_value,
+            at=at,
+            user_id=str(user_id) if user_id is not None else None,
+            detail=new_status or None,
         )
 
     def _mentions_bot(self, message: dict[str, Any], text: str) -> bool:
