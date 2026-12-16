@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.18.1 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.19.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 3906 юнит-тестами (3 skipped, собрано 3909) и проверкой установки в контейнере.
+(`openspec/`), покрыто 4117 юнит-тестами (3 skipped, собрано 4120) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -37,10 +37,72 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   прогрессивное раскрытие при разрастании поверхности.
 - **Навыки (`skills`)**: процедурная память — структура навыка, доступ,
   создание/патч, куратор жизненного цикла (архив без удаления).
+- **Самообучение (`learning`)**: сигналы сложности хода (`signals`), nudge в
+  конце хода как tool-сообщение (системный промпт байт-стабилен), кандидаты в
+  навыки (`candidate`: статусы, ключи, `seen_count`, лимит в день), явный
+  `prokop skills promote` (автопубликация запрещена), импорт карточек практик
+  (`practices`, стык с SERV_PRACTICA), редакция секретов (`redact`), куратор
+  по метрикам.
+- **Политики безопасности (`security`)**: `security/policy.py` — правила
+  `allow`/`ask`/`deny` для команд и путей, единая точка решения с
+  фиксированным приоритетом; `security/audit.py` — журнал решений JSONL;
+  `security/redact.py` — маскирование секретов; CLI `security show|check|audit`.
+  Слой политик, не песочница.
 - **Память (`memory`)**: контракт провайдеров, менеджер (встроенный первый,
   максимум один внешний), впрыск контекста в пользовательское сообщение.
+- **Память 3.0 (`memory.sessions`/`memory.sources`, 0.19.0, opt-in)**:
+  по умолчанию `enabled: false` — поведение 0.18.1 байт-в-байт.
+  - *журнал сообщений* (`TurnJournal`): роли `user`/`assistant`/`tool`,
+    метаданные `message_meta` (source, channel, chat_type, chat_id, thread_id,
+    author_id, author_name), `user` без `<memory-context>`, `assistant` с
+    сокращёнными отредактированными `tool_calls`, `tool` — однострочная сводка
+    (`tool_summary_chars=600`), `delegate` → `source="subagent"`; суффикс
+    `result.messages` после `history`, при `resume` без дубля `user`,
+    fallback для `FakeTurn`; редакция `redact_for_storage`, лимиты
+    `message_max_chars=20000`/`max_messages_per_session=5000`, best-effort;
+    аддитивные таблицы `state.db` (`message_meta`, `session_summaries` + FTS5
+    и триграммы), `SCHEMA_VERSION` остаётся 2, `messages` не менялась;
+  - *саммари сессий без LLM* (`memory/session_summary.py`): детерминированные
+    разделы `Сессия`/`Источник`/`Период`/`Тема`/`Участники`/`Что сделано`/
+    `Открытые вопросы`/`Факты`, бюджет `summary_max_chars=1200`, редакция
+    секретов и ключевых слов;
+  - *recall* (`memory/recall.py`): `parse_time_window` RU/EN/ISO («сегодня»,
+    «вчера», «N дней назад», «неделю назад», «на прошлой неделе», `YYYY-MM-DD`),
+    поиск по окну/FTS саммари и сообщений, scope `ALL`/`LOCAL`/`source_key`,
+    `format_recall_block` → «Из прошлых сессий:» (`recall_budget_chars=800`,
+    `recall_limit=5`), впрыск через `prefetch_parts` в `<memory-context>`;
+  - *память источников* (`memory/sources.py`, `<профиль>/sources.db`,
+    `user_version=1`, WAL): `sources`/`participants`/`source_events`/
+    `source_notes`/`source_meta`, `source_key="<platform>:<chat_type>:<chat_id>"`;
+    текст сообщений не хранится; `SourceMemory.observe_event` из gateway до
+    адресации, `observe_update` (MAX `bot_added`/`bot_removed`, Telegram
+    `my_chat_member`/`chat_member`, VK — `None`), `chat_info` один раз на
+    новый источник (таймаут 5 с, кулдаун 24 ч), `render_card` ≤
+    `prompt_budget_chars=600`, участники ≤ `max_participants_in_prompt=10`,
+    `role="unknown"`; инструменты `source_note`/`source_read` только при
+    `memory.sources.enabled` и только в gateway-чате;
+  - *scope и приватность*: `memory_records.source` (nullable, идемпотентный
+    `ALTER TABLE`), `allowed_sources` (группа/канал/ЛС — `{None, "", свой
+    source_key}`, CLI/TUI/chat — `{None, ""}`, операторский `memory search` —
+    без фильтра), изоляция групп/каналов/ЛС/CLI, редакция секретов/ПДн и логи
+    без текста сообщений;
+  - *CLI*: `sessions summary <id> [--refresh]`, `sessions recall <query>
+    [--limit] [--json]`, `sessions prune [--days N]`, `memory sources
+    list|show|note`, `memory forget --source|--platform|--purge` (`--all`
+    сохраняет `removed == {"jsonl","index","messages"}`, `messages.content` не
+    удаляется; `--purge` удаляет журнал), `memory search --json` + `journal`/
+    `journal_count`/`summaries`, `doctor` — read-only чек «память 3.0»;
+  - *проводка*: TUI/CLI/gateway/tasks; при включённом журнале `TurnJournal` —
+    единственный писатель, при выключенном — прежнее поведение; ходы `graph`
+    через `GraphRunner` журнал не пишут.
+  - *вне 0.19.0*: LLM-саммаризация, embeddings, rerank, семантический поиск,
+    web-UI/TUI-экраны, межпрофильный обмен, отдельные сессии субагентов,
+    авто-вызовы списков участников/ролей сверх одного `chat_info`, медиа и
+    голос.
 - **Хранилище сессий (`store`)**: SQLite + полнотекстовый поиск (FTS5, стандартный
-  и триграммный индексы), поиск по сессиям с якорным окном, экспорт/импорт.
+  и триграммный индексы), поиск по сессиям с якорным окном, экспорт/импорт;
+  в 0.19.0 — журнал ходов (`store/journal.py`), аддитивные `message_meta` и
+  `session_summaries` (FTS саммари и поиск журнала в `store/search.py`).
 - **Провайдеры моделей (`providers`)**: декларативные профили, реестр с приоритетами,
   провайдер-агностичное переключение модели без правки кода. **Устойчивость
   (0.14.0, opt-in)**: классификация ошибок `ProviderError` (`rate_limit`, `auth`,
@@ -49,6 +111,13 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   пул ключей `providers.<имя>.keys`/`env_vars`/`key_strategy`, фолбэк-цепочка
   `providers.fallback.chain` с триггерами, кулдаунами, залипанием в ходе и
   `state/health.json`, однократное исполнение инструментов (`exec_id`).
+- **Модельный роутер (`routing`, 0.11.0, opt-in)**: локальный эвристический
+  классификатор (`text`/`code`/`long_context`/`tools`/`vision`/`subagent`, без
+  сети и LLM), `Router`/`RoutedTransport` с fallback по `ErrorKind`, липким
+  кандидатом и байт-стабильным промптом, стоимость по `usage` в единицах
+  `*_per_1k`, `CostBudget` сессии/дня (`refuse`/`downgrade`) с ledger
+  `<профиль>/usage/cost.json`, CLI `models list|route`, `usage`, чек `router`
+  в `doctor`; TUI и явные `--model`/`--provider` без роутера.
 - **Трасса хода и hooks (0.14.0, opt-in)**: JSONL `traces/<session_id>.jsonl`
   при `trace.enabled: true` (`capture: metadata|redacted|full`, редакция
   секретов на записи, ретеншн, `trace show|export`); hooks-наблюдатели
@@ -151,8 +220,43 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `subagents`, по умолчанию выключен), изоляция ребёнка, роли лист/оркестратор,
   глубина 1..5, бюджеты ребёнка и дерева в исполнении, асинхронная сессионная
   доставка сводки, read-only наследование памяти.
+- **Командная строка (`cli`)**: команда `prokop` — `turn`, `chat`, `tui`,
+  `sessions`, `skills`, `providers`, `config`, `doctor`, `cron`, `mcp`,
+  `checkpoints`, `security`, `memory` (в 0.19.0 — подкоманда `sources` и
+  `sessions summary|recall|prune`), `graph`, `tasks`, `docs`, `gateway`,
+  `voice`, `trace`, `models`, `usage`,
+  `runs`, `gates`, `turns`; `--json`, фиксированные коды возврата 0/1/2/3,
+  кроссплатформенный stdio; локальные команды без ключа и сети.
+- **Терминальный интерфейс (`tui`, extra `tui`)**: `prokop tui` на
+  `prompt_toolkit` (ленивый импорт, без extra — деградация): редактирование,
+  история, статусная строка, слэш-команды, потоковый вывод, запись сессии;
+  при включённом журнале 0.19.0 сообщения пишет `TurnJournal`, при
+  выключенном — прежнее поведение.
+- **MCP-клиент (`mcp`)**: JSON-RPC 2.0 поверх stdio (без MCP SDK), секция
+  `mcp.servers` профиля (по умолчанию выключены), инструменты серверов в
+  реестре ядра под именами `mcp__<сервер>__<инструмент>`, CLI
+  `mcp list|tools|call`.
+- **Снимки состояния и откат (`checkpoints`)**: `prokop checkpoints
+  list|create|restore|prune` — снимки путей, безопасный откат (лишние файлы
+  только по флагу), страховочный снимок, потолки и игнорирование; инструмент
+  `checkpoint` для агента (тулсет `checkpoints`).
+- **Голос (`voice`, 0.13.0, opt-in)**: секция `voice` (`enabled: false`,
+  `language="ru"`, `max_bytes=20 MiB`, `allow_remote=false`, `token_env` —
+  имя переменной); движки `http` (OpenAI-совместимые `/audio/transcriptions`
+  multipart и `/audio/speech` JSON, loopback по умолчанию) и `command`
+  (argv без shell, `{input}`/`{language}`/`{output}`, stdin TTS, allowlist
+  `engine_env`, `kill_tree`); `VoiceService`/`VoiceIngest`, входящий голос
+  Telegram → транскрипт в ход (`voice_failures` при сбое); CLI
+  `voice transcribe|say`, чек `doctor` без сети; MAX/VK — `unsupported`.
+- **Оркестрация (`orchestrator`, W9)**: заменяет ручной спавн headless-сессий
+  opencode — `spawn`/`collect`/`reporter` (репорт в трекер `off`/`file`/`mcp`),
+  реестр проектов/сессий из `opencode.db` read-only и детерминированный роутер
+  (`#project:<alias>`, ключевые слова, `cwd`), очередь с семафором 2–3 и
+  сериализацией по проекту, sweeper осиротевших `opencode run`, cron-цель
+  `opencode`; инструменты `prokop_orchestrate`/`_status`.
 - **Терминальные бэкенды (`backends`)**: локальный бэкенд — спавн на команду,
-  снимок окружения, обрезка вывода «голова+хвост» со свалкой.
+  снимок окружения, обрезка вывода «голова+хвост» со свалкой; Docker
+  (**opt-in**, 0.9.0) и SSH (**opt-in**, 0.12.0) — см. «Ограничения».
 - **GUI-автоматизация (`computer`)**: захват экрана/окон (som/vision/ax),
   клики и ввод по индексам элементов или координатам, скролл/драг, клавиши,
   окна и фокус; бэкенды — cua-driver (Windows/macOS/Linux) и локальный
@@ -214,7 +318,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 3906 юнит-тестов passed (3 skipped, собрано 3909; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 4117 юнит-тестов passed (3 skipped, собрано 4120; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -306,6 +410,21 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   в `DEFAULT_ENABLED`), подпись ≤ 1024 символов, файл ≤ 50 МБ, квота платформы
   30 rps / 2 msg/s; живые упоминания и права администратора проверяются после
   релиза, тесты без сети.
+- Память 3.0 (0.19.0) — **opt-in** (`memory.sessions.enabled: false`,
+  `memory.sources.enabled: false`; без новых ключей поведение 0.18.1
+  байт-в-байт, `state.db` `SCHEMA_VERSION` = 2, `memory.db` `schema_version`
+  = 2, имена инструментов памяти прежние). Вне 0.19.0: LLM-саммаризация,
+  embeddings, rerank и семантический/векторный поиск (саммари и recall
+  детерминированные, без сети и платных вызовов); web-UI и TUI-экраны
+  источников/саммари; межпрофильный обмен и синхронизация источников;
+  отдельные сессии субагентов (в журнал родителя идёт tool-сводка `delegate` с
+  `source="subagent"`); ходы `graph` через `GraphRunner` журнал не пишут;
+  автоматические сетевые вызовы списков участников/ролей сверх одного
+  `chat_info` на новый источник (роли — `role="unknown"`); медиа-источники и
+  голос; изменение схемы `messages`. В `sources.db` текст сообщений не
+  хранится; секреты/ПДн маскируются, логи без текста сообщений и токенов.
+  Включение в профилях `default`/`max-test` — после релиза (в коде дефолт
+  opt-in).
 
 ## 8. Роадмап
 
@@ -446,6 +565,34 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   входящие медиа MAX не скачиваются (`fetch_attachment` → `None`), webhook/
   `PATCH /me/commands`/pairing нет, авто-приветствия на `bot_added` нет, один
   бот на токен, права администратора канала нужны, квота MAX 30 rps / 2 msg/s.
+- **0.18.1** — MAX: нативное markdown-форматирование (`prokop-max-markdown`):
+  `MaxAdapter.send_text` отправляет каждую часть с `{"text": part, "format":
+  "markdown"}`, MAX разбирает разметку нативно (`body.markup`), неизвестные
+  конструкции/таблицы деградируют в текст без ошибки, разбиение >4000
+  сохраняет `format` на всех частях; `split_text`/`send_media`/команды не
+  менялись.
+- **0.19** — память 3.0 (`prokop-memory-sessions`, **opt-in**
+  `memory.sessions`/`memory.sources`): журнал сообщений всех источников
+  (`TurnJournal`: user/assistant/tool, meta source/channel/chat_id/thread_id/
+  author, редакция/лимиты, best-effort, `delegate` → `source="subagent"`),
+  аддитивные таблицы `state.db` (`message_meta`, `session_summaries` + FTS5 и
+  триграммы; схема v2 не поднята, `messages` не менялась); саммари сессий без
+  LLM (`session_summary.py`: Тема/Участники/Что сделано/Открытые вопросы/
+  Факты, детерминизм); recall (`recall.py`: `parse_time_window` RU/EN/ISO,
+  окно/FTS, scope `ALL`/`LOCAL`/`source_key`, блок «Из прошлых сессий:»);
+  память источников (`sources.db`: sources/participants/events/notes,
+  `observe_event` из gateway до адресации, `observe_update` MAX/Telegram,
+  `chat_info` один раз, `render_card` ≤ бюджета, текст сообщений не хранится,
+  инструменты `source_note`/`source_read` только при `sources.enabled`);
+  scope/приватность (`memory_records.source`, `allowed_sources`, изоляция
+  групп/CLI/DM, редакция секретов/ПДн); CLI `sessions summary|recall|prune`,
+  `memory sources list|show|note`, `memory forget --source|--platform|--purge`
+  (`--all` сохраняет W2-семантику, `--purge` удаляет журнал), `memory search
+  --json` + журнал/саммари, `doctor` чек «память 3.0»; проводка
+  TUI/CLI/gateway/tasks. Ограничения: без LLM-саммаризации/embeddings/rerank/
+  семантического поиска, web-UI/TUI-экранов, межпрофильного обмена, отдельных
+  сессий субагентов, медиа/голоса; `graph`-ходы журнал не пишут. 4117 passed,
+  3 skipped.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

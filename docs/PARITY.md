@@ -6,7 +6,7 @@
 ## Метод
 
 - **prokop**: исходники `src/prokop` (~7.7 тыс. строк) и пакета доступа
-  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 3906 passed (3 skipped),
+  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 4117 passed (3 skipped),
   поведенческие спеки в `openspec/specs`.
 - **Аналог**: публичная документация и агентский гайд зрелого
   аналогичного ядра (разделы возможностей и платформы обмена сообщениями).
@@ -23,7 +23,7 @@
 | Цикл хода, стриминг, steer/redirect | `loop/*` | байт-стабильный системный промпт, бюджеты итераций и настенных часов |
 | Инструменты и наборы | `tools/*` | декларативный реестр, коэрция, разрешения, блок-листы, прогрессивное раскрытие |
 | Навыки (процедурная память) | `skills/*` | структура, доступ, самоулучшение, куратор жизненного цикла |
-| Память | `memory/*` | контракт провайдеров, менеджер, впрыск контекста |
+| Память | `memory/*` | контракт провайдеров, менеджер, впрыск контекста; **0.19.0, opt-in** — память 3.0: журнал сообщений (`TurnJournal`), саммари сессий без LLM, recall прошлых сессий, память источников (`sources.db`), scope/приватность и редакция |
 | Сессии и поиск | `store/*` | SQLite + FTS5, переносимость |
 | Провайдеры моделей | `providers/*`, `transport/*` | профили, реестр, смена модели без правки кода; **устойчивость (0.14.0, opt-in)**: `ProviderError` (`rate_limit`/`auth`/`transient`/`network`/`invalid`/`context`), единый владелец ретраев `ResilientTransport` (jitter, `Retry-After`, `max_wait_s`), пул ключей, фолбэк-цепочка, `state/health.json`; при `router.enabled` без явных флагов переключением владеет `RoutedTransport` |
 | Сжатие контекста | `loop/compressor.py` | есть; у аналога — с кэшированием промпта |
@@ -103,6 +103,7 @@
 | Трасса хода (opt-in) | `prokop-resilience` | `trace.enabled: false` по умолчанию; JSONL в `traces/` с событиями `turn_start`/`model_call`/`retry`/`provider_switch`/`tool_call`/`compression`/`hook_error`/`turn_end`, редакция секретов на записи (`metadata`/`redacted`/`full`), ретеншн, `trace show|export` (`--turn`/`--type`/`--format`), `usage.trace_path` |
 | Hooks жизненного цикла (наблюдатели) | `prokop-resilience` | `on_tool_result`/`on_turn_end`/`on_session_end` из кода, ограниченная очередь, таймаут, слив (`drain_timeout_s`), изоляция ошибок (`hook_error`); `command`/`exec`/`plugins` из конфига не исполняются — остаётся гэпом |
 | Task Engine (очередь задач) | `prokop-task-engine` | opt-in секция `tasks` и отдельный каталог `<профиль>/tasks/`: 9 статусов, жёсткие переходы, DAG `needs`, `Task`/`TaskError` (`max_wall_s`, `acceptance`), реестр `tasks.json` (атомарно, карантин битого), журнал `journal/<id>.jsonl`, цели `prompts/<id>.txt`, результаты `results/<id>.txt`, движок одного хода `executor: turn` с lease/идемпотентностью/`recover`/`deadline`, CLI `tasks add\|list\|show\|run\|resume\|accept\|reject\|pause\|cancel\|retry\|recover\|prune` (коды 0/1/2/3), проводка к `_turn_async`/`run_turn_resume` и чек `doctor` `задачи`; `add`/`list`/`show` работают без opt-in; `orchestrator/tasks.json`/`cron`/`graph`/`subagents` и `state.db` не тронуты; MCP/TUI-инструментов задач нет, `acceptance` — метаданные |
+| Память 3.0: сессии и источники | `prokop-memory-sessions` | opt-in секции `memory.sessions`/`memory.sources` (по умолчанию `enabled: false` — 0.18.1 байт-в-байт): журнал сообщений всех источников `TurnJournal` (`state.db`: `message_meta`, `session_summaries` + FTS/триграммы, схема v2 без изменения `messages`, редакция/лимиты, best-effort, `delegate` → `source="subagent"`), саммари сессий без LLM (детерминированно, разделы Тема/Участники/Что сделано/Открытые вопросы/Факты), recall («что делал 3 дня назад», RU/EN/ISO-окно, FTS, scope ALL/LOCAL/source_key, блок «Из прошлых сессий:»), память источников (`sources.db`: sources/participants/source_events/source_notes, `observe_event` из gateway, `observe_update` MAX/Telegram, `chat_info` один раз, текст сообщений не хранится, `source_note`/`source_read`), scope/приватность (`memory_records.source`, `allowed_sources`, изоляция групп/CLI/ЛС, редакция секретов/ПДн), CLI `sessions summary\|recall\|prune`, `memory sources list\|show\|note`, `memory forget --source\|--platform\|--purge`, `memory search --json` + журнал/саммари, `doctor` чек «память 3.0». Границы: без LLM-саммаризации/embeddings/rerank/семантического поиска, web-UI/TUI-экранов, межпрофильного обмена, отдельных сессий субагентов, медиа/голоса; `graph`-ходы журнал не пишут |
 
 ## Как закрывать
 

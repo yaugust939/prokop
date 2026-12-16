@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-3906 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+4117 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 3906 passed, 3 skipped
+cd src && python -m pytest tests -q      # 4117 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -86,6 +86,19 @@ off|fallback|always` (`fallback` рендерит браузером, тольк
 при `attachment.not.ready` отправка повторяется с паузами 5/15/45/90 с.
 Навык `max-community` ставится копированием `docs/skills/max-community/SKILL.md`
 в `<профиль>/skills/max-community/`.
+
+**Почему бот не помнит прошлые сессии / что делал 3 дня назад?**
+Память 3.0 в 0.19.0 по умолчанию **выключена** (opt-in): включите
+`memory.sessions.enabled: true` в профиле — тогда ходы CLI/chat/TUI/gateway/
+`tasks` пишутся в журнал `state.db` (`message_meta` + `session_summaries` без
+LLM), а recall понимает «сегодня/вчера/3 дня назад/неделю назад» и
+подставляет блок «Из прошлых сессий:» в контекст. Для памяти чатов/каналов
+включите ещё `memory.sources.enabled: true` (данные в `sources.db`, текст
+сообщений не хранится; инструменты `source_note`/`source_read`). Проверить:
+`prokop sessions recall "что делал 3 дня назад" --json`, `prokop sessions
+summary <id>`, `prokop memory sources list`, `prokop doctor` (чек «память
+3.0»). Выключено — поведение 0.18.1 байт-в-байт. Без LLM-саммаризации,
+embeddings и web-UI; `graph`-ходы через `GraphRunner` журнал не пишут.
 
 ## Модели и провайдеры
 

@@ -7,6 +7,112 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-17
+
+### Добавлено
+
+- **Память 3.0 (`prokop-memory-sessions`, opt-in).** Новые секции
+  `memory.sessions` и `memory.sources` в конфиге; по умолчанию
+  `enabled: false` — поведение 0.18.1 сохраняется байт-в-байт (журнал не
+  пишется, саммари и recall не собираются, источниковая память не ведётся,
+  набор инструментов памяти прежний: `memory_save`, `memory_search`,
+  `memory_forget`). Строгий разбор секций (`memory/settings.py`): неизвестный
+  ключ или неверный тип — `ConfigError`, числовые значения зажимаются в
+  диапазоны.
+- **Журнал сообщений всех источников (`TurnJournal`, `store/journal.py`).**
+  Единая точка записи хода: роли `user`/`assistant`/`tool` (`system` и
+  `reasoning` не пишутся), метаданные `message_meta` (source, channel,
+  chat_type, chat_id, thread_id, author_id, author_name), `user` — оригинальный
+  ввод без `<memory-context>`, `assistant` — текст и сокращённые
+  отредактированные `tool_calls`, `tool` — однострочная сводка результата
+  (`tool_summary_chars=600`), для `delegate` — `source="subagent"`. Новые
+  сообщения — suffix `result.messages` после переданной `history` (fallback
+  для `FakeTurn`: `prompt` + `final_response`), при `resume` новый `user` не
+  дублируется. Редакция `redact_for_storage`, лимиты `message_max_chars=20000`
+  и `max_messages_per_session=5000`; запись best-effort (ошибка — WARNING без
+  текста, ход не падает). Аддитивные таблицы `state.db`:
+  `message_meta`, `session_summaries` + FTS5 и триграммы
+  (`session_summaries_fts`, `session_summaries_fts_tri`); `SCHEMA_VERSION`
+  остаётся 2, таблица `messages` не менялась (`add_message(..., meta=None,
+  created_at=None)`, `message_meta` пишется в той же транзакции).
+- **Саммари сессий без LLM (`memory/session_summary.py`).** Детерминированный
+  `summarize(session, messages, meta)` с разделами фиксированного порядка:
+  `Сессия`, `Источник`, `Период`, `Тема` (запросы user + ключевые слова),
+  `Участники`, `Что сделано` (инструменты, файлы, ссылки), `Открытые вопросы`,
+  `Факты`; бюджет `summary_max_chars=1200`. Хранение — upsert в
+  `session_summaries` + FTS; триггеры: после записи хода, `sessions summary
+  <id> [--refresh]`, дренаж gateway, ленивая сборка в recall. Редакция
+  секретов/ПДн в тексте и ключевых словах (фикс `95ef172`).
+- **Recall прошлых сессий (`memory/recall.py`).** `parse_time_window` для
+  RU/EN и ISO-дат (`сегодня`, `вчера`, `позавчера`, «N дней назад», «неделю
+  назад», «на прошлой неделе», `YYYY-MM-DD`) в локальных сутках; поиск по
+  окну времени по саммари или по FTS (`session_summaries_fts`, `messages_fts`)
+  с ранжированием совпадение+свежесть и дедупом по `session_id`; scope
+  `ALL`/`LOCAL`/`source_key`; `format_recall_block` → «Из прошлых сессий:»
+  (редакция, `recall_budget_chars=800`). Впрыск — через
+  `FileMemoryProvider.prefetch_parts` в `<memory-context>`; системный промпт
+  байт-стабилен.
+- **Память источников (`memory/sources.py`, `sources.db`).** Новый файл
+  `<профиль>/sources.db` (`PRAGMA user_version = 1`, WAL): таблицы `sources`,
+  `participants`, `source_events`, `source_notes`, `source_meta`; ключ
+  `source_key = "<platform>:<chat_type>:<chat_id>"`. Текст сообщений не
+  хранится — только идентификаторы, имена/username, счётчики, метки времени,
+  события и заметки. Автозаполнение из gateway: `SourceMemory.observe_event`
+  в `GatewayRuntime._accept` до фильтра адресации (upsert источника и
+  участников, `message_count`, `first_seen`/`last_seen`), `observe_update` в
+  адаптерах (MAX `bot_added`/`bot_removed` → `SystemEvent` и
+  `bot_added_at`/`bot_removed_at`, Telegram `my_chat_member`/`chat_member`,
+  VK — `None`), `chat_info` один раз на новый источник (группа/канал, таймаут
+  5 с, повтор не чаще 24 ч, ЛС пропускается). `render_card` ≤ бюджета
+  `prompt_budget_chars=600`, участники ≤ `max_participants_in_prompt=10`,
+  роли — `role="unknown"`. Инструменты `source_note(key, value)` и
+  `source_read(query?, limit?)` доступны только при `memory.sources.enabled`
+  и только в gateway-чате. Карточка источника впрыскивается в группы/каналы
+  при `inject: true`, в ЛС — при `inject_dm: true`.
+- **Scope и приватность.** `memory_records.source` (nullable, идемпотентный
+  `ALTER TABLE`, в JSONL — опциональное `"source"`); `memory_save` в
+  gateway-чате сохраняет факт со `source=current_source_key`, вне gateway —
+  глобальный факт. `memory_search`/`prefetch`/`candidates`/`iter_active`
+  фильтруют по `allowed_sources`: группа/канал/ЛС — `{None, "", source_key}`,
+  CLI/TUI/chat — `{None, ""}`, операторский `memory search` — без фильтра.
+  Саммари в prefetch: группа/канал — только свой `source_key`, `LOCAL` —
+  `source_key IS NULL`, ЛС — NULL + текущий DM. Секреты/ПДн маскируются в
+  журнале, заметках, саммари и recall; логи без текста сообщений и токенов.
+- **CLI памяти 3.0.** `sessions summary <id> [--refresh]`,
+  `sessions recall <query> [--limit N] [--json]`, `sessions prune --days N`;
+  `memory sources list [--platform]`, `memory sources show <source_key|chat_id>
+  [--platform]`, `memory sources note <...> <key> <value>`;
+  `memory forget --source <source_key|chat_id> [--platform]`,
+  `memory forget --all [--purge]` (W2-семантика `removed == {"jsonl","index",
+  "messages"}` сохраняется, `messages.content` при `--all` не удаляется,
+  `--purge` физически удаляет журнал и саммари); `memory search --json`
+  дополнен `journal`, `journal_count`, `summaries` (без изменения `count`
+  записей памяти); `sessions show --json` содержит `meta` и `summary`;
+  `doctor` — read-only чек «память 3.0» (базы не создаёт). Проводка
+  TUI/CLI/gateway/tasks: при включённом журнале `TurnJournal` — единственный
+  писатель (TUI не дублирует вручную), при выключенном — прежнее поведение.
+- **Тесты.** Приёмочный набор 0.19.0 (журнал всех источников, идемпотентность,
+  детерминизм саммари, «что делал 3 дня назад», MAX-группа через MockTransport
+  с рестартом, изоляция групп, редакция и логи, лимиты, opt-in/совместимость с
+  0.18.1, без сети). Полный прогон — **4117 passed, 3 skipped, 0 failed**
+  (собрано 4120; +211 к 0.18.1). OpenSpec: 35/0 valid.
+
+### Ограничения (0.19.0)
+
+- Только opt-in: секции `memory.sessions`/`memory.sources` включаются
+  конфигом, в коде дефолт `enabled: false`; в профилях включается после релиза.
+- Нет LLM-саммаризации, embeddings, rerank и семантического/векторного поиска
+  (саммари и recall детерминированные, без сети и платных вызовов).
+- Нет web-UI и TUI-экранов для источников/саммари (только CLI и впрыск в ход).
+- Нет межпрофильного обмена и синхронизации источников.
+- Отдельных сессий субагентов нет: в журнал родителя попадает tool-сводка
+  `delegate` с `source="subagent"`; ходы `graph` через `GraphRunner` журнал
+  не пишут (журнал ведут CLI turn/chat, TUI, gateway и задачи `tasks`).
+- Участники накапливаются из событий, `role="unknown"`; списки участников и
+  ролей автоматически по сети не запрашиваются (кроме одного `chat_info` на
+  новый источник).
+- Нет медиа-источников (голос, вложения) и ответов голосом.
+
 ## [0.18.1] - 2026-12-16
 
 ### Исправлено

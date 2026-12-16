@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.18.1
+python -c "import prokop; print(prokop.__version__)"   # 0.19.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -625,6 +625,146 @@ prokop doctor        # провайдер, путь, размер, способ 
 
 Неизвестное имя провайдера в конфигурации даёт предупреждение в лог и
 оставляет встроенную память: опечатка не ломает запуск.
+
+### Память 3.0 (0.19.0, opt-in)
+
+Память 3.0 — надстройка над файловой памятью и `state.db`: журнал сообщений
+всех источников, детерминированные саммари сессий, recall прошлых сессий и
+память чатов/каналов (`sources.db`). Всё выключено по умолчанию
+(`enabled: false`) — без новых ключей поведение 0.18.1 сохраняется
+байт-в-байт: журнал не пишется, `sources.db` не создаётся, набор инструментов
+памяти прежний (`memory_save`, `memory_search`, `memory_forget`).
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+memory:
+  provider: file
+  sessions:
+    enabled: true            # по умолчанию false — включить журнал/саммари/recall
+    journal: true            # писать сообщения ходов в state.db
+    summaries: true          # собирать саммари сессий
+    summary_max_chars: 1200  # бюджет текста саммари
+    recall_limit: 5          # сколько прошлых сессий поднимать
+    recall_budget_chars: 800 # бюджет блока «Из прошлых сессий:»
+    tool_summary_chars: 600  # сводка результата инструмента в журнале
+    message_max_chars: 20000 # лимит текста сообщения user/assistant
+    max_messages_per_session: 5000
+    retention_days: 0        # 0 — хранение без автоочистки
+  sources:
+    enabled: true            # по умолчанию false — память чатов/каналов
+    inject: true             # карточка источника в группы/каналы
+    inject_dm: false         # карточка в ЛС (по умолчанию выкл)
+    prompt_budget_chars: 600 # бюджет карточки источника
+    max_participants_in_prompt: 10
+    max_sources: 500
+    max_participants: 2000
+    chat_info: true          # один запрос chat_info на новый источник
+    retention_days: 0
+```
+
+Секции строгие: неизвестный ключ или неверный тип — `ConfigError`, числовые
+значения зажимаются в допустимые диапазоны.
+
+**Что и куда пишется.**
+
+- **Журнал сообщений (`TurnJournal` → `state.db`).** Единая точка записи хода:
+  роли `user`, `assistant`, `tool` (`system` и `reasoning` не пишутся). В
+  `message_meta` — `source` (`cli`/`chat`/`tui`/`gateway`/`task`/`graph`/
+  `subagent`), `channel` (`max`/`telegram`/`vk`/`cli`/`local`), `chat_type`,
+  `chat_id`, `thread_id`, `author_id`, `author_name`. `user` — оригинальный
+  ввод без блока `<memory-context>`; `assistant` — текст и сокращённые
+  отредактированные `tool_calls`; `tool` — однострочная сводка результата
+  (`tool_summary_chars`), для `delegate` — `source="subagent"`. Новые
+  сообщения — суффикс `result.messages` после переданной истории (при `resume`
+  новый `user` не дублируется). Запись best-effort: ошибка журнала даёт
+  WARNING без текста сообщения и не роняет ход. `SCHEMA_VERSION` `state.db`
+  остаётся 2, таблица `messages` не менялась; добавлены аддитивные
+  `message_meta`, `session_summaries` + FTS5 и триграммы.
+- **Саммари сессий (`memory/session_summary.py`, без LLM).** Детерминированный
+  текст фиксированного порядка: `Сессия`, `Источник`, `Период`, `Тема`
+  (первые запросы user + ключевые слова), `Участники`, `Что сделано`
+  (инструменты, файлы, ссылки), `Открытые вопросы`, `Факты`. Собирается после
+  записи хода, по `sessions summary`, при дренаже gateway и лениво в recall;
+  хранится в `session_summaries`.
+- **Recall (`memory/recall.py`).** Понимает окно времени (RU/EN/ISO:
+  «сегодня», «вчера», «позавчера», «N дней назад», «неделю назад», «на прошлой
+  неделе», `YYYY-MM-DD`) или ищет по FTS саммари и сообщений; scope — `ALL`
+  (операторский CLI), `LOCAL` (CLI/TUI/chat) или `source_key` (gateway-чат).
+  Блок «Из прошлых сессий:» (дата, источник, число сообщений, тема/что
+  сделано, редакция, бюджет `recall_budget_chars`) впрыскивается в
+  пользовательское сообщение вместе с карточкой источника и фактами;
+  системный промпт байт-стабилен.
+- **Память источников (`memory/sources.py` → `<профиль>/sources.db`).**
+  Таблицы `sources`, `participants`, `source_events`, `source_notes`,
+  `source_meta`; ключ `source_key = "<platform>:<chat_type>:<chat_id>"`.
+  Текст сообщений в `sources.db` **не хранится** — только id, имена/username,
+  счётчики, метки времени, события и заметки. Gateway наполняет источник и
+  участников на каждое нормализованное событие до фильтра адресации; MAX
+  `bot_added`/`bot_removed` и Telegram `my_chat_member`/`chat_member` пишут
+  события и `bot_added_at`/`bot_removed_at`; `chat_info` запрашивается один раз
+  на новый источник (таймаут 5 с, повтор не чаще 24 ч). Роли участников —
+  `role="unknown"` (списки ролей по сети не запрашиваются). CLI/TUI в
+  `sources.db` не регистрируются.
+- **Инструменты `source_note` и `source_read`** появляются в наборе инструментов
+  только при `memory.sources.enabled` и работают только в gateway-чате:
+  `source_note(key, value)` — заметка о текущем чате, `source_read(query?,
+  limit?)` — карточка, участники и заметки текущего чата. Вне чата — JSON
+  `{"error": ...}`.
+
+**Как пользоваться (CLI).**
+
+```bash
+prokop sessions summary <session_id>            # собрать/показать саммари
+prokop sessions summary <session_id> --refresh  # пересобрать принудительно
+prokop sessions recall "что делал 3 дня назад"  # прошлые сессии по окну/FTS
+prokop sessions recall "httpx" --limit 3 --json # поиск по FTS, машиночитаемо
+prokop sessions prune --days 30                 # удалить старый журнал и саммари
+
+prokop memory sources list                      # источники (чаты/каналы)
+prokop memory sources list --platform max
+prokop memory sources show max:group:-100500    # карточка, участники, заметки
+prokop memory sources show 123456 --platform telegram
+prokop memory sources note max:group:-100500 тема "разбор релиза"
+prokop memory forget --source max:group:-100500 # забыть источник целиком
+prokop memory search httpx --json               # + journal/journal_count/summaries
+prokop doctor                                   # read-only чек «память 3.0»
+```
+
+`memory search --json` по-прежнему возвращает `records` и `count` записей
+памяти, а дополнительно — `journal`, `journal_count` и `summaries` из журнала и
+саммари (поиск по `state.db` не создаёт БД). `sessions show --json` содержит
+`meta` и `summary`.
+
+**Семантика забывания.** `memory forget --source <source_key|chat_id>
+[--platform]` очищает источник/участников/события/заметки в `sources.db`,
+сообщения и `message_meta`/саммари этого `source_key`, а также scoped-факты;
+если источника нет — нули без создания БД. `memory forget --all` сохраняет
+W2-семантику: `removed == {"jsonl": …, "index": …, "messages": …}`,
+`messages.content` физически не удаляется, но дополнительно очищаются
+`session_summaries`/FTS/`message_meta` и `sources.db` (`cleaned` в JSON).
+`--purge` используется только с `--all` и дополнительно физически удаляет
+журнальные сообщения и саммари. `sessions prune --days N` удаляет старые
+сообщения журнала и саммари и перестраивает FTS.
+
+**Изоляция, приватность, редакция.** В gateway-чате `memory_save` сохраняет
+факт со `source=current_source_key`, вне gateway — глобальный факт.
+`memory_search`/`prefetch`/кандидаты фильтруют по `allowed_sources`:
+группа/канал/ЛС видит `{None, "", свой source_key}`, CLI/TUI/chat — только
+`{None, ""}`; операторский `memory search` смотрит всё. Саммари в prefetch:
+группа/канал — только свой `source_key`, `LOCAL`/CLI — `source_key IS NULL`,
+ЛС — NULL и текущий DM. Секреты и ПДн (токены, `sk-…`, `token=…`, e-mail,
+телефон) маскируются при записи журнала, заметок, саммари и recall; логи не
+содержат текста сообщений и токенов. Карточка источника впрыскивается в
+группы/каналы при `inject: true`, в ЛС — только при `inject_dm: true`;
+размеры блоков ограничены бюджетами.
+
+**Что не входит в 0.19.0:** LLM-саммаризация, embeddings, rerank и
+семантический поиск; web-UI и TUI-экраны источников/саммари; межпрофильный
+обмен; отдельные сессии субагентов (в журнал родителя идёт tool-сводка
+`delegate` с `source="subagent"`); ходы `graph` через `GraphRunner` журнал не
+пишут (журнал ведут CLI turn/chat, TUI, gateway и `tasks`); медиа-источники и
+голос. Vision-слот `auxiliary.vision` — отдельная подсистема, к памяти 3.0
+не относится.
 
 ### Адаптер платформы (Telegram, MAX и VK)
 ```python
@@ -1729,7 +1869,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 3906 passed, 3 skipped
+python -m pytest tests -q        # 4117 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

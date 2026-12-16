@@ -26,6 +26,11 @@
 - `skills` — навыки (процедурная память): структура, доступ, самоулучшение,
   куратор жизненного цикла;
 - `memory` — постоянная память: контракт провайдеров, менеджер, впрыск контекста;
+- **память 3.0 (0.19.0, opt-in)** — журнал сообщений всех источников
+  (`TurnJournal` → `state.db`), детерминированные саммари сессий без LLM,
+  recall прошлых сессий («что делал 3 дня назад»), память источников
+  (`sources.db`: чаты/каналы/участники/заметки), scoped-факты и
+  `memory.sessions`/`memory.sources`;
 - `store` — хранилище сессий (SQLite + FTS5) и полнотекстовый поиск;
 - `providers` — слой модельных провайдеров (профили, реестр, смена модели без правки кода);
 - `transport` — транспорт вызовов модели (режим `chat_completions`);
@@ -132,6 +137,8 @@ prokop mcp list|tools|call           # внешние MCP-серверы
 prokop checkpoints list|create|restore|prune   # снимки состояния и откат
 prokop security show|check|audit     # политики безопасности и журнал решений
 prokop memory list|search|forget     # постоянная память профиля
+prokop memory sources list|show|note # память источников (0.19.0, opt-in)
+prokop sessions summary <id> | recall <запрос> | prune --days N  # память 3.0
 prokop graph validate|run|resume|show   # граф шагов: проверка, запуск, продолжение
 prokop tasks add|list|show|run|resume|pause|cancel|retry|recover   # очередь задач (opt-in)
 prokop docs build --input file.md --out report.pdf --format pdf --title "Отчёт"
@@ -486,6 +493,84 @@ memory:
 проекте). Наблюдение: `prokop memory list|search|forget`. Неизвестное имя
 провайдера даёт предупреждение и оставляет встроенную память.
 
+### Память 3.0 (0.19.0, opt-in)
+
+В 0.19.0 добавлена память 3.0 — **выключена по умолчанию**
+(`memory.sessions.enabled: false`, `memory.sources.enabled: false`): без новых
+ключей поведение 0.18.1 байт-в-байт, а набор инструментов памяти прежний
+(`memory_save`, `memory_search`, `memory_forget`). Включается конфигом:
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+memory:
+  sessions:
+    enabled: true            # журнал сообщений, саммари сессий, recall
+    journal: true
+    summaries: true
+    summary_max_chars: 1200
+    recall_limit: 5
+    recall_budget_chars: 800
+    tool_summary_chars: 600
+    message_max_chars: 20000
+    max_messages_per_session: 5000
+    retention_days: 0        # 0 — без автоочистки
+  sources:
+    enabled: true            # память чатов/каналов (gateway)
+    inject: true             # карточка источника в группы/каналы
+    inject_dm: false         # карточка в ЛС
+    prompt_budget_chars: 600
+    max_participants_in_prompt: 10
+    max_sources: 500
+    max_participants: 2000
+    chat_info: true          # один chat_info на новый источник
+    retention_days: 0
+```
+
+Что умеет:
+
+- **журнал сообщений всех источников** (`TurnJournal`): роли
+  `user`/`assistant`/`tool`, метаданные source/channel/chat_type/chat_id/
+  thread_id/author в `message_meta` (`state.db`, аддитивные таблицы; схема v2
+  не поднята, `messages` не менялась), редакция секретов/ПДн, лимиты,
+  best-effort запись; `delegate` → tool-сводка с `source="subagent"`;
+- **саммари сессий без LLM** (`memory/session_summary.py`): разделы
+  `Сессия`/`Источник`/`Период`/`Тема`/`Участники`/`Что сделано`/`Открытые
+  вопросы`/`Факты`, детерминированно; `session_summaries` + FTS/триграммы;
+- **recall** (`memory/recall.py`): окно времени RU/EN/ISO («3 дня назад»,
+  «вчера», «на прошлой неделе»), FTS, scope `ALL`/`LOCAL`/`source_key`, блок
+  «Из прошлых сессий:» в `<memory-context>` (промпт байт-стабилен);
+- **память источников** (`memory/sources.py` → `sources.db`): источники,
+  участники (`role="unknown"`), события (`bot_added`/`bot_removed` MAX,
+  `my_chat_member` Telegram), заметки; текст сообщений не хранится; `chat_info`
+  один раз на источник (5 с, кулдаун 24 ч); инструменты `source_note(key,
+  value)` и `source_read(query?, limit?)` только при `sources.enabled` и
+  только в gateway-чате;
+- **scope/приватность**: `memory_records.source`, `allowed_sources` (группа
+  видит свои и глобальные факты, CLI/TUI — только локальные), изоляция
+  групп/каналов/ЛС/CLI, редакция секретов и ПДн.
+
+Команды:
+
+```bash
+prokop sessions summary <session_id> [--refresh]
+prokop sessions recall "что делал 3 дня назад" [--limit 5] [--json]
+prokop sessions prune --days 30
+prokop memory sources list [--platform max]
+prokop memory sources show <source_key|chat_id> [--platform]
+prokop memory sources note <source_key|chat_id> <key> <value>
+prokop memory forget --source <source_key|chat_id> [--platform]
+prokop memory forget --all [--purge]   # --all: W2-семантика removed={jsonl,index,messages},
+                                       # messages.content не удаляется; --purge удаляет журнал
+prokop memory search <запрос> --json   # + journal, journal_count, summaries
+prokop doctor                          # read-only чек «память 3.0»
+```
+
+Границы 0.19.0: без LLM-саммаризации/embeddings/rerank/семантического поиска,
+без web-UI/TUI-экранов, без межпрофильного обмена, без отдельных сессий
+субагентов, без медиа-источников/голоса; ходы `graph` через `GraphRunner`
+журнал не пишут (его ведут CLI turn/chat, TUI, gateway и `tasks`). Подробнее —
+`docs/GUIDE.md`, раздел «Память 3.0».
+
 ## Адаптеры платформ
 
 Реализованы три адаптера поверх HTTP-API платформ (`httpx`, без новых
@@ -717,7 +802,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **3906 passed**, 3 skipped (собрано 3909; на Linux/macOS — 2 skipped).
+На момент публикации — **4117 passed**, 3 skipped (собрано 4120; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

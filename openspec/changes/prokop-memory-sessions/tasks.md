@@ -14,7 +14,7 @@
   `openspec/changes/prokop-memory-sessions/{proposal.md,design.md,tasks.md,specs/memory/spec.md,specs/store/spec.md,specs/gateway/spec.md,specs/cli/spec.md,.openspec.yaml}`;
   код не менять. Проверка: `openspec validate --all --strict` → valid.
 
-- [ ] T03. **Store/journal (M).** `src/prokop/store/journal.py` (`TurnJournal`:
+- [x] T03. **Store/journal (M).** `src/prokop/store/journal.py` (`TurnJournal`:
   запись хода, suffix после history, редакция/лимиты, `ensure_session`, meta,
   `delegate→subagent`, опциональный `summary_updater`),
   `src/tests/test_store_journal.py`; `store/sessions.py` (аддитивные
@@ -25,7 +25,7 @@
   tests/test_store.py tests/test_search_index.py tests/test_memory_forget.py -q`
   → passed; `PRAGMA user_version == 2`; повторное открытие v2 идемпотентно.
 
-- [ ] T04. **Память источников (M).** `src/prokop/memory/sources.py`
+- [x] T04. **Память источников (M).** `src/prokop/memory/sources.py`
   (`SourceStore`, `SourceMemory`: `source_key`, `observe_event`,
   `record_system_event`, `apply_chat_info`, `needs_chat_info`, `set_note`,
   `notes`, `get_source`, `list_sources`, `forget_source`, `forget_all`,
@@ -34,7 +34,7 @@
   переживает рестарт; `render_card` ≤ бюджета, редакция; `forget_source` чистит
   все 4 таблицы; без текста сообщений.
 
-- [ ] T05. **Саммари и recall (M).** `src/prokop/memory/session_summary.py`
+- [x] T05. **Саммари и recall (M).** `src/prokop/memory/session_summary.py`
   (`SessionSummaryData`, `summarize`, `update_session_summary`),
   `src/prokop/memory/recall.py` (`parse_time_window`, `recall`,
   `format_recall_block`, scope), `src/tests/test_memory_summary.py`,
@@ -42,7 +42,7 @@
   Проверка: passed; `summarize` дважды одинаковая строка; разделы;
   `parse_time_window("что делал 3 дня назад", now, "UTC")` → сутки `now-3d`.
 
-- [ ] T06. **Gateway origin/observe (M).** `src/prokop/gateway/origin.py`
+- [x] T06. **Gateway origin/observe (M).** `src/prokop/gateway/origin.py`
   (`TurnOrigin`, `bind_turn_origin`/`current_turn_origin`/`reset_turn_origin`,
   `origin_from_session_key`), `src/tests/test_gateway_origin.py`,
   `src/tests/test_gateway_source_memory.py`; `gateway/events.py`
@@ -57,7 +57,7 @@
   2 авторов → `sources.title`, `message_count=2`, 2 участника; `chat_info`
   ровно 1 вызов; `normalize(bot_added) is None`; `bot_added_at`/событие.
 
-- [ ] T07. **Scoped-факты (M).** `src/tests/test_memory_scoped.py`;
+- [x] T07. **Scoped-факты (M).** `src/tests/test_memory_scoped.py`;
   `memory/store.py` (nullable `source` идемпотентным ALTER,
   `insert_record`/`migrate_jsonl`/`candidates`/`iter_active` с
   `allowed_sources`, `fingerprint_of(..., source="")`, counts),
@@ -66,7 +66,7 @@
   `factory.py`. Проверка: passed; `source="max:group:-100"` не видна в
   `allowed_sources=[None,""]`, видна при своём; `schema_version == 2`.
 
-- [ ] T08. **File provider/factory (M).** `src/tests/test_memory_provider_sessions.py`;
+- [x] T08. **File provider/factory (M).** `src/tests/test_memory_provider_sessions.py`;
   `memory/file_provider.py` (`init` читает scope/session; `prefetch_parts`
   добавляет карточку источника и recall; фильтр фактов по scope; `memory_save`
   scope в gateway-чате; при `sources.enabled` инструменты
@@ -78,7 +78,7 @@
   enabled в группе prefetch содержит «Источник:»/«Из прошлых сессий:», не
   содержит чужую группу; `source_note` вне чата — JSON error.
 
-- [ ] T09. **CLI wiring и TUI (M).** `src/tests/test_journal_cli_wiring.py`,
+- [x] T09. **CLI wiring и TUI (M).** `src/tests/test_journal_cli_wiring.py`,
   `src/tests/test_tui_journal.py`; `cli/commands.py` (`run_turn_once`: init
   памяти с session_id/home/platform/agent_context; `TurnJournal.record_turn`/
   summary updater при enabled; `_turn_async`; `_record_turn_usage(...,
@@ -91,7 +91,7 @@
   `test_turn_records_usage_in_store` зелёные; сломанный
   `session_store_factory` не роняет ход.
 
-- [ ] T10. **CLI команды (M).** `src/tests/test_cli_memory_sessions.py`,
+- [x] T10. **CLI команды (M).** `src/tests/test_cli_memory_sessions.py`,
   `src/tests/test_cli_sources.py`; `cli/main.py` (парсеры `sessions
   summary|recall|prune`, `memory sources list|show|note`, `memory forget
   --source/--platform/--purge`), `cli/commands.py` (`sessions_summary`,
@@ -104,14 +104,14 @@
   `memory forget --all --json` сохраняет `removed == {jsonl,index,messages}`;
   `memory forget --source` чистит; `doctor` exit 0 и не создаёт БД.
 
-- [ ] T11. **Приёмка (тестировщик, M).** `src/tests/test_acceptance_memory_019.py`
+- [x] T11. **Приёмка (тестировщик, M).** `src/tests/test_acceptance_memory_019.py`
   (все источники ходов, идемпотентность, детерминизм саммари, «3 дня назад»,
   MAX-группа через MockTransport + рестарт, изоляция групп, редакция/логи,
   лимиты, opt-in/0.18-совместимость, отсутствие сети). Код не править — при
-  дефекте вернуть кодеру. Приёмка: `pytest tests -q` → passed ≥ 3906+новые,
-  0 failed, 3 skipped.
+  дефекте вернуть кодеру. Приёмка: `pytest tests -q` → **4117 passed,
+  3 skipped, 0 failed** (собрано 4120; +211 к 0.18.1).
 
-- [ ] T12. **Доки и версия (M).** `docs/EVOLUTION.md` (запись 19 / 0.19.0,
+- [x] T12. **Доки и версия (M).** `docs/EVOLUTION.md` (запись 19 / 0.19.0,
   пункт 8 «Session recall…», порядок строк таблицы «Этапы»: 16, 17, 18, 18.1,
   19), `docs/PRODUCT_SPEC.md` (версия 0.19.0, новые разделы, недостающие
   блоки `learning`, `orchestrator`, `routing`, `voice`, `checkpoints`,

@@ -153,6 +153,20 @@
 > нет, авто-приветствия на `bot_added` нет, один бот на токен, права
 > администратора канала нужны, квота MAX 30 rps / 2 msg/s. 3905 passed,
 > 3 skipped.
+>
+> **Примечание (2026-12-17, релиз 0.19.0):** **память 3.0** сделана
+> (`prokop-memory-sessions`, opt-in `memory.sessions`/`memory.sources`, по
+> умолчанию `enabled: false`): журнал сообщений всех источников `TurnJournal`
+> (`state.db`: `message_meta`, `session_summaries` + FTS/триграммы, схема v2
+> не поднята), саммари сессий без LLM, recall («что делал 3 дня назад»),
+> память источников (`sources.db`: источники/участники/события/заметки, без
+> текста сообщений), scope/приватность (`memory_records.source`,
+> `allowed_sources`), CLI `sessions summary|recall|prune`, `memory
+> sources list|show|note`, `memory forget --source|--platform|--purge`,
+> `memory search --json` + журнал/саммари, `doctor` чек «память 3.0».
+> Вне 0.19.0: LLM-саммаризация/embeddings/rerank, web-UI/TUI-экраны,
+> межпрофильный обмен, отдельные сессии субагентов, медиа/голос; `graph`-ходы
+> журнал не пишут. **4117 passed, 3 skipped** (собрано 4120).
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
