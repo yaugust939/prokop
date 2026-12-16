@@ -110,6 +110,24 @@ bot_started:<chat_id>:<timestamp>` при наличии timestamp, иначе `
 адаптер/ошибка → `{"error": ...}`; логи без содержимого. Успех:
 `{"ok": true, "path", "chat_id", "platform"}`.
 
+### D6a. Загрузка вложений MAX: multipart без ручного Content-Type и ретраи
+
+`MaxAdapter.send_media` загружает файл на выданный `upload_url` через
+`files={"data": (safe_filename(имя), handle, MIME-тип)}` без ручного
+заголовка `Content-Type`: `httpx` сам формирует
+`multipart/form-data; boundary=…`, иначе сервер MAX не разбирает тело.
+MIME-тип части — по расширению (`application/pdf` для PDF, иначе
+`application/octet-stream`). Имя файла обрезается до 200 символов с
+сохранением расширения (`safe_filename`). Токен извлекается из прямого поля
+`token`, форм с `fileId`/`url` и `photos.photoIds` (словарь `token` или
+словарь значений с токеном). Отправка сообщения с вложением повторяется при
+ответе с `attachment.not.ready` / `errors.process.attachment.file.not.processed`
+(400 или 200 с `success: false`) с задержками `(5, 15, 45, 90)` секунд;
+`media_ready_delays` и `sleep_fn` инжектируются в `MaxAdapter.__init__`
+(по умолчанию `asyncio.sleep`, без блокировки цикла). После исчерпания
+повторов возвращается `SendResult.failure` с деталью без тела ответа и
+токена. Прочие ошибки не ретраятся. Токен и содержимое файла не логируются.
+
 ### D7. Навык `max-community`
 
 Шаблон `docs/skills/max-community/SKILL.md` с frontmatter `name`,

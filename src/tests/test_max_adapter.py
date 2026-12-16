@@ -19,11 +19,15 @@ from prokop.gateway.adapters import ErrorCategory, SendError, is_retryable, spli
 from prokop.gateway.events import MessageType
 from prokop.gateway.max import (
     DEFAULT_BASE_URL,
+    DEFAULT_MEDIA_READY_DELAYS,
+    MAX_FILENAME_LIMIT,
     MaxAdapter,
+    _extract_token,
     error_category,
     message_mid,
     recipient_params,
     resolve_chat_type,
+    safe_filename,
     upload_type_for,
 )
 
@@ -1153,3 +1157,254 @@ def test_send_media_group_uses_chat_id_and_caption(tmp_path):
     attachment = recorder.json_bodies[-1]["attachments"][0]
     assert attachment["type"] == "file"
     assert attachment["text"] == "подпись"
+
+
+# --- загрузка вложений MAX: multipart, имя, токен, ретраи not.ready ---------
+
+
+def _upload_request(recorder: Recorder) -> httpx.Request:
+    for request in recorder.requests:
+        if str(request.url).startswith("https://upload.example/"):
+            return request
+    raise AssertionError("запрос загрузки файла не найден")
+
+
+def test_send_media_upload_has_multipart_boundary(tmp_path):
+    file_path = tmp_path / "документ.pdf"
+    file_path.write_bytes(b"pdf-data")
+    adapter, recorder = make_adapter(upload_router())
+
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is True
+    upload_request = _upload_request(recorder)
+    content_type = upload_request.headers.get("content-type", "")
+    assert content_type.startswith("multipart/form-data")
+    assert "boundary=" in content_type
+    body_text = upload_request.content.decode("utf-8", errors="ignore")
+    assert 'name="data"' in body_text
+    assert 'filename="документ.pdf"' in body_text
+    assert "content-type: application/pdf" in body_text.lower()
+
+
+def test_file_content_type_for_pdf_and_unknown():
+    from prokop.gateway.max import file_content_type
+
+    assert file_content_type("report.pdf") == "application/pdf"
+    assert file_content_type("photo.png") == "image/png"
+    assert file_content_type("data.unknown-ext") == "application/octet-stream"
+
+
+def test_safe_filename_truncates_to_limit_preserving_suffix():
+    assert MAX_FILENAME_LIMIT == 200
+    assert safe_filename("отчёт.pdf") == "отчёт.pdf"
+
+    long_name = "a" * 250 + ".pdf"
+    safe = safe_filename(long_name)
+    assert len(safe) == MAX_FILENAME_LIMIT
+    assert safe.endswith(".pdf")
+    assert safe.startswith("a")
+
+    no_suffix = safe_filename("b" * 300)
+    assert len(no_suffix) == MAX_FILENAME_LIMIT
+
+
+def test_send_media_upload_uses_truncated_filename(tmp_path, monkeypatch):
+    import prokop.gateway.max as max_module
+
+    monkeypatch.setattr(max_module, "MAX_FILENAME_LIMIT", 20)
+    name = "очень-длинное-имя-файла-для-проверки.pdf"
+    assert len(name) > 20
+    file_path = tmp_path / name
+    file_path.write_bytes(b"data")
+    expected = safe_filename(name)
+    assert len(expected) == 20
+    assert expected.endswith(".pdf")
+
+    adapter, recorder = make_adapter(upload_router())
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is True
+    content = _upload_request(recorder).content
+    assert expected.encode("utf-8") in content
+    assert name.encode("utf-8") not in content
+
+
+def test_extract_token_supports_all_upload_response_forms():
+    assert _extract_token({"token": "t1"}) == "t1"
+    assert _extract_token({"fileId": "f1", "token": "t2"}) == "t2"
+    assert _extract_token({"url": "https://upload.example/x", "token": "t3"}) == "t3"
+    assert _extract_token({"photos": {"photoIds": {"token": "t4"}}}) == "t4"
+    assert (
+        _extract_token({"photos": {"photoIds": {"photo-1": {"token": "t5"}}}})
+        == "t5"
+    )
+    assert _extract_token({}) is None
+    assert _extract_token({"photos": {"photoIds": {}}}) is None
+
+
+def test_send_media_token_from_photo_ids_mapping(tmp_path):
+    file_path = tmp_path / "photo.png"
+    file_path.write_bytes(b"png")
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/uploads" in url:
+            return httpx.Response(
+                200, json={"url": "https://upload.example/media"}
+            )
+        if url.startswith("https://upload.example/"):
+            return httpx.Response(
+                200,
+                json={"photos": {"photoIds": {"p-1": {"token": "map-token"}}}},
+            )
+        return httpx.Response(200, json={"message": {"body": {"mid": "photo-1"}}})
+
+    adapter, recorder = make_adapter(responder)
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is True
+    attachment = recorder.json_bodies[-1]["attachments"][0]
+    assert attachment["type"] == "image"
+    assert attachment["payload"]["token"] == "map-token"
+
+
+class SleepRecorder:
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+
+def _not_ready_adapter(tmp_path, first_failure_response, *, delays=(5.0, 15.0)):
+    file_path = tmp_path / "doc.pdf"
+    file_path.write_bytes(b"data")
+    calls = {"messages": 0}
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/uploads" in url:
+            return httpx.Response(
+                200, json={"url": "https://upload.example/media", "token": "up-tok"}
+            )
+        if url.startswith("https://upload.example/"):
+            return httpx.Response(200, json={"token": "up-tok"})
+        calls["messages"] += 1
+        if calls["messages"] == 1:
+            return first_failure_response
+        return httpx.Response(200, json={"message": {"body": {"mid": "media-1"}}})
+
+    snooze = SleepRecorder()
+    recorder = Recorder(responder)
+    adapter = MaxAdapter(
+        TOKEN,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(recorder)),
+        media_ready_delays=delays,
+        sleep_fn=snooze,
+    )
+    return adapter, file_path, calls, snooze, recorder
+
+
+def test_default_media_ready_delays_are_graded():
+    assert DEFAULT_MEDIA_READY_DELAYS == (5.0, 15.0, 45.0, 90.0)
+
+
+def test_send_media_retries_attachment_not_ready(tmp_path):
+    adapter, file_path, calls, snooze, _ = _not_ready_adapter(
+        tmp_path,
+        httpx.Response(400, json={"message": "attachment.not.ready"}),
+    )
+
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is True
+    assert result.message_id == "media-1"
+    assert calls["messages"] == 2
+    assert snooze.delays == [5.0]
+
+
+def test_send_media_retries_file_not_processed_success_false(tmp_path):
+    adapter, file_path, calls, snooze, _ = _not_ready_adapter(
+        tmp_path,
+        httpx.Response(
+            200,
+            json={
+                "success": False,
+                "code": "errors.process.attachment.file.not.processed",
+                "message": "errors.process.attachment.file.not.processed",
+            },
+        ),
+    )
+
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is True
+    assert calls["messages"] == 2
+    assert snooze.delays == [5.0]
+
+
+def test_send_media_attachment_not_ready_exhausts_retries(tmp_path):
+    file_path = tmp_path / "doc.pdf"
+    file_path.write_bytes(b"data")
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/uploads" in url:
+            return httpx.Response(
+                200, json={"url": "https://upload.example/media", "token": "up-tok"}
+            )
+        if url.startswith("https://upload.example/"):
+            return httpx.Response(200, json={"token": "up-tok"})
+        return httpx.Response(400, json={"message": "attachment.not.ready"})
+
+    calls = {"messages": 0}
+
+    def counting(request: httpx.Request) -> httpx.Response:
+        if "/messages" in str(request.url):
+            calls["messages"] += 1
+        return responder(request)
+
+    snooze = SleepRecorder()
+    recorder = Recorder(counting)
+    adapter = MaxAdapter(
+        TOKEN,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(recorder)),
+        media_ready_delays=(1.0, 2.0),
+        sleep_fn=snooze,
+    )
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is False
+    assert "вложение не готово" in (result.detail or "")
+    assert "up-tok" not in (result.detail or "")
+    assert calls["messages"] == 3
+    assert snooze.delays == [1.0, 2.0]
+
+
+def test_send_media_other_400_is_not_retried(tmp_path):
+    adapter, file_path, calls, snooze, _ = _not_ready_adapter(
+        tmp_path,
+        httpx.Response(400, json={"message": "bad request"}),
+    )
+
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is False
+    assert result.error is ErrorCategory.INVALID
+    assert calls["messages"] == 1
+    assert snooze.delays == []
+
+
+def test_send_media_401_is_not_retried(tmp_path):
+    adapter, file_path, calls, snooze, _ = _not_ready_adapter(
+        tmp_path,
+        httpx.Response(401, json={"message": "unauthorized"}),
+    )
+
+    result = run(adapter.send_media("100", str(file_path)))
+
+    assert result.ok is False
+    assert result.error is ErrorCategory.AUTH
+    assert calls["messages"] == 1
+    assert snooze.delays == []

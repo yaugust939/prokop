@@ -13,13 +13,20 @@
   пользователя; поддерживается явный префикс `user:<id>`;
 - действие «набор текста» доступно только в групповых чатах;
 - медиа загружается в два шага: `POST /uploads` выдаёт ссылку и токен,
-  файл загружается по ссылке, затем токен прикладывается к сообщению.
+  файл загружается по ссылке (multipart/form-data с boundary выставляет сам
+  HTTP-клиент; ручной Content-Type без boundary ломает разбор), затем токен
+  прикладывается к сообщению. Имя файла обрезается до 200 символов с
+  сохранением расширения; отправка вложения повторяется с backoff, если
+  платформа отвечает `attachment.not.ready` / `errors.process.attachment.file.not.processed`.
 
 Клиент `httpx` инжектируется — тесты подменяют транспорт и не выходят в сеть.
 """
 
 from __future__ import annotations
 
+import asyncio
+import mimetypes
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Optional
 
@@ -97,6 +104,18 @@ ATTACHMENT_TYPES: dict[str, MessageType] = {
 #: Префикс получателя-пользователя (MAX различает чат и пользователя).
 USER_PREFIX = "user:"
 
+#: Лимит длины имени файла на платформе MAX (символов).
+MAX_FILENAME_LIMIT = 200
+
+#: Задержки повторов отправки вложения, пока платформа обрабатывает файл.
+DEFAULT_MEDIA_READY_DELAYS: tuple[float, ...] = (5.0, 15.0, 45.0, 90.0)
+
+#: Признаки ответа платформы «вложение ещё не готово».
+_ATTACHMENT_NOT_READY_MARKERS = (
+    "attachment.not.ready",
+    "errors.process.attachment.file.not.processed",
+)
+
 
 def error_category(status: int) -> ErrorCategory:
     """Категория ошибки контракта по коду ответа платформы."""
@@ -114,6 +133,12 @@ def error_category(status: int) -> ErrorCategory:
 def upload_type_for(path: str | Path) -> str:
     """Тип вложения платформы по расширению файла."""
     return MEDIA_TYPES.get(Path(path).suffix.lower(), "file")
+
+
+def file_content_type(path: str | Path) -> str:
+    """MIME-тип части multipart для файла (PDF → ``application/pdf``)."""
+    guessed, _encoding = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
 
 
 def recipient_params(chat_id: str) -> dict[str, Any]:
@@ -158,18 +183,42 @@ def _detail(response: httpx.Response) -> str:
     return str(body.get("message") or body.get("code") or f"HTTP {response.status_code}")
 
 
+def safe_filename(name: str) -> str:
+    """Укоротить имя файла до лимита MAX (200 символов), сохраняя расширение."""
+    value = (name or "file").strip() or "file"
+    if len(value) <= MAX_FILENAME_LIMIT:
+        return value
+    suffix = Path(value).suffix
+    keep = MAX_FILENAME_LIMIT - len(suffix)
+    if keep <= 0:
+        return value[:MAX_FILENAME_LIMIT]
+    return f"{value[:keep]}{suffix}"
+
+
 def _extract_token(body: dict[str, Any]) -> Optional[str]:
-    """Токен вложения: платформа отдаёт его в разных местах для разных типов."""
+    """Токен вложения из ответа платформы.
+
+    Формы ответа различаются по типу вложения: ``{"token": ...}`` (в том числе
+    вместе с ``fileId``/``url``) и ``{"photos": {"photoIds": ...}}``, где
+    ``photoIds`` — либо словарь с ``token``, либо словарь значений с токеном.
+    """
+    if not isinstance(body, dict):
+        return None
     direct = body.get("token")
-    if isinstance(direct, str) and direct:
-        return direct
+    if direct is not None and str(direct):
+        return str(direct)
     photos = body.get("photos")
     if isinstance(photos, dict):
         ids = photos.get("photoIds")
         if isinstance(ids, dict):
             nested = ids.get("token")
-            if isinstance(nested, str) and nested:
-                return nested
+            if nested is not None and str(nested):
+                return str(nested)
+            for value in ids.values():
+                if isinstance(value, dict):
+                    token = value.get("token")
+                    if token is not None and str(token):
+                        return str(token)
     return None
 
 
@@ -215,6 +264,8 @@ class MaxAdapter(PlatformAdapter):
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         client: Optional[httpx.AsyncClient] = None,
+        media_ready_delays: Sequence[float] = DEFAULT_MEDIA_READY_DELAYS,
+        sleep_fn: Optional[Callable[[float], Awaitable[Any]]] = None,
     ) -> None:
         if not token:
             raise ValueError("не задан токен бота MAX")
@@ -227,6 +278,12 @@ class MaxAdapter(PlatformAdapter):
         self.bot: dict[str, Any] = {}
         #: Указатель продолжения длинного опроса.
         self.marker: Optional[int] = None
+        #: Задержки повторов отправки вложения, пока файл обрабатывается.
+        self.media_ready_delays: tuple[float, ...] = tuple(
+            max(float(delay), 0.0) for delay in media_ready_delays
+        )
+        #: Функция ожидания (инжектируется в тестах вместо реального сна).
+        self.sleep_fn: Callable[[float], Awaitable[Any]] = sleep_fn or asyncio.sleep
 
     @property
     def cursor(self) -> Optional[int]:
@@ -413,12 +470,16 @@ class MaxAdapter(PlatformAdapter):
             )
 
         token = _extract_token(body)
+        upload_name = safe_filename(file_path.name)
+        part_type = file_content_type(file_path)
         try:
             with open(file_path, "rb") as handle:
+                # Заголовок multipart/form-data с boundary выставляет сам
+                # httpx: ручной «multipart/form-data» без boundary платформа
+                # не разбирает. Тип части data — по MIME-типу файла.
                 upload = await self._http().post(
                     upload_url,
-                    headers={"Content-Type": "multipart/form-data"},
-                    files={"data": (file_path.name, handle)},
+                    files={"data": (upload_name, handle, part_type)},
                 )
         except httpx.HTTPError as exc:
             return SendResult.failure(ErrorCategory.NETWORK, detail=str(exc))
@@ -442,11 +503,53 @@ class MaxAdapter(PlatformAdapter):
         }
         if caption:
             attachment["text"] = caption
-        return await self._send(
-            "POST",
-            "messages",
-            params=recipient_params(chat_id),
-            json={"attachments": [attachment]},
+        return await self._send_attachment(
+            params=recipient_params(chat_id), attachment=attachment
+        )
+
+    @staticmethod
+    def _attachment_not_ready(response: httpx.Response, body: dict[str, Any]) -> bool:
+        """Ответ платформы означает, что вложение ещё обрабатывается."""
+        pieces = [str(body.get("message") or ""), str(body.get("code") or "")]
+        try:
+            pieces.append(response.text[:4000])
+        except Exception:  # noqa: BLE001 — тело недоступно, проверяем поля
+            pass
+        haystack = " ".join(pieces).lower()
+        return any(marker in haystack for marker in _ATTACHMENT_NOT_READY_MARKERS)
+
+    async def _send_attachment(
+        self,
+        *,
+        params: dict[str, Any],
+        attachment: dict[str, Any],
+    ) -> SendResult:
+        """Отправить сообщение с вложением, повтора при ``attachment.not.ready``."""
+        payload = {"attachments": [attachment]}
+        delays = self.media_ready_delays
+        attempts = len(delays) + 1
+        for attempt in range(attempts):
+            try:
+                response = await self._http().request(
+                    "POST",
+                    self._url("messages"),
+                    params=params,
+                    json=payload,
+                    headers=self._headers,
+                )
+            except httpx.HTTPError as exc:
+                return SendResult.failure(ErrorCategory.NETWORK, detail=str(exc))
+            body = _safe_json(response)
+            result = self._to_result(response)
+            if result.ok:
+                return result
+            if not self._attachment_not_ready(response, body):
+                return result
+            if attempt < len(delays):
+                await self.sleep_fn(delays[attempt])
+        return SendResult.failure(
+            ErrorCategory.TRANSIENT,
+            detail="вложение не готово после повторов (attachment.not.ready)",
         )
 
     # ── входящие ──────────────────────────────────────────────────
