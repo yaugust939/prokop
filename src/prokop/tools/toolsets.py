@@ -31,6 +31,7 @@ TOOL_REGISTRARS = (
     ("prokop.tools.command", "register_tools"),
     ("prokop.web.tools", "register_tools"),
     ("prokop.documents.tool", "register_tools"),
+    ("prokop.tools.chat_file", "register_tools"),
     ("prokop.subagents.tool", "register_tools"),
 )
 
@@ -111,6 +112,14 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         name="documents",
         description="Сборка документов HTML/PDF/DOCX из Markdown (document_create).",
         tools=["document_create"],
+    ),
+    #: Отправка файлов в текущий чат события (send_file). Обычный набор:
+    #: не входит в умолчание, включается через ``toolsets.enabled`` (``chat``).
+    "chat": Toolset(
+        name="chat",
+        description="Отправка файлов в чат (send_file).",
+        includes=["core"],
+        tools=["send_file"],
     ),
     #: Делегирование подзадач субагентам. Набор включается только при
     #: ``subagents.enabled: true``; capability нужна обвязке доступа, чтобы

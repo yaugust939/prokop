@@ -174,11 +174,32 @@ def _extract_token(body: dict[str, Any]) -> Optional[str]:
 
 
 def _display_name(user: Any) -> str:
+    """Отображаемое имя пользователя: ``name``, затем имя/фамилия, затем username."""
     if not isinstance(user, dict):
         return ""
+    name = str(user.get("name") or "").strip()
+    if name:
+        return name
     parts = [user.get("first_name"), user.get("last_name")]
-    name = " ".join(str(part) for part in parts if part)
-    return name or str(user.get("username") or "")
+    full = " ".join(str(part) for part in parts if part).strip()
+    return full or str(user.get("username") or "").strip()
+
+
+def resolve_chat_type(raw: Any, *, is_channel: bool = False) -> str:
+    """Вид чата платформы → вид чата события.
+
+    ``dialog`` → личный диалог, ``channel`` → канал, иное непустое значение
+    (в том числе ``chat`` и неизвестное) → групповой чат. Пустое значение —
+    канал при флаге ``is_channel``, иначе личный диалог.
+    """
+    value = str(raw or "").strip().lower()
+    if not value:
+        return "channel" if is_channel else "dm"
+    if value == "dialog":
+        return "dm"
+    if value == "channel":
+        return "channel"
+    return "group"
 
 
 class MaxAdapter(PlatformAdapter):
@@ -473,7 +494,54 @@ class MaxAdapter(PlatformAdapter):
             return self._normalize_message(update, message)
         if update_type == "message_callback":
             return self._normalize_callback(update)
+        if update_type == "bot_started":
+            return self._normalize_bot_started(update)
+        if update_type in ("bot_added", "bot_removed"):
+            chat_id = update.get("chat_id")
+            chat = update.get("chat")
+            if chat_id is None and isinstance(chat, dict):
+                chat_id = chat.get("chat_id")
+            log.info("MAX: %s chat_id=%s", update_type, chat_id)
+            return None
+        if update_type == "message_edited":
+            return None
         return None
+
+    def _normalize_bot_started(self, update: dict[str, Any]) -> Optional[InboundEvent]:
+        """``bot_started`` → синтетическое событие ``/start`` в личном диалоге."""
+        user = update.get("user") if isinstance(update.get("user"), dict) else {}
+        if not user:
+            sender = update.get("sender") if isinstance(update.get("sender"), dict) else {}
+            user = sender
+        if not user and update.get("user_id") is not None:
+            user = {"user_id": update.get("user_id")}
+        chat_id = update.get("chat_id") or user.get("user_id")
+        if chat_id is None:
+            return None
+        timestamp = update.get("timestamp")
+        event_id = (
+            f"bot_started:{chat_id}:{timestamp}" if timestamp is not None else None
+        )
+        return InboundEvent(
+            text="/start",
+            author=Author(
+                user_id=str(user.get("user_id") or chat_id),
+                name=_display_name(user) or None,
+            ),
+            source=Source(
+                platform=self.platform,
+                chat_type="dm",
+                chat_id=str(chat_id),
+                thread_id=None,
+            ),
+            message_type=MessageType.TEXT,
+            attachments=[],
+            reply_to=None,
+            event_id=event_id,
+            mentions_bot=False,
+            reply_to_bot=False,
+            message_id=None,
+        )
 
     def _normalize_message(
         self, update: dict[str, Any], message: dict[str, Any]
@@ -484,14 +552,20 @@ class MaxAdapter(PlatformAdapter):
         chat_id = recipient.get("chat_id") or update.get("chat_id")
         if chat_id is None:
             return None
-        chat_type = str(
-            recipient.get("chat_type")
-            or ("channel" if update.get("is_channel") else "dialog")
+        chat_type = resolve_chat_type(
+            recipient.get("chat_type"),
+            is_channel=bool(update.get("is_channel")),
         )
 
         sender = message.get("sender")
         if not isinstance(sender, dict):
             sender = update.get("user") if isinstance(update.get("user"), dict) else {}
+
+        # Self-loop: собственное сообщение бота не адресуем и не дедуплицируем.
+        bot_id = self.bot.get("user_id") if isinstance(self.bot, dict) else None
+        sender_id = sender.get("user_id")
+        if bot_id is not None and sender_id is not None and str(sender_id) == str(bot_id):
+            return None
 
         author = Author(
             user_id=str(sender.get("user_id") or recipient.get("user_id") or chat_id),
@@ -499,7 +573,7 @@ class MaxAdapter(PlatformAdapter):
         )
         source = Source(
             platform=self.platform,
-            chat_type=CHAT_KINDS.get(chat_type, "dm"),
+            chat_type=chat_type,
             chat_id=str(chat_id),
             thread_id=None,
         )
@@ -509,6 +583,7 @@ class MaxAdapter(PlatformAdapter):
         message_type, attachments = self._content(body.get("attachments"))
         text = str(body.get("text") or "")
         link = message.get("link")
+        mid = message_mid(message)
 
         return InboundEvent(
             text=text,
@@ -517,9 +592,10 @@ class MaxAdapter(PlatformAdapter):
             message_type=message_type,
             attachments=attachments,
             reply_to=self._reply_to(link),
-            event_id=message_mid(message),
+            event_id=mid,
             mentions_bot=self._mentions_bot(text),
             reply_to_bot=self._reply_to_bot(link),
+            message_id=mid,
         )
 
     def _normalize_callback(self, update: dict[str, Any]) -> Optional[InboundEvent]:
@@ -544,13 +620,19 @@ class MaxAdapter(PlatformAdapter):
             ),
             source=Source(
                 platform=self.platform,
-                chat_type=CHAT_KINDS.get(str(recipient.get("chat_type") or "dialog"), "dm"),
+                chat_type=resolve_chat_type(
+                    recipient.get("chat_type"),
+                    is_channel=bool(update.get("is_channel")),
+                ),
                 chat_id=str(chat_id),
                 thread_id=None,
             ),
             message_type=MessageType.TEXT,
             event_id=str(callback_id) if callback_id is not None else None,
             mentions_bot=self._mentions_bot(text),
+            reply_to_bot=True,
+            message_id=message_mid(message),
+            is_callback=True,
         )
 
     def _mentions_bot(self, text: str) -> bool:

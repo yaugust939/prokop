@@ -100,6 +100,8 @@ class InboundEvent:
     #: Идентификатор сообщения платформы (для цитирования ответа); в конце
     #: dataclass — позиционная совместимость со старыми конструкторами.
     message_id: str | None = None
+    #: Событие — нажатие кнопки (callback): ответ без цитирования исходного.
+    is_callback: bool = False
 
     @property
     def session_key(self) -> str:

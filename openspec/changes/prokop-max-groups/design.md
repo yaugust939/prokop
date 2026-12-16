@@ -57,12 +57,13 @@ user_id)`. Инструменты — декларативные тулсеты 
 элемент не int/str — `ConfigError`; `require_mention` принимает bool,
 строку-флаг или `null`.
 
-### D3. `message_id` в конце `InboundEvent`
+### D3. `message_id` и `is_callback` в конце `InboundEvent`
 
-Поле `message_id: str | None = None` добавляется последним в dataclass:
-позиционные конструкторы и старые потребители не ломаются. Адаптер MAX
-заполняет его из `body.mid` сообщения; для callback — из
-`update.message.body.mid`, если объект есть. Рантайм передаёт `reply_to`
+Поля `message_id: str | None = None` и `is_callback: bool = False`
+добавляются последними в dataclass: позиционные конструкторы и старые
+потребители не ломаются. Адаптер MAX заполняет `message_id` из `body.mid`
+сообщения; для callback — из `update.message.body.mid`, если объект есть, и
+ставит `is_callback=True`, чтобы ответ на нажатие кнопки уходил без ссылки. Рантайм передаёт `reply_to`
 только адаптерам, принимающим этот аргумент; MAX уже поддерживает
 `link={"type": "reply", "mid": ...}` и ставит ссылку только на первую часть.
 Синтетическое `/start` от `bot_started` и callback уходят без ссылки.
@@ -104,7 +105,7 @@ bot_started:<chat_id>:<timestamp>` при наличии timestamp, иначе `
 только в чате"}`. Ограничения: путь только внутри `workspace_root()` (без
 `..`, NUL и абсолютных путей вне корня), файл существует и обычный, секретные
 имена (`.env`, `id_rsa`, `credentials` и производные) запрещены, размер ≤ 50
-МБ, подпись ≤ 4000 символов. Вызов —
+МБ, подпись ≤ 1024 символов. Вызов —
 `await adapter.send_media(chat_id, path, caption=caption)`; неподдерживающий
 адаптер/ошибка → `{"error": ...}`; логи без содержимого. Успех:
 `{"ok": true, "path", "chat_id", "platform"}`.

@@ -50,7 +50,7 @@ import asyncio
 import inspect
 import os
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
@@ -58,6 +58,7 @@ from typing import Any, Optional
 from prokop.gateway.adapters import PollingAdapter, SendResult
 from prokop.gateway.addressing import AddressingPolicy, is_addressed
 from prokop.gateway.auth import SenderGate
+from prokop.gateway.chat_scope import bind_chat_delivery, reset_chat_delivery
 from prokop.gateway.engine import Gateway, HandleResult
 from prokop.gateway.events import InboundEvent, MessageType
 from prokop.gateway.guard import SessionGuard, TurnMode
@@ -133,6 +134,10 @@ class GatewayRuntime:
         guard: Optional[SessionGuard] = None,
         agent_factory: Optional[Callable[[str], object]] = None,
         addressing: Optional[AddressingPolicy] = None,
+        addressing_by_platform: Optional[Mapping[str, AddressingPolicy]] = None,
+        event_command_handler: Optional[
+            Callable[[InboundEvent], Optional[str]]
+        ] = None,
         poll_timeout: int = 25,
         drain_seconds: float = 30.0,
         max_concurrent_turns: int = 4,
@@ -157,6 +162,12 @@ class GatewayRuntime:
         self.addressing = (
             addressing if addressing is not None else AddressingPolicy()
         )
+        #: Политика адресации по платформам (переопределяет общую).
+        self.addressing_by_platform: dict[str, AddressingPolicy] = dict(
+            addressing_by_platform or {}
+        )
+        #: Обработчик встроенных команд по событию (``/start``, ``/help``, ``/id``).
+        self.event_command_handler = event_command_handler
         self.poll_timeout = max(int(poll_timeout), 1)
         self.drain_seconds = max(float(drain_seconds), 0.0)
         self.max_concurrent_turns = max(int(max_concurrent_turns), 1)
@@ -181,6 +192,7 @@ class GatewayRuntime:
             authorizer=authorizer,
             guard=self.guard,
             agent_factory=agent_factory,
+            event_command_handler=event_command_handler,
             max_response_length=max_response_length,
             hooks=seam_hooks,
             lifecycle_hooks=lifecycle_hooks,
@@ -407,7 +419,10 @@ class GatewayRuntime:
         if event.event_id is not None and not self.state.remember_event(event.event_id):
             self.state.bump("duplicates")
             return
-        if not is_addressed(event, self.addressing):
+        policy = self.addressing_by_platform.get(
+            str(getattr(adapter, "platform", "") or ""), self.addressing
+        )
+        if not is_addressed(event, policy):
             self.state.bump("not_addressed")
             return
         self._schedule(adapter, event)
@@ -466,6 +481,7 @@ class GatewayRuntime:
                 event = await self._ingest_voice(adapter, event)
                 if event is None:
                     return
+            binding = bind_chat_delivery(adapter, event.source.chat_id)
             try:
                 result = await self.gateway.handle(event)
             except asyncio.CancelledError:
@@ -474,6 +490,8 @@ class GatewayRuntime:
                 self.log.warning("ход в сессии %s упал: %s", event.session_key, exc)
                 self.state.bump("turn_errors")
                 return
+            finally:
+                reset_chat_delivery(binding)
             text = result.text if isinstance(result, HandleResult) else None
             if not text:
                 return
@@ -484,6 +502,9 @@ class GatewayRuntime:
                 text=text,
                 event_id=event.event_id,
                 thread_id=event.source.thread_id,
+                reply_to=(
+                    None if getattr(event, "is_callback", False) else event.message_id
+                ),
             )
 
     async def _ingest_voice(
@@ -561,12 +582,18 @@ class GatewayRuntime:
         text: str,
         event_id: Optional[str] = None,
         thread_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
     ) -> bool:
         """Отправить текст; повтор — только если адаптер объявил ``retry_safe``."""
         attempts = MAX_SEND_ATTEMPTS if getattr(adapter, "retry_safe", False) else 1
         for attempt in range(attempts):
             result = await self._send(
-                adapter, chat_id, text, event_id=event_id, thread_id=thread_id
+                adapter,
+                chat_id,
+                text,
+                event_id=event_id,
+                thread_id=thread_id,
+                reply_to=reply_to,
             )
             if result is not None and result.ok:
                 self.state.bump("delivered")
@@ -588,6 +615,7 @@ class GatewayRuntime:
         *,
         event_id: Optional[str] = None,
         thread_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
     ) -> Optional[SendResult]:
         """Отправка с теми необязательными аргументами, которые адаптер умеет."""
         capabilities = self._send_capabilities(adapter)
@@ -596,6 +624,8 @@ class GatewayRuntime:
             kwargs["event_id"] = str(event_id)
         if thread_id is not None and "thread_id" in capabilities:
             kwargs["thread_id"] = str(thread_id)
+        if reply_to is not None and "reply_to" in capabilities:
+            kwargs["reply_to"] = str(reply_to)
         try:
             return await adapter.send_text(chat_id, text, **kwargs)
         except asyncio.CancelledError:

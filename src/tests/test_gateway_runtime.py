@@ -118,6 +118,8 @@ def event(
     platform: str = "telegram",
     mentions_bot: bool = False,
     thread_id: str | None = None,
+    message_id: str | None = None,
+    is_callback: bool = False,
 ) -> InboundEvent:
     return InboundEvent(
         text=text,
@@ -127,6 +129,8 @@ def event(
         ),
         event_id=event_id,
         mentions_bot=mentions_bot,
+        message_id=message_id,
+        is_callback=is_callback,
     )
 
 
@@ -971,3 +975,115 @@ def test_lock_is_released_after_stop(tmp_path):
     probe = FileLock(path, timeout=0.2)
     assert probe.acquire() is True
     probe.release()
+
+
+# --- 0.18.0: per-platform адресация, цитирование, встроенные команды --------
+
+
+def test_addressing_by_platform_overrides_global():
+    adapter = FakeAdapter(
+        [[event("без упоминания", chat_type="group", platform="telegram")]]
+    )
+    runtime = make_runtime(
+        adapter,
+        addressing=AddressingPolicy(require_mention=True),
+        addressing_by_platform={"telegram": AddressingPolicy(require_mention=False)},
+    )
+
+    run(runtime.run(once=True))
+
+    assert adapter.sent
+
+
+def test_addressing_by_platform_falls_back_to_global():
+    adapter = FakeAdapter([[event("без упоминания", chat_type="group", platform="max")]])
+    adapter.platform = "max"
+    runtime = make_runtime(
+        adapter,
+        addressing=AddressingPolicy(require_mention=True),
+        addressing_by_platform={"telegram": AddressingPolicy(require_mention=False)},
+    )
+
+    run(runtime.run(once=True))
+
+    assert adapter.sent == []
+    assert runtime.stats.get("not_addressed") == 1
+
+
+def test_delivery_passes_message_id_as_reply_to():
+    adapter = FakeAdapter([[event("привет", message_id="mid-9")]])
+    run(make_runtime(adapter).run(once=True))
+
+    assert adapter.sent_kwargs[-1]["reply_to"] == "mid-9"
+
+
+def test_delivery_without_message_id_passes_no_reply_to():
+    adapter = FakeAdapter([[event("привет", message_id=None)]])
+    run(make_runtime(adapter).run(once=True))
+
+    assert adapter.sent_kwargs[-1]["reply_to"] is None
+
+
+def test_callback_delivery_has_no_reply_to():
+    adapter = FakeAdapter([[event("да", message_id="orig-1", is_callback=True)]])
+    run(make_runtime(adapter).run(once=True))
+
+    assert adapter.sent_kwargs[-1]["reply_to"] is None
+
+
+def test_delivery_to_adapter_without_reply_to_argument():
+    class MinimalAdapter(FakeAdapter):
+        async def send_text(self, chat_id, text):
+            self.sent.append((chat_id, text))
+            return SendResult.success("1")
+
+    adapter = MinimalAdapter([[event("привет", message_id="mid-9")]])
+    runtime = make_runtime(adapter)
+
+    run(runtime.run(once=True))
+
+    assert adapter.sent == [("100", "эхо: привет")]
+
+
+def test_builtin_command_is_delivered_without_model_turn():
+    from prokop.gateway.commands import handle_builtin_command
+
+    adapter = FakeAdapter([[event("/id@prokop_bot", chat_type="group", platform="max", chat_id="-100")]])
+    adapter.platform = "max"
+    calls: list[str] = []
+
+    async def turn(session: str, text: str) -> str:
+        calls.append(text)
+        return "модель"
+
+    runtime = make_runtime(
+        adapter,
+        run_turn=turn,
+        addressing_by_platform={"max": AddressingPolicy(require_mention=False)},
+        event_command_handler=handle_builtin_command,
+    )
+
+    run(runtime.run(once=True))
+
+    assert calls == []
+    assert adapter.sent
+    chat_id, text = adapter.sent[0]
+    assert chat_id == "-100"
+    assert "platform: max" in text
+    assert "chat_id: -100" in text
+    assert "user_id: u1" in text
+    assert adapter.sent_kwargs[0]["reply_to"] is None
+
+
+def test_command_handler_returns_none_but_builtin_works():
+    from prokop.gateway.commands import handle_builtin_command
+
+    adapter = FakeAdapter([[event("/start", platform="max", chat_id="42")]])
+    adapter.platform = "max"
+    runtime = make_runtime(adapter, event_command_handler=handle_builtin_command)
+
+    run(runtime.run(once=True))
+
+    assert adapter.sent and adapter.sent[0][0] == "42"
+    assert "PROKOP" in adapter.sent[0][1]
+    assert adapter.sent_kwargs[0]["reply_to"] is None

@@ -23,6 +23,7 @@ from prokop.gateway.max import (
     error_category,
     message_mid,
     recipient_params,
+    resolve_chat_type,
     upload_type_for,
 )
 
@@ -865,3 +866,290 @@ def test_max_source_has_no_personal_paths():
     rx = re.compile(r"C:\\Users\\|C:/Users/|/home/[A-Za-z0-9._-]+/")
     source = Path(module.__file__).read_text(encoding="utf-8")
     assert not rx.search(source)
+
+
+# --- группы, каналы и служебные события (0.18.0) --------------------------
+
+
+def test_resolve_chat_type_mapping():
+    assert resolve_chat_type("dialog") == "dm"
+    assert resolve_chat_type("channel") == "channel"
+    assert resolve_chat_type("chat") == "group"
+    assert resolve_chat_type("supergroup") == "group"
+    assert resolve_chat_type("") == "dm"
+    assert resolve_chat_type(None) == "dm"
+    assert resolve_chat_type("", is_channel=True) == "channel"
+    assert resolve_chat_type(None, is_channel=True) == "channel"
+
+
+def test_normalize_unknown_chat_type_is_group():
+    event = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": -100,
+            "message": {
+                "recipient": {"chat_id": -100, "chat_type": "supergroup"},
+                "body": {"mid": "m1", "text": "привет"},
+            },
+        }
+    )
+    assert event is not None
+    assert event.source.chat_type == "group"
+
+
+def test_normalize_empty_chat_type_uses_is_channel_flag():
+    channel = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": -200,
+            "is_channel": True,
+            "message": {
+                "recipient": {"chat_id": -200},
+                "body": {"mid": "m1", "text": "пост"},
+            },
+        }
+    )
+    assert channel is not None
+    assert channel.source.chat_type == "channel"
+
+    dialog = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 42,
+            "message": {
+                "recipient": {"chat_id": 42},
+                "body": {"mid": "m2", "text": "привет"},
+            },
+        }
+    )
+    assert dialog is not None
+    assert dialog.source.chat_type == "dm"
+
+
+def test_normalize_sets_message_id_from_mid():
+    event = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 42,
+            "message": {
+                "recipient": {"chat_id": 42, "chat_type": "dialog"},
+                "body": {"mid": "mid-42", "text": "привет"},
+            },
+        }
+    )
+    assert event is not None
+    assert event.message_id == "mid-42"
+    assert event.event_id == "mid-42"
+
+
+def test_normalize_message_id_none_without_mid():
+    event = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 42,
+            "message": {
+                "recipient": {"chat_id": 42, "chat_type": "dialog"},
+                "body": {"text": "без mid"},
+            },
+        }
+    )
+    assert event is not None
+    assert event.message_id is None
+
+
+def test_self_loop_message_is_ignored():
+    update = chat_message("эхо бота", sender={"user_id": 999, "name": "Prokop"})
+    assert as_bot(update) is None
+
+
+def test_message_from_bot_id_without_bot_info_is_kept():
+    update = chat_message("текст", sender={"user_id": 999})
+    event = normalize(update)
+    assert event is not None
+    assert event.author.user_id == "999"
+
+
+def test_bot_started_becomes_start_in_dm():
+    event = normalize(
+        {
+            "update_type": "bot_started",
+            "timestamp": 1737500130100,
+            "chat_id": 42,
+            "user": {"user_id": 42, "name": "Иван Петров"},
+        }
+    )
+    assert event is not None
+    assert event.text == "/start"
+    assert event.source.platform == "max"
+    assert event.source.chat_type == "dm"
+    assert event.source.chat_id == "42"
+    assert event.author.user_id == "42"
+    assert event.author.name == "Иван Петров"
+    assert event.event_id == "bot_started:42:1737500130100"
+    assert event.message_id is None
+    assert event.mentions_bot is False
+    assert event.reply_to_bot is False
+
+
+def test_bot_started_without_timestamp_has_no_event_id():
+    event = normalize(
+        {
+            "update_type": "bot_started",
+            "chat_id": 42,
+            "user": {"user_id": 42, "first_name": "Иван"},
+        }
+    )
+    assert event is not None
+    assert event.event_id is None
+    assert event.author.name == "Иван"
+
+
+def test_bot_started_fallback_user_id():
+    event = normalize({"update_type": "bot_started", "user_id": 7, "chat_id": 7})
+    assert event is not None
+    assert event.author.user_id == "7"
+
+
+def test_bot_started_without_chat_and_user_is_none():
+    assert normalize({"update_type": "bot_started", "user": {}}) is None
+
+
+def test_bot_added_and_removed_logged_without_event(caplog):
+    import logging
+
+    logger = logging.getLogger("prokop.gateway.max")
+    logger.addHandler(caplog.handler)
+    try:
+        adapter = MaxAdapter(
+            TOKEN, client=httpx.AsyncClient(transport=httpx.MockTransport(ok({})))
+        )
+        with caplog.at_level(logging.INFO, logger="prokop.gateway.max"):
+            assert adapter.normalize({"update_type": "bot_added", "chat_id": -100}) is None
+            assert adapter.normalize({"update_type": "bot_removed", "chat_id": -100}) is None
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("bot_added" in message and "-100" in message for message in messages)
+    assert any("bot_removed" in message and "-100" in message for message in messages)
+    assert all(TOKEN not in message for message in messages)
+
+
+def test_message_edited_is_ignored():
+    assert (
+        normalize(
+            {
+                "update_type": "message_edited",
+                "chat_id": 1,
+                "message": {"body": {"mid": "m1", "text": "ред."}},
+            }
+        )
+        is None
+    )
+
+
+def test_normalize_callback_in_group_is_addressed_and_has_message_id():
+    event = normalize(
+        {
+            "update_type": "message_callback",
+            "chat_id": -100,
+            "message": {
+                "recipient": {"chat_id": -100, "chat_type": "chat"},
+                "body": {"mid": "orig-1"},
+            },
+            "callback": {
+                "callback_id": "cb-1",
+                "payload": "да",
+                "user": {"user_id": 5, "name": "Пётр"},
+            },
+        }
+    )
+    assert event is not None
+    assert event.source.chat_type == "group"
+    assert event.reply_to_bot is True
+    assert event.message_id == "orig-1"
+    assert event.event_id == "cb-1"
+    assert event.author.name == "Пётр"
+    assert event.is_callback is True
+
+
+def test_normalize_callback_unknown_and_channel_chat_types():
+    unknown = normalize(
+        {
+            "update_type": "message_callback",
+            "chat_id": -100,
+            "message": {"recipient": {"chat_id": -100, "chat_type": "нечто"}},
+            "callback": {"callback_id": "cb-1", "payload": "да", "user": {"user_id": 5}},
+        }
+    )
+    assert unknown is not None
+    assert unknown.source.chat_type == "group"
+    assert unknown.message_id is None
+
+    channel = normalize(
+        {
+            "update_type": "message_callback",
+            "chat_id": -200,
+            "is_channel": True,
+            "message": {"recipient": {"chat_id": -200}},
+            "callback": {"callback_id": "cb-2", "payload": "да", "user": {"user_id": 5}},
+        }
+    )
+    assert channel is not None
+    assert channel.source.chat_type == "channel"
+
+
+def test_display_name_prefers_name_then_username():
+    named = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 42,
+            "message": {
+                "recipient": {"chat_id": 42, "chat_type": "dialog"},
+                "sender": {"user_id": 42, "name": "Иван Петров", "first_name": "Иван"},
+                "body": {"mid": "m1", "text": "привет"},
+            },
+        }
+    )
+    assert named is not None
+    assert named.author.name == "Иван Петров"
+
+    username = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 42,
+            "message": {
+                "recipient": {"chat_id": 42, "chat_type": "dialog"},
+                "sender": {"user_id": 42, "username": "ivan"},
+                "body": {"mid": "m2", "text": "привет"},
+            },
+        }
+    )
+    assert username is not None
+    assert username.author.name == "ivan"
+
+
+def test_send_text_group_uses_chat_id_not_user_id():
+    adapter, recorder = make_adapter(message_response())
+    result = run(adapter.send_text("-100", "привет"))
+
+    assert result.ok is True
+    params = recorder.requests[0].url.params
+    assert params["chat_id"] == "-100"
+    assert "user_id" not in params
+
+
+def test_send_media_group_uses_chat_id_and_caption(tmp_path):
+    file_path = tmp_path / "отчёт.pdf"
+    file_path.write_bytes(b"pdf-data")
+    adapter, recorder = make_adapter(upload_router())
+
+    result = run(adapter.send_media("-100", str(file_path), caption="подпись"))
+
+    assert result.ok is True
+    params = recorder.requests[-1].url.params
+    assert params["chat_id"] == "-100"
+    assert "user_id" not in params
+    attachment = recorder.json_bodies[-1]["attachments"][0]
+    assert attachment["type"] == "file"
+    assert attachment["text"] == "подпись"

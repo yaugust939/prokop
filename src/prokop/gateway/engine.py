@@ -153,6 +153,7 @@ class Gateway:
         agent_factory: Optional[Callable[[str], object]] = None,
         max_response_length: Optional[int] = None,
         control_handler: Optional[Callable[[str, str], str]] = None,
+        event_command_handler: Optional[Callable[[InboundEvent], Optional[str]]] = None,
         command_handler: Optional[Callable[[str, str, str], Optional[str]]] = None,
         response_cache: Optional[ResponseCache] = None,
         hooks: Optional[object] = None,
@@ -166,6 +167,9 @@ class Gateway:
         self.agent_factory = agent_factory
         self.max_response_length = max_response_length
         self.control_handler = control_handler
+        #: Обработчик встроенных команд по событию (``/start``, ``/help``,
+        #: ``/id``). Вызывается до legacy ``command_handler``, кэша и хода.
+        self.event_command_handler = event_command_handler
         #: Обработчик команд уровня платформы. Возвращает готовый текст или
         #: ``None``, если команда не его.
         self.command_handler = command_handler
@@ -306,7 +310,9 @@ class Gateway:
         user_key = f"{event.source.platform}:{event.author.user_id}"
 
         decision = self.authorizer.authorize(
-            event.source.platform, event.author.user_id
+            event.source.platform,
+            event.author.user_id,
+            chat_id=event.source.chat_id,
         )
         if not decision.allowed:
             if decision.policy is UnauthorizedPolicy.PAIR:
@@ -324,6 +330,11 @@ class Gateway:
             elif control == CONTROL_RESET:
                 await self._session_end(session, "reset")
             return HandleResult(HandleOutcome.CONTROL, session, text)
+
+        if self.event_command_handler is not None:
+            text = self.event_command_handler(event)
+            if text:
+                return HandleResult(HandleOutcome.COMMAND, session, text)
 
         if event.is_command and self.command_handler is not None:
             text = self.command_handler(
