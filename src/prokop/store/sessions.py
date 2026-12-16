@@ -24,13 +24,24 @@ import os
 import shutil
 import sqlite3
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from prokop import paths
 from prokop.logging_setup import get_logger
-from prokop.store.search import ensure_fts, index_message
+from prokop.store.search import (
+    ANY,
+    clear_summary_index,
+    ensure_fts,
+    ensure_summary_fts,
+    index_message,
+    index_summary,
+    rebuild_fts,
+    rebuild_summary_fts,
+    remove_summary_index,
+)
 from prokop.timeutil import utcnow
 
 log = get_logger("store.sessions")
@@ -162,7 +173,91 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_turns_status ON turns(status);
 
 CREATE INDEX IF NOT EXISTS idx_gates_status ON gates(status);
+
+CREATE TABLE IF NOT EXISTS message_meta (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    channel TEXT,
+    chat_type TEXT,
+    chat_id TEXT,
+    thread_id TEXT,
+    author_id TEXT,
+    author_name TEXT,
+    created_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_meta_session ON message_meta(session_id);
+CREATE INDEX IF NOT EXISTS idx_message_meta_chat ON message_meta(channel, chat_id);
+
+CREATE TABLE IF NOT EXISTS session_summaries (
+    session_id TEXT PRIMARY KEY,
+    source TEXT,
+    source_key TEXT,
+    platform TEXT,
+    chat_type TEXT,
+    chat_id TEXT,
+    thread_id TEXT,
+    summary TEXT NOT NULL,
+    topics TEXT,
+    participants TEXT,
+    tools TEXT,
+    files TEXT,
+    links TEXT,
+    open_questions TEXT,
+    facts TEXT,
+    first_at TEXT,
+    last_at TEXT,
+    message_count INTEGER,
+    last_message_id INTEGER,
+    created_at TEXT,
+    updated_at TEXT
+);
 """
+
+#: Колонки саммари сессии в порядке схемы ``session_summaries``.
+SUMMARY_COLUMNS = (
+    "source",
+    "source_key",
+    "platform",
+    "chat_type",
+    "chat_id",
+    "thread_id",
+    "summary",
+    "topics",
+    "participants",
+    "tools",
+    "files",
+    "links",
+    "open_questions",
+    "facts",
+    "first_at",
+    "last_at",
+    "message_count",
+    "last_message_id",
+    "created_at",
+    "updated_at",
+)
+
+#: Поля саммари, сериализуемые в JSON (список/словарь → строка).
+SUMMARY_JSON_FIELDS = (
+    "topics",
+    "participants",
+    "tools",
+    "files",
+    "links",
+    "open_questions",
+    "facts",
+)
+
+
+def parse_source_key(source_key: str) -> tuple[str, str, str]:
+    """Разобрать ``<platform>:<chat_type>:<chat_id>`` на три части."""
+    text = str(source_key or "")
+    parts = text.split(":", 2)
+    if len(parts) != 3 or not parts[0] or not parts[2]:
+        raise ValueError(f"некорректный source_key: {text!r}")
+    return parts[0], parts[1], parts[2]
 
 
 def _is_usable_db(path: Path) -> bool:
@@ -238,6 +333,10 @@ class SessionStore:
         # по обоим индексам и не должен вызываться на каждое сообщение.
         self._fts_ready = False
         self._ensure_index_ready()
+        # Аддитивные таблицы памяти 3.0: FTS саммари создаётся/чинится при
+        # открытии; DDL виртуальных таблиц не входит в _SCHEMA (trigram
+        # может быть недоступен — деградация до обычного FTS5).
+        ensure_summary_fts(self._conn)
 
     def close(self) -> None:
         self._conn.close()
@@ -325,6 +424,24 @@ class SessionStore:
         query += " ORDER BY last_activity DESC"
         return [dict(r) for r in self._conn.execute(query)]
 
+    def ensure_session(
+        self,
+        session_id: str,
+        *,
+        source: str = "cli",
+        model: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> str:
+        """Идемпотентно создать сессию: существующая строка не меняется."""
+        now = utcnow().isoformat()
+        self._conn.execute(
+            """INSERT OR IGNORE INTO sessions
+               (id, source, user_id, model, model_config, started_at, last_activity)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, source, user_id, model, "{}", now, now),
+        )
+        return session_id
+
     def end_session(self, session_id: str, end_reason: str = "finished") -> None:
         self._conn.execute(
             "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ?",
@@ -351,17 +468,26 @@ class SessionStore:
         reasoning: Optional[str] = None,
         finish_reason: Optional[str] = None,
         token_count: Optional[int] = None,
+        created_at: Optional[str] = None,
+        meta: Optional[dict[str, Any]] = None,
     ) -> int:
         """Добавить сообщение; возвращает его позицию.
 
         Рассуждения сохраняются отдельно и не попадают в ``content``.
-        Сообщение, его запись в обоих FTS-индексах и счётчики сессии — одна
-        транзакция ``BEGIN IMMEDIATE``: поиск не увидит строку, которой нет в
-        таблице, и наоборот. ``executescript`` внутри транзакции не вызывается
+        Сообщение, его запись в обоих FTS-индексах, метаданные источника
+        (``meta`` → ``message_meta``) и счётчики сессии — одна транзакция
+        ``BEGIN IMMEDIATE``: поиск не увидит строку, которой нет в таблице,
+        и наоборот. ``executescript`` внутри транзакции не вызывается
         (он неявно коммитит её) — DDL индексов идёт отдельными операторами.
+
+        ``created_at`` — отметка времени сообщения (по умолчанию ``utcnow``).
+        ``meta`` — словарь ``message_meta``: ``source`` (обязателен),
+        ``channel``, ``chat_type``, ``chat_id``, ``thread_id``, ``author_id``,
+        ``author_name``, ``created_at``.
         """
         self._ensure_index_ready()
         position = 0
+        now = created_at or utcnow().isoformat()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
@@ -385,16 +511,36 @@ class SessionStore:
                     reasoning,
                     finish_reason,
                     token_count,
-                    utcnow().isoformat(),
+                    now,
                 ),
             )
+            message_id = int(cur.lastrowid)
+            if meta is not None:
+                self._conn.execute(
+                    """INSERT INTO message_meta
+                       (message_id, session_id, source, channel, chat_type, chat_id,
+                        thread_id, author_id, author_name, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        message_id,
+                        session_id,
+                        str(meta.get("source") or "unknown"),
+                        meta.get("channel"),
+                        meta.get("chat_type"),
+                        meta.get("chat_id"),
+                        meta.get("thread_id"),
+                        meta.get("author_id"),
+                        meta.get("author_name"),
+                        meta.get("created_at") or now,
+                    ),
+                )
             index_message(
                 self._conn,
                 session_id,
                 position,
                 role,
                 content or "",
-                message_id=int(cur.lastrowid),
+                message_id=message_id,
             )
             self._conn.execute(
                 "UPDATE sessions SET message_count = message_count + 1, last_activity = ? "
@@ -430,6 +576,345 @@ class SessionStore:
             "UPDATE messages SET compacted = 1, active = 0 WHERE session_id = ? AND position = ?",
             [(session_id, p) for p in positions],
         )
+
+    # --- метаданные журнала (message_meta) ----------------------------
+
+    def get_message_meta(self, message_id: int) -> Optional[dict[str, Any]]:
+        """Метаданные одного сообщения журнала или ``None``."""
+        row = self._conn.execute(
+            "SELECT * FROM message_meta WHERE message_id = ?", (int(message_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_session_meta(self, session_id: str) -> list[dict[str, Any]]:
+        """Метаданные всех сообщений сессии в порядке позиций."""
+        rows = self._conn.execute(
+            """SELECT mm.*, m.role AS role, m.position AS position
+               FROM message_meta mm JOIN messages m ON m.id = mm.message_id
+               WHERE mm.session_id = ? ORDER BY m.position""",
+            (session_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_session_meta(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM message_meta WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return int(row["c"])
+
+    # --- саммари сессий (session_summaries + FTS) ---------------------
+
+    @contextlib.contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Транзакция записи для аддитивных методов (вложенная — без BEGIN)."""
+        own = not self._conn.in_transaction
+        if own:
+            self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+            if own:
+                self._conn.execute("COMMIT")
+        except BaseException:
+            if own:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+            raise
+
+    def upsert_summary(
+        self,
+        session_id: str,
+        data: Optional[dict[str, Any]] = None,
+        **fields: Any,
+    ) -> None:
+        """Вставить/обновить саммари сессии и обновить FTS (идемпотентно).
+
+        ``data``/``fields`` — колонки ``session_summaries``; ``summary``
+        обязателен. Списки/словари в JSON-полях сериализуются в JSON.
+        ``created_at`` существующей строки сохраняется, ``updated_at``
+        обновляется.
+        """
+        merged: dict[str, Any] = {}
+        if data:
+            merged.update(data)
+        merged.update(fields)
+        summary = merged.get("summary")
+        if summary is None:
+            raise ValueError("session_summaries.summary обязателен")
+        now = utcnow().isoformat()
+        provided = {column for column in SUMMARY_COLUMNS if column in merged}
+        values: dict[str, Any] = {column: None for column in SUMMARY_COLUMNS}
+        for column in SUMMARY_COLUMNS:
+            if column in merged:
+                values[column] = merged[column]
+        for column in SUMMARY_JSON_FIELDS:
+            value = values.get(column)
+            if value is not None and not isinstance(value, str):
+                values[column] = json.dumps(value, ensure_ascii=False, default=str)
+        values["summary"] = str(summary)
+        values["updated_at"] = values.get("updated_at") or now
+        values["created_at"] = values.get("created_at") or now
+        columns = list(SUMMARY_COLUMNS)
+        placeholders = ", ".join("?" for _ in columns)
+        update_columns = [column for column in columns if column in provided]
+        if "updated_at" not in update_columns:
+            update_columns.append("updated_at")
+        updates = ", ".join(f"{column} = excluded.{column}" for column in update_columns)
+        sql = (
+            f"INSERT INTO session_summaries (session_id, {', '.join(columns)}) "
+            f"VALUES (?, {placeholders}) "
+            f"ON CONFLICT(session_id) DO UPDATE SET {updates}, "
+            "created_at = COALESCE(session_summaries.created_at, excluded.created_at)"
+        )
+        with self._write_transaction():
+            self._conn.execute(sql, [session_id, *[values[c] for c in columns]])
+            row = self._conn.execute(
+                "SELECT source_key, summary FROM session_summaries WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            index_summary(
+                self._conn,
+                session_id,
+                row["source_key"] if row is not None else values.get("source_key"),
+                row["summary"] if row is not None else values["summary"],
+            )
+
+    def get_summary(self, session_id: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM session_summaries WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_summaries(
+        self,
+        *,
+        limit: Optional[int] = None,
+        source_key: Any = ANY,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Список саммари.
+
+        ``source_key``: :data:`prokop.store.search.ANY` — все; ``None`` —
+        только локальные (``source_key IS NULL``); строка — точное совпадение.
+        ``since``/``until`` — пересечение интервала саммари
+        ``[first_at, last_at]`` с окном (ISO-строки).
+        """
+        sql = "SELECT * FROM session_summaries WHERE 1 = 1"
+        params: list[Any] = []
+        if source_key is not ANY:
+            if source_key is None:
+                sql += " AND source_key IS NULL"
+            else:
+                sql += " AND source_key = ?"
+                params.append(str(source_key))
+        if since:
+            sql += " AND COALESCE(last_at, updated_at, created_at) >= ?"
+            params.append(str(since))
+        if until:
+            sql += " AND COALESCE(first_at, created_at, updated_at) <= ?"
+            params.append(str(until))
+        sql += " ORDER BY COALESCE(last_at, updated_at, created_at) DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(r) for r in self._conn.execute(sql, params)]
+
+    def delete_summary(self, session_id: str) -> bool:
+        """Удалить саммари сессии и его запись в FTS."""
+        with self._write_transaction():
+            cur = self._conn.execute(
+                "DELETE FROM session_summaries WHERE session_id = ?", (session_id,)
+            )
+            remove_summary_index(self._conn, session_id)
+            return bool(cur.rowcount)
+
+    def delete_summaries_by_source_key(self, source_key: str) -> int:
+        """Удалить саммари источника (и FTS-записи); вернуть число удалённых."""
+        rows = self._conn.execute(
+            "SELECT session_id FROM session_summaries WHERE source_key = ?",
+            (str(source_key),),
+        ).fetchall()
+        ids = [str(r["session_id"]) for r in rows]
+        if not ids:
+            return 0
+        with self._write_transaction():
+            for session_id in ids:
+                self._conn.execute(
+                    "DELETE FROM session_summaries WHERE session_id = ?", (session_id,)
+                )
+                remove_summary_index(self._conn, session_id)
+        return len(ids)
+
+    def clear_summaries(self) -> int:
+        """Очистить все саммари и оба FTS-индекса; вернуть число удалённых."""
+        total = int(
+            self._conn.execute("SELECT COUNT(*) AS c FROM session_summaries").fetchone()["c"]
+        )
+        with self._write_transaction():
+            self._conn.execute("DELETE FROM session_summaries")
+            clear_summary_index(self._conn)
+        return total
+
+    # --- очистка журнала ------------------------------------------------
+
+    def trim_journal_session(self, session_id: str, max_messages: int) -> int:
+        """Мягкий cap: оставить в сессии не больше ``max_messages`` журнальных
+        сообщений (самые старые удаляются). Возвращает число удалённых."""
+        limit = int(max_messages)
+        if limit <= 0:
+            return 0
+        rows = self._conn.execute(
+            """SELECT m.id FROM messages m JOIN message_meta mm ON mm.message_id = m.id
+               WHERE m.session_id = ? ORDER BY m.position""",
+            (session_id,),
+        ).fetchall()
+        excess = len(rows) - limit
+        if excess <= 0:
+            return 0
+        drop = [int(r["id"]) for r in rows[:excess]]
+        with self._write_transaction():
+            for message_id in drop:
+                self._conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+            self._conn.execute(
+                "UPDATE sessions SET message_count = MAX(0, message_count - ?) WHERE id = ?",
+                (len(drop), session_id),
+            )
+        rebuild_fts(self._conn)
+        return len(drop)
+
+    def _delete_journal_messages(self, rows: list[sqlite3.Row]) -> int:
+        """Удалить сообщения журнала (мета уходит каскадом), поправить счётчики."""
+        per_session = Counter(str(r["session_id"]) for r in rows)
+        for row in rows:
+            self._conn.execute("DELETE FROM messages WHERE id = ?", (int(row["id"]),))
+        for session_id, count in per_session.items():
+            self._conn.execute(
+                "UPDATE sessions SET message_count = MAX(0, message_count - ?) WHERE id = ?",
+                (count, session_id),
+            )
+        return len(rows)
+
+    def prune_journal(self, cutoff_iso: str) -> dict[str, int]:
+        """Удалить журнальные сообщения и саммари старше ``cutoff_iso``.
+
+        Удаляются только сообщения, у которых есть ``message_meta`` (журнал
+        памяти 3.0); обычные сообщения сессий не трогаются. Саммари старше
+        cutoff определяются по ``last_at`` (или ``updated_at``/``created_at``).
+        Оба FTS-индекса перестраиваются, если что-то удалено.
+        Возвращает счётчики ``{"messages", "summaries"}``.
+        """
+        cutoff = str(cutoff_iso)
+        with self._write_transaction():
+            rows = self._conn.execute(
+                """SELECT m.id, m.session_id FROM messages m
+                   JOIN message_meta mm ON mm.message_id = m.id
+                   WHERE COALESCE(mm.created_at, m.created_at, '') != ''
+                     AND COALESCE(mm.created_at, m.created_at) < ?""",
+                (cutoff,),
+            ).fetchall()
+            deleted_messages = self._delete_journal_messages(rows)
+            summary_rows = self._conn.execute(
+                """SELECT session_id FROM session_summaries
+                   WHERE COALESCE(last_at, updated_at, created_at, '') != ''
+                     AND COALESCE(last_at, updated_at, created_at) < ?""",
+                (cutoff,),
+            ).fetchall()
+            summary_ids = [str(r["session_id"]) for r in summary_rows]
+            for session_id in summary_ids:
+                self._conn.execute(
+                    "DELETE FROM session_summaries WHERE session_id = ?", (session_id,)
+                )
+            if summary_ids:
+                clear_summary_index(self._conn)
+        if deleted_messages:
+            rebuild_fts(self._conn)
+        if summary_ids:
+            rebuild_summary_fts(self._conn)
+        return {"messages": deleted_messages, "summaries": len(summary_ids)}
+
+    def delete_journal_source(self, source_key: str) -> dict[str, int]:
+        """Удалить журнал, метаданные и саммари одного источника (gateway-чат).
+
+        Соответствие источник→сообщение — по ``message_meta``:
+        ``channel=platform AND chat_id=...`` (и ``chat_type``). Саммари — по
+        ``session_summaries.source_key``. Возвращает счётчики
+        ``{"messages", "meta", "summaries"}``.
+        """
+        platform, chat_type, chat_id = parse_source_key(source_key)
+        with self._write_transaction():
+            rows = self._conn.execute(
+                """SELECT m.id, m.session_id FROM messages m
+                   JOIN message_meta mm ON mm.message_id = m.id
+                   WHERE mm.channel = ? AND mm.chat_id = ?
+                     AND (mm.chat_type = ? OR mm.chat_type IS NULL)""",
+                (platform, chat_id, chat_type),
+            ).fetchall()
+            meta_count = int(
+                self._conn.execute(
+                    """SELECT COUNT(*) AS c FROM message_meta
+                       WHERE channel = ? AND chat_id = ?
+                         AND (chat_type = ? OR chat_type IS NULL)""",
+                    (platform, chat_id, chat_type),
+                ).fetchone()["c"]
+            )
+            deleted_messages = self._delete_journal_messages(rows)
+            summary_ids = [
+                str(r["session_id"])
+                for r in self._conn.execute(
+                    "SELECT session_id FROM session_summaries WHERE source_key = ?",
+                    (str(source_key),),
+                ).fetchall()
+            ]
+            for session_id in summary_ids:
+                self._conn.execute(
+                    "DELETE FROM session_summaries WHERE session_id = ?", (session_id,)
+                )
+            if summary_ids:
+                clear_summary_index(self._conn)
+        if deleted_messages:
+            rebuild_fts(self._conn)
+        if summary_ids:
+            rebuild_summary_fts(self._conn)
+        return {
+            "messages": deleted_messages,
+            "meta": meta_count,
+            "summaries": len(summary_ids),
+        }
+
+    def delete_all_journal(self, *, purge: bool = False) -> dict[str, int]:
+        """Очистить новые таблицы журнала (``forget --all``).
+
+        Без ``purge``: ``messages`` не трогаются (W2-семантика — только
+        ``message_meta``, саммари и FTS-саммари очищаются).
+        С ``purge``: физически удаляются журнальные сообщения (имеющие
+        ``message_meta``), их мета и саммари; обычные сообщения остаются.
+        Возвращает ``{"messages", "meta", "summaries"}``.
+        """
+        with self._write_transaction():
+            meta_count = int(
+                self._conn.execute("SELECT COUNT(*) AS c FROM message_meta").fetchone()["c"]
+            )
+            summary_count = int(
+                self._conn.execute("SELECT COUNT(*) AS c FROM session_summaries").fetchone()["c"]
+            )
+            deleted_messages = 0
+            if purge:
+                rows = self._conn.execute(
+                    """SELECT m.id, m.session_id FROM messages m
+                       JOIN message_meta mm ON mm.message_id = m.id"""
+                ).fetchall()
+                deleted_messages = self._delete_journal_messages(rows)
+            else:
+                self._conn.execute("DELETE FROM message_meta")
+            self._conn.execute("DELETE FROM session_summaries")
+            clear_summary_index(self._conn)
+        if deleted_messages:
+            rebuild_fts(self._conn)
+        return {
+            "messages": deleted_messages,
+            "meta": meta_count,
+            "summaries": summary_count,
+        }
 
     # --- системные промпты (по хэшу) ---------------------------------
 
