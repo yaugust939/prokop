@@ -21,6 +21,7 @@ from prokop.cli.commands import (
     CliError,
     Context,
     _cli_hooks,
+    _memory_sessions,
     build_session_runtime,
     prepare_trace_writer,
     resolve_credentials,
@@ -217,6 +218,7 @@ async def _loop_async(
     """
     reader = read_line if read_line is not None else _prompt_toolkit_reader()
     config = ctx.config_loader(ctx.home)
+    sessions_enabled = bool(_memory_sessions(config).enabled)
     hook_sink = _resolve_hooks(ctx, hooks, lifecycle_hooks)
     own_hooks: Any = None
     own_hooks_cfg: Any = None
@@ -328,7 +330,8 @@ async def _loop_async(
                 continue
 
             _ensure_session(store, state)
-            if state.session_id:
+            if state.session_id and not sessions_enabled:
+                # При включённом журнале единственный писатель сообщений — TurnJournal.
                 store.add_message(state.session_id, "user", outcome.text)
             writer = _ensure_trace(state.session_id)
 
@@ -338,6 +341,9 @@ async def _loop_async(
                 streamed.append(delta)
                 _stream(ctx, delta)
 
+            turn_extras: dict[str, Any] = {}
+            if sessions_enabled:
+                turn_extras["source"] = "tui"
             result = await run_turn_once(
                 ctx,
                 current_profile,
@@ -350,6 +356,7 @@ async def _loop_async(
                 session_id=state.session_id,
                 trace_writer=writer,
                 hooks=hook_sink,
+                **turn_extras,
             )
 
             if result.failed:
@@ -361,7 +368,7 @@ async def _loop_async(
                 elif text:
                     # Провайдер без стриминга: печатаем готовый ответ.
                     _print(ctx, text)
-                if state.session_id:
+                if state.session_id and not sessions_enabled:
                     store.add_message(state.session_id, "assistant", text)
                 state.turns += 1
 
@@ -376,6 +383,7 @@ async def _loop_async(
                     state,
                     trace_writer=writer,
                     hooks=hook_sink,
+                    source="tui" if sessions_enabled else None,
                 )
         if state.session_id is not None:
             await _emit_lifecycle(
@@ -413,10 +421,14 @@ async def _deliver_ready(
     *,
     trace_writer: Optional[Any] = None,
     hooks: Optional[Any] = None,
+    source: Optional[str] = None,
 ) -> None:
     """Доставить готовые сводки субагентов отдельными ходами."""
 
     async def run_turn(prompt: str, hist: list[Any]) -> Any:
+        extras: dict[str, Any] = {}
+        if source is not None:
+            extras["source"] = source
         return await run_turn_once(
             ctx,
             profile,
@@ -428,6 +440,7 @@ async def _deliver_ready(
             session_id=state.session_id,
             trace_writer=trace_writer,
             hooks=hooks,
+            **extras,
         )
 
     delivered = await deliver_pending(

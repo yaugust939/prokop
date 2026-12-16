@@ -40,6 +40,7 @@ from prokop.gateway.config import (
     build_authorizer,
     gateway_config_from_dict,
 )
+from prokop.gateway.origin import current_turn_origin, origin_from_session_key
 from prokop.gateway.runtime import GatewayConnectionError, GatewayRuntime
 from prokop.gateway.state import LOCK_FILENAME, STATE_FILENAME, GatewayState
 from prokop.graph.model import Graph
@@ -84,6 +85,9 @@ from prokop.memory.factory import (
 from prokop.memory.file_provider import FileMemoryProvider
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
+from prokop.memory.session_summary import update_session_summary
+from prokop.memory.settings import SessionsConfig, SourcesConfig
+from prokop.memory.sources import SourceMemory, SourceStore
 from prokop.paths import (
     GATEWAY_DIR,
     HEALTH_FILENAME,
@@ -91,6 +95,7 @@ from prokop.paths import (
     TASKS_DIR,
     TRACES_DIR,
     database_path,
+    sources_database_path,
 )
 from prokop.providers.config import (
     ProvidersConfig,
@@ -123,6 +128,7 @@ from prokop.security.redact import env_secret_values, mask_text
 from prokop.skills import metrics as skill_metrics
 from prokop.skills.curator import Curator
 from prokop.skills.discovery import SkillStore, discover_skills
+from prokop.store.journal import TurnJournal
 from prokop.store.search import ensure_fts, search_sessions
 from prokop.store.sessions import LEGACY_DB_FILENAME, SessionStore
 from prokop.subagents.pump import deliver_pending, deliver_waiting
@@ -851,6 +857,132 @@ def build_turn_memory(ctx: Context, config: Config) -> Optional[MemoryManager]:
         return None
 
 
+def _memory_sessions(config: Any) -> SessionsConfig:
+    """Секция ``memory.sessions`` конфигурации (по умолчанию выключена)."""
+    section = getattr(getattr(config, "memory", None), "sessions", None)
+    return section if isinstance(section, SessionsConfig) else SessionsConfig()
+
+
+def _memory_sources(config: Any) -> SourcesConfig:
+    """Секция ``memory.sources`` конфигурации (по умолчанию выключена)."""
+    section = getattr(getattr(config, "memory", None), "sources", None)
+    return section if isinstance(section, SourcesConfig) else SourcesConfig()
+
+
+def _local_channel(source: str) -> str:
+    """Канал локального источника журнала: ``cli`` или ``local``."""
+    if source in ("cli", "task", "graph", "subagent"):
+        return "cli"
+    return "local"
+
+
+def _turn_memory_context(source: str, origin: Any) -> tuple[Optional[str], dict[str, Any]]:
+    """Платформа и ``agent_context`` для инициализации памяти хода.
+
+    В гейтвее контекст берётся из ``TurnOrigin`` (``source_key``/``chat_type``/
+    ``chat_id``), вне гейтвея — локальный (``channel=cli/local``,
+    ``chat_type=local``).
+    """
+    if origin is not None and getattr(origin, "source_key", None):
+        return getattr(origin, "platform", None), {
+            "source_key": origin.source_key,
+            "chat_type": getattr(origin, "chat_type", None),
+            "chat_id": getattr(origin, "chat_id", None),
+        }
+    return None, {
+        "channel": _local_channel(source),
+        "chat_type": "local",
+    }
+
+
+def _close_store(store: Any) -> None:
+    """Закрыть хранилище, не роняя команду."""
+    close_fn = getattr(store, "close", None) if store is not None else None
+    if close_fn is not None:
+        try:
+            close_fn()
+        except Exception:  # noqa: BLE001 — закрытие не роняет команду
+            pass
+
+
+def _ensure_journal_session(
+    ctx: Context, session_id: str, *, source: str, model: Optional[str]
+) -> None:
+    """Идемпотентно создать сессию журнала до хода (best-effort)."""
+    store: Optional[SessionStore] = None
+    try:
+        store = ctx.session_store_factory(ctx.home)
+        store.ensure_session(session_id, source=source, model=model)
+    except Exception as exc:  # noqa: BLE001 — журнал не роняет ход
+        log.warning("Сессия журнала не создана (%s)", type(exc).__name__)
+    finally:
+        _close_store(store)
+
+
+def _update_summary_best_effort(
+    ctx: Context, session_id: str, sessions_cfg: SessionsConfig
+) -> None:
+    """Пересобрать саммари сессии (best-effort, ошибка — WARNING без текста)."""
+    store: Optional[SessionStore] = None
+    try:
+        store = ctx.session_store_factory(ctx.home)
+        update_session_summary(store, session_id, sessions_config=sessions_cfg)
+    except Exception as exc:  # noqa: BLE001 — саммари не роняет ход
+        log.warning("Саммари сессии не обновлено (%s)", type(exc).__name__)
+    finally:
+        _close_store(store)
+
+
+def _record_turn_journal(
+    ctx: Context,
+    sessions_cfg: SessionsConfig,
+    *,
+    session_id: str,
+    prompt: str,
+    result: Any,
+    history: Any = None,
+    resume: bool = False,
+    origin: Any = None,
+    source: str = "cli",
+    model: Optional[str] = None,
+) -> None:
+    """Записать ход в журнал ``state.db`` (best-effort, не роняет ход).
+
+    Единственная точка записи сообщений хода: CLI turn/chat/TUI/task/gateway.
+    При ошибке фабрики/записи — WARNING без текста сообщения.
+    """
+    store: Optional[SessionStore] = None
+    try:
+        store = ctx.session_store_factory(ctx.home)
+        gateway_origin = origin is not None and (
+            getattr(origin, "source", None) == "gateway"
+            or getattr(origin, "platform", None) is not None
+        )
+        updater = None
+        if sessions_cfg.summaries:
+            def updater(sid: str) -> None:  # noqa: E306
+                update_session_summary(store, sid, sessions_config=sessions_cfg)
+        journal = TurnJournal(
+            store, config=sessions_cfg, summary_updater=updater
+        )
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "result": result,
+            "history": history,
+            "resume": resume,
+            "origin": origin,
+            "source": "gateway" if gateway_origin else source,
+            "model": model,
+        }
+        if not gateway_origin:
+            kwargs["chat_type"] = "local"
+        journal.record_turn(session_id, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — журнал не роняет ход
+        log.warning("Журнал хода недоступен (%s)", type(exc).__name__)
+    finally:
+        _close_store(store)
+
+
 def build_turn_tools(config: Config) -> tuple[Optional[ToolRegistry], list[dict[str, Any]]]:
     """Реестр и схемы инструментов хода; сбой сборки — предупреждение и пусто.
 
@@ -1027,6 +1159,7 @@ async def run_turn_once(
     parent_turn_id: Optional[str] = None,
     depth: int = 0,
     health: Optional[Any] = None,
+    origin: Any = None,
 ) -> Any:
     """Один ход через транспорт ядра с памятью и инструментами профиля.
 
@@ -1042,6 +1175,17 @@ async def run_turn_once(
     config = ctx.config_loader(ctx.home)
     pconfig = _cli_providers_config(config)
     turn_id = turn_id or uuid4().hex
+    sessions_cfg = _memory_sessions(config)
+    sessions_enabled = bool(sessions_cfg.enabled)
+    turn_origin = origin if origin is not None else current_turn_origin()
+    if (
+        turn_origin is None
+        and str(source or "").strip().lower() == "gateway"
+        and session_id
+    ):
+        turn_origin = origin_from_session_key(session_id)
+    if sessions_enabled and session_id is None:
+        session_id = f"turn-{uuid4().hex[:12]}"
 
     # Корень навыков привязывается ДО сборки наборов: от него зависят
     # обработчики навыков (чтение/запись профиля хода), а не включение
@@ -1058,7 +1202,18 @@ async def run_turn_once(
 
         if manager is not None:
             try:
-                await manager.init(session_id=f"turn-{uuid4().hex[:12]}")
+                if sessions_enabled:
+                    platform, agent_context = _turn_memory_context(
+                        source, turn_origin
+                    )
+                    await manager.init(
+                        session_id=session_id or f"turn-{uuid4().hex[:12]}",
+                        home=str(ctx.home),
+                        platform=platform,
+                        agent_context=agent_context,
+                    )
+                else:
+                    await manager.init(session_id=f"turn-{uuid4().hex[:12]}")
             except Exception as exc:  # noqa: BLE001 — инициализация не отменяет ход
                 log.warning("Память не инициализирована: %s", exc)
             try:
@@ -1218,6 +1373,19 @@ async def run_turn_once(
                         "model.fallback",
                         **dict(fallback),
                     )
+        if sessions_enabled:
+            _record_turn_journal(
+                ctx,
+                sessions_cfg,
+                session_id=session_id or f"turn-{uuid4().hex[:12]}",
+                prompt=prompt,
+                result=result,
+                history=history,
+                resume=resume is not None,
+                origin=turn_origin,
+                source=source,
+                model=model_name,
+            )
         collect_learning_candidates(ctx, config, result)
         return result
     finally:
@@ -3057,23 +3225,32 @@ def _record_turn_usage(
     *,
     usage_snapshot: Optional[dict[str, Any]] = None,
     task_kind: Optional[str] = None,
+    session_id: Optional[str] = None,
+    source: Optional[str] = None,
 ) -> None:
     """Записать usage хода в хранилище сессий.
 
     Недоступность store (например, в урезанном контексте) не должна
     ронять команду: молча пропускаем запись. При ``usage.models`` роутера
     пишется строка на модель с ``task=task_kind``; без роутера — прежняя
-    одна строка по модели хода.
+    одна строка по модели хода. ``session_id`` — писать usage в уже
+    созданную сессию хода (журнал включён), иначе создаётся новая (0.18.1).
     """
     store = None
     try:
         store = ctx.session_store_factory(ctx.home)
-        session_id = store.create_session(source="cli", model=model_name)
+        if session_id:
+            store.ensure_session(
+                session_id, source=source or "cli", model=model_name
+            )
+            target_session = session_id
+        else:
+            target_session = store.create_session(source="cli", model=model_name)
         models_usage = (usage_snapshot or {}).get("models") or {}
         if models_usage:
             for name, stats in models_usage.items():
                 store.record_usage(
-                    session_id,
+                    target_session,
                     name,
                     tokens_in=int(stats.get("tokens_in", 0) or 0),
                     tokens_out=int(stats.get("tokens_out", 0) or 0),
@@ -3081,12 +3258,12 @@ def _record_turn_usage(
                 )
         else:
             store.record_usage(
-                session_id,
+                target_session,
                 model_name,
                 tokens_in=int(getattr(result, "tokens_in", 0) or 0),
                 tokens_out=int(getattr(result, "tokens_out", 0) or 0),
             )
-        store.end_session(session_id)
+        store.end_session(target_session)
     except Exception:  # noqa: BLE001 — учёт usage не роняет ход
         pass
     finally:
@@ -3196,6 +3373,7 @@ async def _turn_async(
     """
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
+    sessions_enabled = bool(_memory_sessions(config).enabled)
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
     health_state = _new_cli_health_state(ctx, config)
     target = resolve_turn_target(
@@ -3223,7 +3401,9 @@ async def _turn_async(
             if turn_id is None:
                 turn_id = uuid4().hex
             store = ctx.session_store_factory(ctx.home)
-            session_id = store.create_session(source="cli", model=model_name)
+            session_id = store.create_session(
+                source=source or "cli", model=model_name
+            )
             runs_enabled = bool(getattr(getattr(config, "runs", None), "enabled", True))
             if runs_enabled:
                 run_store = ctx.run_store_factory(ctx.home, store)
@@ -3233,6 +3413,21 @@ async def _turn_async(
                 ctx, config, store, gate_store, _gate_section(config, gate)
             )
             journal = _journal_hook(run_store, run_id)
+
+        if sessions_enabled:
+            generated_session = session_id is None
+            try:
+                if store is None:
+                    store = ctx.session_store_factory(ctx.home)
+                if session_id is None:
+                    session_id = uuid4().hex
+                store.ensure_session(
+                    session_id, source=source or "cli", model=model_name
+                )
+            except Exception as exc:  # noqa: BLE001 — журнал не роняет ход
+                log.warning("Сессия журнала не создана (%s)", type(exc).__name__)
+                if generated_session:
+                    session_id = None
 
         if trace_cfg.enabled:
             trace_writer, _, trace_turn_id = _prepare_trace_writer(
@@ -3283,6 +3478,7 @@ async def _turn_async(
                         hooks=hooks_dispatcher,
                         session_id=session_id,
                         health=health_state,
+                        source=source if sessions_enabled else "cli",
                     )
             finally:
                 await runtime.aclose()
@@ -3292,6 +3488,8 @@ async def _turn_async(
             result,
             usage_snapshot=usage_snapshot,
             task_kind=(target.route_info or {}).get("task_kind"),
+            session_id=session_id if sessions_enabled else None,
+            source=source,
         )
 
         if getattr(result, "paused", False):
@@ -3473,6 +3671,7 @@ async def run_turn_resume(
     """
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
+    sessions_enabled = bool(_memory_sessions(config).enabled)
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
     health_state = _new_cli_health_state(ctx, config)
     store = ctx.session_store_factory(ctx.home)
@@ -3574,6 +3773,8 @@ async def run_turn_resume(
             result,
             usage_snapshot=usage_snapshot,
             task_kind=(target.route_info or {}).get("task_kind"),
+            session_id=state.session_id if sessions_enabled else None,
+            source=source,
         )
 
         paused_again = bool(getattr(result, "paused", False))
@@ -4191,6 +4392,7 @@ async def _deliver_tree(
     hooks: Optional[Any] = None,
     session_id: Optional[str] = None,
     health: Optional[Any] = None,
+    source: str = "cli",
 ) -> list[Any]:
     """Дождаться дерева в рамках бюджетов сессии и доставить сводки."""
     current_config = ctx.config_loader(ctx.home)
@@ -4224,6 +4426,7 @@ async def _deliver_tree(
             hooks=hooks,
             session_id=session_id,
             health=health,
+            **({"source": source} if source and source != "cli" else {}),
         )
 
     section = runtime.subagents
@@ -4302,8 +4505,13 @@ async def _chat_async(
     """
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
+    sessions_enabled = bool(_memory_sessions(config).enabled)
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
     chat_session_id = uuid4().hex
+    if sessions_enabled:
+        _ensure_journal_session(
+            ctx, chat_session_id, source="chat", model=model_name
+        )
     trace_writer: Optional[TraceWriter] = None
     if trace_cfg.enabled:
         trace_writer, _, _ = _prepare_trace_writer(
@@ -4354,6 +4562,9 @@ async def _chat_async(
             transport = _fresh_transport_for_target(
                 ctx, config, turn_target, health=health
             )
+            chat_extras: dict[str, Any] = {}
+            if sessions_enabled:
+                chat_extras["source"] = "chat"
             result = await run_turn_once(
                 ctx,
                 turn_target.profile,
@@ -4369,6 +4580,7 @@ async def _chat_async(
                 trace_writer=trace_writer,
                 hooks=hooks_dispatcher,
                 health=health,
+                **chat_extras,
             )
             if result.failed:
                 raise CliError(result.error or "ход не завершён", EXIT_RUNTIME)
@@ -4388,6 +4600,7 @@ async def _chat_async(
                     hooks=hooks_dispatcher,
                     session_id=chat_session_id,
                     health=health,
+                    source="chat" if sessions_enabled else None,
                 )
                 delivered_total += len(delivered)
                 for item in delivered:
@@ -4437,6 +4650,7 @@ async def _deliver_pending_turns(
     hooks: Optional[Any] = None,
     session_id: Optional[str] = None,
     health: Optional[Any] = None,
+    source: Optional[str] = None,
 ) -> list[Any]:
     """Доставить готовые сводки ходами, пока сессия свободна."""
     current_config = ctx.config_loader(ctx.home)
@@ -4470,6 +4684,7 @@ async def _deliver_pending_turns(
             hooks=hooks,
             session_id=session_id,
             health=health,
+            **({"source": source} if source is not None else {}),
         )
 
     return await deliver_pending(
@@ -4777,6 +4992,9 @@ def _gateway_run_turn(
         transport = _fresh_transport_for_target(
             ctx, gateway_config, turn_target, health=health_state
         )
+        origin = current_turn_origin()
+        if origin is None:
+            origin = origin_from_session_key(session)
         result = await run_turn_once(
             ctx,
             turn_target.profile,
@@ -4792,6 +5010,7 @@ def _gateway_run_turn(
             hooks=hooks,
             source="gateway",
             health=health_state,
+            origin=origin,
         )
         holder.history = list(getattr(result, "messages", None) or [])
         return result
@@ -4825,6 +5044,24 @@ def _build_gateway_runtime(
         )
     config = ctx.config_loader(ctx.home)
     trace_cfg = trace_config_from_dict(getattr(config, "trace", None))
+    sessions_cfg = _memory_sessions(config)
+    sources_cfg = _memory_sources(config)
+    source_memory: Optional[SourceMemory] = None
+    if sources_cfg.enabled:
+        try:
+            source_memory = SourceMemory(
+                SourceStore(sources_database_path(ctx.home)),
+                config=sources_cfg,
+            )
+        except Exception as exc:  # noqa: BLE001 — память источников не роняет запуск
+            log.warning(
+                "Память источников не собрана (%s)", type(exc).__name__
+            )
+            source_memory = None
+    summary_updater: Optional[Callable[[str], Any]] = None
+    if sessions_cfg.enabled and sessions_cfg.summaries:
+        def summary_updater(session_id: str) -> None:  # noqa: E306
+            _update_summary_best_effort(ctx, session_id, sessions_cfg)
     hooks_dispatcher, hooks_cfg = _cli_hooks(config)
     health_state = _new_cli_health_state(ctx, config)
     trace_retention: Optional[Callable[[], Any]] = None
@@ -4882,9 +5119,12 @@ def _build_gateway_runtime(
         voice_ingest=voice_ingest,
         lifecycle_hooks=hooks_dispatcher,
         trace_retention=trace_retention,
+        source_memory=source_memory,
+        summary_updater=summary_updater,
     )
     # Для слива/закрытия dispatcher в gateway_run (вне конструктора runtime).
     runtime._prokop_cli_hooks = (hooks_dispatcher, hooks_cfg)  # type: ignore[attr-defined]
+    runtime._prokop_cli_sources = source_memory  # type: ignore[attr-defined]
     return runtime
 
 
@@ -4920,6 +5160,15 @@ def gateway_run(
             try:
                 dispatcher.close()
             except Exception:  # noqa: BLE001
+                pass
+        source_memory = getattr(runtime, "_prokop_cli_sources", None)
+        close_sources = getattr(
+            getattr(source_memory, "store", None), "close", None
+        )
+        if callable(close_sources):
+            try:
+                close_sources()
+            except Exception:  # noqa: BLE001 — закрытие источников не роняет остановку
                 pass
 
     state = getattr(runtime, "state", None)
