@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.17.0
+python -c "import prokop; print(prokop.__version__)"   # 0.18.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -768,6 +768,97 @@ Restart=on-failure
 KillSignal=SIGTERM
 TimeoutStopSec=60
 ```
+
+#### MAX: группы, каналы, команды и отправка файлов (0.18.0)
+
+**Типы чатов MAX и адресация.** Адаптер различает `dialog` → личный диалог
+(`dm`), `channel` → канал, `chat` и любое иное непустое значение → групповой
+чат (`group`); пустой тип — канал при `is_channel`, иначе `dm`.
+
+| Где | Когда бот отвечает |
+|---|---|
+| ЛС (`dialog`) | всегда, упоминание не нужно |
+| Группа (`chat`) / канал (`channel`) | `@username` в тексте, команда `/cmd@username`, ответ (reply) на сообщение бота |
+| Группа / канал при `require_mention: false` | любое сообщение (осторожно в шумных чатах) |
+| Группа / канал, пустой текст без вложений | не отвечает |
+
+`require_mention` задаётся глобально (`gateway.require_mention`) и
+переопределяется платформой (`gateway.platforms.max.require_mention: true|false`,
+`null` — наследовать глобальное). `@bot_extra` не считается упоминанием
+`@bot`. Нажатие кнопки адресовано боту; ответ на callback уходит без ссылки.
+
+**Доступ.** `allowed` — `user_id` отправителей; `allowed_chats` — белый
+список чатов/каналов: если список непустой, чат вне списка запрещён даже при
+`allow_all: true` (пустой список ограничений не вводит); `allow_all` открывает
+гейтвей целиком. В MAX у личного диалога `chat_id` ≠ `user_id` — ответы и
+`/id` используют `chat_id` события, `/id` показывает оба.
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+gateway:
+  enabled: true
+  require_mention: true            # глобально
+  platforms:
+    max:
+      enabled: true
+      token_env: PROKOP_MAX_TOKEN  # только имя переменной окружения
+      allowed: ["123456789"]       # user_id владельца/операторов
+      allowed_chats: ["-100123456", "-100654321"]  # chat_id групп/каналов
+      allow_all: false
+      require_mention: true        # false — без упоминания; null — как глобально
+```
+
+**Команды.** `/start`, `/help`, `/id` обрабатываются без вызова модели и
+только после авторизации (неавторизованный — `IGNORED`); распознаются
+`/cmd@username` и аргументы. `/id` выводит `platform`, `chat_type`, `chat_id`,
+`user_id`, а для группы/канала — подсказку про `allowed_chats` и
+`require_mention`. Управляющие `/new`, `/reset`, `/stop` работают как раньше
+и обходят защиту от параллельных ходов. `bot_started` (кнопка «Начать»)
+приходит как `/start` в ЛС; `bot_added`/`bot_removed` пишутся в лог без
+сообщения в чат; `message_edited` и собственные сообщения бота игнорируются.
+
+**Канал.** Бот должен быть администратором канала с правом публикации: ответ
+уходит в `chat_id` канала (не в `user_id` автора). При отказе прав платформа
+возвращает категорию ошибки — проверьте права администратора и `chat_id` из
+`/id`.
+
+**Лимит текста.** Одно сообщение MAX — до 4000 символов; длинный ответ
+адаптер разбивает по границе строки. Цитирование исходного сообщения
+(`link={"type":"reply","mid":…}`) ставится только на первую часть.
+
+**Отправка файлов (`send_file`, тулсет `chat`).** Агент отправляет файл в
+текущий чат события инструментом `send_file(path, caption)` (тулсет `chat`
+не входит в умолчание — включите `toolsets.enabled: [core, chat]` или
+`[core, documents, chat]` для цепочки `document_create` → `send_file`).
+Путь — только внутри рабочей области (`PROKOP_WORKSPACE`; `..`, NUL и выход
+за корень запрещены), файл должен существовать и быть обычным, секретные
+имена (`.env`, `.env.*`, `id_rsa`, `id_ed25519`, `auth.json`, `credentials`,
+`kubeconfig`, `*secret*`/`*password*`) не отправляются, потолок — 50 МБ,
+подпись — до 1024 символов. Вне чата (обычный ход/CLI) инструмент отвечает
+`{"error": "send_file доступен только в чате"}`. В группе/канале файл уходит
+в тот же `chat_id`. Для MAX загрузка идёт в два шага: `POST /uploads` →
+multipart-загрузка с boundary от `httpx` (без ручного `Content-Type`) и
+именем файла ≤ 200 символов с MIME-типом части (`application/pdf` для PDF) →
+`POST /messages?chat_id=…` с вложением; при `attachment.not.ready` /
+`errors.process.attachment.file.not.processed` отправка повторяется с
+задержками 5/15/45/90 с. Ответ инструмента:
+`{"ok": true, "path", "chat_id", "platform"}` или `{"error": ...}`.
+
+**Навык `max-community`.** Установка — копирование шаблона в профиль:
+
+```bash
+mkdir -p ~/.prokop/<профиль>/skills/max-community
+cp docs/skills/max-community/SKILL.md ~/.prokop/<профиль>/skills/max-community/SKILL.md
+prokop skills list --json      # в списке появится max-community
+```
+
+**Диагностика.** `prokop gateway status [--json]` показывает платформы,
+`allowed_chats`, эффективный `require_mention` по платформам, включённые
+тулсеты (включая `chat`) и курсоры — без сети и без ключа модели; `/id` в
+нужном чате даёт точные `chat_id`/`user_id`; журнал процесса (`journalctl`
+или вывод `gateway run`) содержит `bot_added`/`bot_removed` и ошибки
+доставки; `prokop doctor` проверяет конфигурацию без сети. Входящие медиа
+MAX не скачиваются (`fetch_attachment` → `None`).
 
 ### Голос (STT/TTS, opt-in)
 
@@ -1627,7 +1718,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 3771 passed, 3 skipped
+python -m pytest tests -q        # 3905 passed, 3 skipped
 ```
 
 ## 7. Устранение неполадок

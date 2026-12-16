@@ -7,6 +7,127 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-16
+
+### Добавлено
+
+- **MAX: группы, чаты и каналы (`prokop-max-groups`).**
+  - Новые события MAX (`gateway/max.py`): `bot_started` → синтетическое
+    событие `/start` в ЛС (`event_id="bot_started:<chat_id>:<timestamp>"` или
+    `None`, `message_id=None`); `bot_added`/`bot_removed` — только `log.info` с
+    `chat_id`, без сообщения в чат; `message_edited` и неизвестные типы
+    игнорируются; self-loop (`sender.user_id == bot.user_id`) отбрасывается до
+    дедупликации и адресации; `resolve_chat_type` (`dialog`→`dm`,
+    `channel`→`channel`, иное непустое→`group`, пусто → `is_channel ? channel
+    : dm`); `message_id` = `mid`; callback адресован боту
+    (`reply_to_bot=True`), несёт `message_id` сообщения с кнопкой и
+    `is_callback=True` (ответ без ссылки); `_display_name` учитывает
+    `name`/`first_name`/`username`.
+  - Контракт ядра: `InboundEvent.message_id` и `is_callback` в конце
+    dataclass (позиционная совместимость); `SenderGate.allow_chat` и
+    `authorize(platform, user_id, *, chat_id=None)` — чат вне непустого
+    `allowed_chats` запрещён даже при `allow_all`, старый вызов без `chat_id`
+    и пустой список работают как раньше. Секция
+    `gateway.platforms.<name>`: `allowed_chats` (список int/str → строки) и
+    per-platform `require_mention` (bool/строка/null — `null` наследует
+    глобальный; строгий разбор); `GatewayConfig.addressing_policy(platform)`;
+    `build_authorizer` раздаёт `allowed_chats`.
+  - Встроенные команды `gateway/commands.py`: `/start`, `/help`, `/id` без
+    вызова модели и до legacy `command_handler`/кэша/хода
+    (`event_command_handler`, `HandleOutcome.COMMAND`); `/id` показывает
+    `platform`, `chat_type`, `chat_id`, `user_id` (в MAX у ЛС `chat_id` ≠
+    `user_id`, поэтому показываются оба) и подсказку про
+    `allowed_chats`/`require_mention` для группы/канала; `/cmd@username` и
+    аргументы распознаются; неавторизованный получает `IGNORED`.
+  - Рантайм: `addressing_by_platform` (переопределение политики по
+    платформе), `event_command_handler`, ответ в группу/канал — в
+    `event.source.chat_id` (не `user_id`), цитирование исходного сообщения
+    (`message_id` → `reply_to`) только в первой части ответа; `bot_started`
+    и callback — без `link`. Разные `chat_id` — разные сессии
+    (`max:group:<id>`, `max:channel:<id>`, `max:dm:<id>`).
+  - CLI: `prokop gateway status [--json]` показывает `allowed_chats` и
+    эффективный `require_mention` по платформам и `toolsets.enabled`
+    (включая `chat`); `_build_gateway_runtime` передаёт
+    `addressing_by_platform` и `event_command_handler`.
+- **Отправка файлов из чата: инструмент `send_file` и тулсет `chat` (T10).**
+  `tools/chat_file.py` (`path` обязателен, `caption` ≤1024 по умолчанию `""`,
+  идемпотентная регистрация на импорте и `register_tools`), `gateway/chat_scope.py`
+  на `contextvars` (`bind_chat_delivery`/`reset_chat_delivery`/
+  `current_chat_delivery`); `GatewayRuntime` привязывает контекст чата вокруг
+  обработки события и сбрасывает в `finally`. Вне чата — `{"error": "send_file
+  доступен только в чате"}`. Ограничения: путь только внутри
+  `workspace_root()` (без `..`, NUL и выхода за корень), существующий обычный
+  файл, denylist (`.env`, `.env.*`, `id_rsa`, `id_ed25519`, `auth.json`,
+  `credentials`, `kubeconfig`, `*secret*`/`*password*`/`*passwd*`), размер
+  ≤ 50 МБ, подпись ≤ 1024; вызов `adapter.send_media(chat_id, path,
+  caption=...)`; ответ `{"ok": true, "path", "chat_id", "platform"}` или
+  `{"error": ...}` без исключений наружу. Тулсет `chat` (`includes=["core"]`,
+  `tools=["send_file"]`) не входит в `DEFAULT_ENABLED` и включается через
+  `toolsets.enabled` (тулбелт по умолчанию не меняется).
+- **Фикс загрузки вложений MAX (`MaxAdapter.send_media`).** Убран ручной
+  `Content-Type: multipart/form-data` — `httpx` сам формирует
+  `multipart/form-data; boundary=…` (ручной заголовок без boundary ломал
+  разбор); часть `data` уходит с именем файла и MIME-типом
+  (`application/pdf` для PDF, иначе `application/octet-stream`); имя файла
+  обрезается до 200 символов с сохранением расширения; токен вложения
+  извлекается из `token`, `fileId`/`url`+`token` и `photos.photoIds`
+  (включая словарь значений с токеном); отправка сообщения с вложением
+  повторяется при ответе `attachment.not.ready` /
+  `errors.process.attachment.file.not.processed` (400 или 200 с
+  `success: false`) с задержками `(5, 15, 45, 90)` секунд (4 повтора;
+  `media_ready_delays` и `sleep_fn` инжектируются в `MaxAdapter.__init__`,
+  по умолчанию `asyncio.sleep` без блокировки цикла); после исчерпания —
+  `SendResult.failure` с понятной деталью без тела и токена; прочие ошибки
+  (401/403/429/5xx, обычный 400) не ретраятся. Живой тест на LXC подтвердил:
+  PDF доставлен в ЛС владельца после паузы 5 с и повтора.
+- **Навык `max-community`.** Шаблон `docs/skills/max-community/SKILL.md`
+  (`name: max-community`, `version: 1.0.0`, `author: prokop`, `license: MIT`,
+  `metadata.prokop.origin: template`, `category: messaging`): адресация в
+  ЛС/группе/канале, команды, доступ и YAML, каналы и права администратора,
+  лимит 4000 и разбивка, вложения, чего не делать, диагностика, инструменты.
+  Тест `test_skill_max_community.py` (разбор, копирование во временный
+  профиль и `skills list --json`, отсутствие чужих имён, без сети).
+- **Версия и OpenSpec.** `version = "0.18.0"` (`pyproject.toml`,
+  `prokop.__version__`). Change `prokop-max-groups`: дельты `gateway`,
+  `messaging`, `cli`, `tools` (новые требования в `ADDED`, изменённые — в
+  `MODIFIED` с каноническими заголовками).
+
+### Изменено
+
+- Документация: `README.md`, `docs/GUIDE.md`, `docs/EVOLUTION.md`,
+  `docs/PRODUCT_SPEC.md`, `docs/ROADMAP.md`, `docs/PARITY.md`, `docs/FAQ.md`,
+  `BACKLOG.md` — MAX-группы/каналы, `allowed_chats` и per-platform
+  `require_mention`, встроенные команды, `send_file`/тулсет `chat`, фикс
+  загрузки MAX, навык `max-community`, счётчики тестов.
+
+### Ограничения 0.18.0
+
+- Входящие медиа MAX не скачиваются: `fetch_attachment` для MAX возвращает
+  `None` (голос MAX — `unsupported`); вложения MAX (картинки/файлы) не
+  разбираются агентом.
+- Webhook-приём MAX (`POST /subscriptions`), `PATCH /me/commands` и режим
+  спаривания (pairing) для групп/каналов — нет; используется длинный опрос.
+- Авто-приветствия на `bot_added` нет: событие только пишется в лог; один бот
+  на токен; для публикации в канал бот должен быть администратором канала с
+  правом публикации (иначе платформа отклоняет отправку).
+- Ответы MAX — без тредов: цитирование только `link` типа `reply` на первую
+  часть; `send_file` доступен только в чате (тулсет `chat` не входит в
+  `DEFAULT_ENABLED`), подпись ≤ 1024 символов, файл ≤ 50 МБ.
+- Лимиты платформы MAX: 30 rps на API и не более 2 сообщений в секунду в один
+  чат; ретраи доставки текста — только у адаптеров с `retry_safe` (MAX — нет).
+- Живая проверка упоминаний и прав администратора на боевом боте — после
+  релиза; тесты без сети (`MockTransport`/фейки).
+
+### Тесты 0.18.0
+
+- Новые: `test_gateway_commands.py`, `test_gateway_access.py`,
+  `test_gateway_max_groups.py`, `test_chat_file.py`,
+  `test_skill_max_community.py`; дополнены `test_gateway_config.py`,
+  `test_gateway_runtime.py`, `test_max_adapter.py`,
+  `test_gateway_wiring.py`.
+- Полный прогон: **3905 passed, 3 skipped, 0 failed** (собрано 3908) на
+  Windows; в 0.17.0 было 3771 passed, 3 skipped (+134 теста).
+
 ## [0.17.0] - 2026-12-15
 
 ### Добавлено

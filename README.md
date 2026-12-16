@@ -46,7 +46,10 @@
   POSIX-цитированием, `doctor` без сети);
 - `gateway` — ядро гейтвея и абстракция платформ обмена сообщениями (ключ
   сессии, нормализованное событие, контракт адаптера, авторизация, защита от
-  параллельных ходов, кэш агентов, подготовка ответа);
+  параллельных ходов, кэш агентов, подготовка ответа); в 0.18.0 — MAX-группы,
+  чаты и каналы (`allowed_chats`, per-platform `require_mention`, встроенные
+  команды `/start`/`/help`/`/id`, ответ в `chat_id` с `reply_to`), тулсет
+  `chat` с инструментом `send_file` и шаблон навыка `max-community`;
 - `tasks` — Task Engine (0.15.0, **opt-in**): очередь задач профиля
   (`<профиль>/tasks/`), 9 статусов и жёсткая таблица переходов, зависимости
   `needs` (DAG), один ход на задачу (`executor: turn`), lease/recover, CLI
@@ -515,7 +518,15 @@ if event is not None:
 заголовком `Authorization`; указатель длинного опроса `marker`; идентификатор
 сообщения — строка; адресация получателя `chat_id` (чат/канал) или `user:<id>`
 (диалог); действие «набор текста» доступно только в групповых чатах; медиа
-загружается в два шага (`POST /uploads` → загрузка → токен вложения).
+загружается в два шага (`POST /uploads` → multipart-загрузка с boundary от
+`httpx` без ручного `Content-Type` → токен вложения `fileId`/`token` или
+`photos.photoIds`); имя файла обрезается до 200 символов; отправка вложения
+повторяется при `attachment.not.ready` / `errors.process.attachment.file.not.processed`
+(задержки 5/15/45/90 с). В 0.18.0 (MAX-группы/каналы): `bot_started` →
+`/start` в ЛС, `bot_added`/`bot_removed` только в лог, `message_edited` и
+self-loop игнорируются, события несут `message_id`, callback адресован боту
+(`is_callback`, ответ без ссылки); ответ в группу/канал уходит в `chat_id`
+с цитированием исходного сообщения в первой части.
 
 ## Гейтвей в рантайме
 
@@ -536,15 +547,21 @@ gateway:
   allow_all: true                # или allowed: ["<user_id>", ...] по платформам
   platforms:
     telegram: {enabled: true, allowed: ["123456789"]}
-    max:      {enabled: false}
+    max:
+      enabled: true
+      allowed: ["123456789"]         # user_id владельца/операторов
+      allowed_chats: ["-100123456"]  # белый список чатов/каналов (чат вне списка запрещён даже при allow_all)
+      require_mention: true          # переопределяет глобальное require_mention (null — наследовать)
     vk:       {enabled: false, group_id: 123456789}
+toolsets:
+  enabled: [core, chat]          # chat — инструмент send_file (отправка файла в текущий чат)
 ```
 
 ```bash
 export PROKOP_TELEGRAM_TOKEN=...       # токен только из окружения
 prokop gateway run                     # опрос до остановки (Ctrl+C — дренаж)
 prokop gateway run --once              # один проход опроса и дренаж
-prokop gateway status                  # состояние: платформы, курсоры, ожидающие
+prokop gateway status                  # состояние: платформы, allowed_chats, упоминание, тулсеты, курсоры
 prokop gateway status --json
 ```
 
@@ -552,6 +569,34 @@ prokop gateway status --json
 дренажа, `1` — ошибка конфигурации (в тексте только имя переменной с токеном),
 `2` — ошибка исполнения (в том числе занятая блокировка профиля: второй
 процесс на тот же профиль не поднимется).
+
+### MAX: группы, каналы, команды и файлы (0.18.0)
+
+- **Адресация.** В ЛС сообщение адресовано всегда. В группе и канале при
+  `require_mention: true` бот отвечает на `@username`, команду `/cmd@username`
+  и ответ на своё сообщение; пустой текст без вложений не адресуется.
+  `require_mention: false` (глобально или у платформы) снимает требование
+  упоминания.
+- **Доступ.** `allowed` — `user_id` отправителей; `allowed_chats` — белый
+  список чатов/каналов (непустой список запрещает чат вне списка даже при
+  `allow_all`); `allow_all` открывает гейтвей, но не отменяет `allowed_chats`.
+- **Команды без модели:** `/start`, `/help`, `/id` (для группы/канала `/id`
+  показывает `platform`, `chat_type`, `chat_id`, `user_id` и подсказку про
+  `allowed_chats`/`require_mention`); управляющие `/new`, `/reset`, `/stop`
+  работают как раньше. В MAX у ЛС `chat_id` ≠ `user_id` — ответы идут по
+  `chat_id` события.
+- **Каналы.** Бот должен быть администратором канала с правом публикации:
+  ответ уходит в `chat_id` канала, не в `user_id` автора.
+- **Файлы.** Инструмент `send_file(path, caption)` в тулсете `chat`
+  (`toolsets.enabled: [core, chat]`) отправляет PDF/документы (`document_create`
+  или `prokop docs build`) и файлы рабочей области в текущий чат события: путь
+  только внутри `PROKOP_WORKSPACE`, секретные имена запрещены, файл ≤ 50 МБ,
+  подпись ≤ 1024; вне чата инструмент недоступен. Для MAX загрузка идёт
+  `POST /uploads` → multipart с boundary → `POST /messages?chat_id=…` с
+  повторной попыткой при `attachment.not.ready`.
+- **Навык.** Скопируйте `docs/skills/max-community/SKILL.md` в
+  `~/.prokop/<профиль>/skills/max-community/SKILL.md` — `prokop skills list`
+  покажет `max-community`.
 
 ## Политики безопасности
 
@@ -665,7 +710,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **3771 passed**, 3 skipped (собрано 3774; на Linux/macOS — 2 skipped).
+На момент публикации — **3905 passed**, 3 skipped (собрано 3908; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

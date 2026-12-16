@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.17.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.18.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 3771 юнит-тестами (3 skipped, собрано 3774) и проверкой установки в контейнере.
+(`openspec/`), покрыто 3905 юнит-тестами (3 skipped, собрано 3908) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -161,6 +161,21 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   авторизация отправителя, защита от параллельных ходов, кэш агентов, подготовка
   ответа; ограничения хода — домен-нейтральный шов `hooks` и `budget_factory`.
   Квоты, промокоды и планы в ядро не входят: пакет `prokop_access` (0 портов).
+  В 0.18.0 (**MAX-группы, каналы и файлы**, `prokop-max-groups`): белый список
+  чатов `allowed_chats` (чат вне непустого списка запрещён даже при `allow_all`),
+  per-platform `require_mention` (наследование глобального), встроенные команды
+  `/start`/`/help`/`/id` без модели (`/id` показывает и `chat_id`, и `user_id`),
+  события MAX `bot_started` → `/start`, `bot_added`/`bot_removed` только в лог,
+  `message_edited`/self-loop игнор, `message_id`/`is_callback`, ответ в `chat_id`
+  с `reply_to` только в первой части; тулсет `chat` и инструмент
+  `send_file(path, caption)` (только в чате, путь внутри `workspace_root`,
+  denylist секретов, ≤50 МБ, подпись ≤1024, тулсет не в `DEFAULT_ENABLED`);
+  фикс загрузки MAX (multipart с boundary без ручного `Content-Type`, имя ≤200,
+  MIME части, токен из `token`/`fileId`/`url`/`photos.photoIds`, ретраи
+  `attachment.not.ready`/`errors.process.attachment.file.not.processed`
+  5/15/45/90 с с инъекцией `sleep_fn`); CLI `gateway status` показывает
+  `allowed_chats`, эффективный `require_mention` и `toolsets.enabled`; шаблон
+  навыка `docs/skills/max-community/SKILL.md`.
 
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
@@ -199,7 +214,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 3771 юнит-тестов passed (3 skipped, собрано 3774; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 3905 юнит-тестов passed (3 skipped, собрано 3908; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -283,6 +298,14 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   номеров страниц (они в PDF/DOCX), DOCX-оглавление обновляется в Word;
   PDF/DOCX требуют extra `docs` (без него — `DocumentError` с подсказкой).
   Системный промпт байт-стабилен, новых обязательных зависимостей ядра нет.
+- MAX-группы, каналы и файлы (0.18.0): входящие медиа MAX не скачиваются
+  (`fetch_attachment` → `None`, голос MAX — `unsupported`), webhook/`PATCH
+  /me/commands`/pairing нет (длинный опрос), авто-приветствия на `bot_added`
+  нет (только лог), один бот на токен, для публикации в канал нужны права
+  администратора, `send_file` доступен только в чате (тулсет `chat` не входит
+  в `DEFAULT_ENABLED`), подпись ≤ 1024 символов, файл ≤ 50 МБ, квота платформы
+  30 rps / 2 msg/s; живые упоминания и права администратора проверяются после
+  релиза, тесты без сети.
 
 ## 8. Роадмап
 
@@ -408,6 +431,21 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   DNS-TOCTOU внутри Chromium, нет `web.fallback` и движков кроме Bing,
   `playwright install` из кода не запускается; сеть и браузер в тестах не
   используются.
+- **0.18** — MAX-группы, каналы и файлы в чат (`prokop-max-groups`):
+  `allowed_chats` и per-platform `require_mention`, встроенные команды
+  `/start`/`/help`/`/id` без модели, события MAX (`bot_started` → `/start`,
+  `bot_added`/`bot_removed` только лог, `message_edited`/self-loop игнор,
+  `message_id`/`is_callback`), ответ в `chat_id` с `reply_to` только в первой
+  части, тулсет `chat` и `send_file` (только в чате, workspace, denylist,
+  ≤50 МБ, подпись ≤1024), навык `docs/skills/max-community/SKILL.md`, CLI
+  `gateway status` (`allowed_chats`, эффективный `require_mention`,
+  `toolsets.enabled`); фикс загрузки MAX (multipart с boundary без ручного
+  `Content-Type`, имя ≤200, MIME части, токен из `token`/`fileId`/`url`/
+  `photos.photoIds`, ретраи `attachment.not.ready` 5/15/45/90 с с инъекцией
+  `sleep_fn`; живой тест на LXC — PDF доставлен в ЛС владельца). Ограничения:
+  входящие медиа MAX не скачиваются (`fetch_attachment` → `None`), webhook/
+  `PATCH /me/commands`/pairing нет, авто-приветствия на `bot_added` нет, один
+  бот на токен, права администратора канала нужны, квота MAX 30 rps / 2 msg/s.
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

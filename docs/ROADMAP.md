@@ -137,6 +137,22 @@
 > фоновый браузер, `web.fallback`, движки кроме Bing, изоляция остаточного
 > DNS-TOCTOU внутри Chromium, авторизация/соцсети/история поиска. 3771
 > passed, 3 skipped.
+>
+> **Примечание (2026-12-16, релиз 0.18.0):** **MAX-группы, каналы и файлы
+> в чат** сделаны (`prokop-max-groups`): `allowed_chats` и per-platform
+> `require_mention`, встроенные команды `/start`/`/help`/`/id` без модели,
+> события MAX (`bot_started` → `/start`, `bot_added`/`bot_removed` в лог,
+> `message_edited`/self-loop игнор, `message_id`/`is_callback`), ответ в
+> `chat_id` с `reply_to` только в первой части, тулсет `chat` и `send_file`
+> (только в чате, workspace, denylist, ≤50 МБ), навык `max-community`, CLI
+> `gateway status` с `allowed_chats`/`require_mention`/`toolsets.enabled`;
+> фикс загрузки MAX (multipart с boundary без ручного `Content-Type`, имя
+> ≤200, MIME части, ретраи `attachment.not.ready` 5/15/45/90 с; живой тест
+> на LXC — PDF доставлен в ЛС владельца после повтора). Вне 0.18.0:
+> входящие медиа MAX не скачиваются, webhook/`PATCH /me/commands`/pairing
+> нет, авто-приветствия на `bot_added` нет, один бот на токен, права
+> администратора канала нужны, квота MAX 30 rps / 2 msg/s. 3905 passed,
+> 3 skipped.
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
