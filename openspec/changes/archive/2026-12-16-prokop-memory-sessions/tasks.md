@@ -120,5 +120,5 @@
   `docs/PARITY.md`, версии в `src/prokop/__init__.py` и `src/pyproject.toml`
   → `0.19.0`. Код логики/тесты не трогать.
 
-- [ ] T13. **Интегратор (S).** Синхронизация спек, архив change, bench publish,
+- [x] T13. **Интегратор (S).** Синхронизация спек, архив change, bench publish,
   тег `v0.19.0`.
