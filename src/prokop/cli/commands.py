@@ -33,6 +33,7 @@ from prokop.cron.ticker import Ticker, add_job
 from prokop.gates.decide import GateRuntime
 from prokop.gates.store import GateStore
 from prokop.gateway.cache import AgentCache
+from prokop.gateway.commands import handle_builtin_command
 from prokop.gateway.config import (
     GatewayConfig,
     build_adapters,
@@ -4627,6 +4628,8 @@ def _gateway_platforms(
                 "token_env": platform.token_env,
                 "token_present": token_present,
                 "group_id": platform.group_id,
+                "allowed_chats": list(platform.allowed_chats),
+                "require_mention": gw.addressing_policy(name).require_mention,
                 "cursor": state.cursor_for(name),
             }
         )
@@ -4639,12 +4642,14 @@ def _gateway_text(
     state: GatewayState,
     platforms: list[dict[str, Any]],
     running: bool,
+    toolsets: Optional[list[str]] = None,
 ) -> str:
     """Человеческий отчёт о состоянии гейтвея (без секретов)."""
     lines = [
         f"гейтвей: {'включён' if gw.enabled else 'выключен (gateway.enabled)'}",
         f"профиль: {ctx.profile}",
         f"режим хода: {gw.turn_mode}, упоминание {'требуется' if gw.require_mention else 'не требуется'}",
+        f"тулсеты: {', '.join(toolsets) if toolsets else 'по умолчанию (core)'}",
     ]
     if running:
         pid = f", pid {state.pid}" if state.pid else ""
@@ -4657,10 +4662,15 @@ def _gateway_text(
             mark = "+" if row["token_present"] else "-"
             flag = "вкл" if row["enabled"] else "выкл"
             cursor = row["cursor"] if row["cursor"] is not None else "—"
-            lines.append(
+            mention = "требуется" if row.get("require_mention", gw.require_mention) else "не требуется"
+            line = (
                 f"  {flag} {row['platform']}: токен {mark} {row['token_env']}, "
-                f"курсор {cursor}"
+                f"курсор {cursor}, упоминание {mention}"
             )
+            chats = row.get("allowed_chats") or []
+            if chats:
+                line += f", чаты: {', '.join(chats)}"
+            lines.append(line)
     else:
         lines.append("платформы: не настроены")
     pending = state.list_pending()
@@ -4679,10 +4689,14 @@ def gateway_status(ctx: Context) -> Result:
     команда может создать каталог ``gateway`` и пустой lock-файл. Состояние
     (``state.json``) она только читает.
     """
-    _, gw = _gateway_config(ctx)
+    config, gw = _gateway_config(ctx)
     state = GatewayState.load(_gateway_state_file(ctx))
     running = _gateway_locked(ctx)
     platforms = _gateway_platforms(gw, state, ctx.env)
+    toolsets = [
+        str(name)
+        for name in (getattr(getattr(config, "toolsets", None), "enabled", None) or [])
+    ]
 
     data = {
         "profile": ctx.profile,
@@ -4692,6 +4706,7 @@ def gateway_status(ctx: Context) -> Result:
         "started_at": state.started_at,
         "turn_mode": gw.turn_mode,
         "require_mention": gw.require_mention,
+        "toolsets": toolsets,
         "platforms": platforms,
         "pending": state.list_pending(),
         "seen": len(state.seen),
@@ -4699,7 +4714,10 @@ def gateway_status(ctx: Context) -> Result:
         "state_path": str(_gateway_state_file(ctx)),
         "lock_path": str(_gateway_lock_file(ctx)),
     }
-    return Result(data=data, text=_gateway_text(ctx, gw, state, platforms, running))
+    return Result(
+        data=data,
+        text=_gateway_text(ctx, gw, state, platforms, running, toolsets),
+    )
 
 
 def _gateway_run_turn(
@@ -4851,6 +4869,11 @@ def _build_gateway_runtime(
         authorizer=build_authorizer(gw),
         guard=gw.session_guard(),
         addressing=gw.addressing_policy(),
+        addressing_by_platform={
+            platform.name: gw.addressing_policy(platform.name)
+            for platform in gw.enabled_platforms()
+        },
+        event_command_handler=handle_builtin_command,
         poll_timeout=gw.poll_timeout,
         drain_seconds=gw.drain_seconds if drain_seconds is None else drain_seconds,
         max_concurrent_turns=gw.max_concurrent_turns,

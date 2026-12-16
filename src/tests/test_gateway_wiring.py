@@ -33,7 +33,10 @@ GATEWAY = {
 }
 
 
-def gateway_config_loader(section: Optional[dict[str, Any]]):
+def gateway_config_loader(
+    section: Optional[dict[str, Any]],
+    toolsets_enabled: Optional[list[str]] = None,
+):
     """Загрузчик конфигурации профиля с заданной секцией гейтвея."""
 
     def loader(home: Path) -> Config:
@@ -41,6 +44,8 @@ def gateway_config_loader(section: Optional[dict[str, Any]]):
         config.model.provider = "deepseek"
         config.model.model = "deepseek-chat"
         config.gateway = dict(section or {})
+        if toolsets_enabled is not None:
+            config.toolsets.enabled = list(toolsets_enabled)
         return config
 
     return loader
@@ -51,6 +56,7 @@ def make_ctx(
     *,
     gateway: Optional[dict[str, Any]] = None,
     env: Optional[dict[str, str]] = None,
+    toolsets: Optional[list[str]] = None,
     **overrides: Any,
 ) -> Context:
     ctx = Context(
@@ -60,7 +66,7 @@ def make_ctx(
         stdin=io.StringIO(),
         stdout=io.StringIO(),
         stderr=io.StringIO(),
-        config_loader=gateway_config_loader(gateway),
+        config_loader=gateway_config_loader(gateway, toolsets),
     )
     for name, value in overrides.items():
         setattr(ctx, name, value)
@@ -152,6 +158,139 @@ def test_status_works_without_model_key(tmp_path):
     """Локальная команда: ни ключа модели, ни сети."""
     ctx = make_ctx(tmp_path, gateway=GATEWAY, env={"PROKOP_TELEGRAM_TOKEN": "t"})
     assert main(["gateway", "status"], context=ctx) == EXIT_OK
+
+
+def test_status_json_has_allowed_chats_and_effective_require_mention(tmp_path):
+    gateway = {
+        "enabled": True,
+        "require_mention": True,
+        "platforms": {
+            "max": {
+                "enabled": True,
+                "allow_all": True,
+                "allowed_chats": ["-100", 200],
+                "require_mention": False,
+            },
+            "telegram": {
+                "enabled": True,
+                "allow_all": True,
+                "allowed_chats": ["-300"],
+            },
+        },
+    }
+    env = {
+        "PROKOP_MAX_TOKEN": "max-secret-token",
+        "PROKOP_TELEGRAM_TOKEN": "tg-secret-token",
+    }
+    ctx = make_ctx(tmp_path, gateway=gateway, env=env)
+    assert main(["--json", "gateway", "status"], context=ctx) == EXIT_OK
+
+    payload = json.loads(out(ctx))
+    by_platform = {row["platform"]: row for row in payload["platforms"]}
+    assert by_platform["max"]["allowed_chats"] == ["-100", "200"]
+    assert by_platform["max"]["require_mention"] is False
+    assert by_platform["telegram"]["allowed_chats"] == ["-300"]
+    assert by_platform["telegram"]["require_mention"] is True
+    assert payload["require_mention"] is True
+    assert "max-secret-token" not in out(ctx)
+    assert "tg-secret-token" not in out(ctx)
+
+
+def test_status_text_shows_chats_and_mention_mode(tmp_path):
+    gateway = {
+        "enabled": True,
+        "require_mention": True,
+        "platforms": {
+            "max": {
+                "enabled": True,
+                "allowed_chats": ["-100"],
+                "require_mention": False,
+                "allow_all": True,
+            }
+        },
+    }
+    ctx = make_ctx(tmp_path, gateway=gateway, env={"PROKOP_MAX_TOKEN": "t"})
+    assert main(["gateway", "status"], context=ctx) == EXIT_OK
+
+    text = out(ctx)
+    assert "чаты: -100" in text
+    assert "упоминание не требуется" in text
+
+
+def test_status_json_reflects_toolsets_including_chat(tmp_path):
+    ctx = make_ctx(tmp_path, gateway=GATEWAY, env=ENV, toolsets=["core", "chat"])
+    assert main(["--json", "gateway", "status"], context=ctx) == EXIT_OK
+
+    payload = json.loads(out(ctx))
+    assert payload["toolsets"] == ["core", "chat"]
+
+    ctx_text = make_ctx(tmp_path, gateway=GATEWAY, env=ENV, toolsets=["core", "chat"])
+    assert main(["gateway", "status"], context=ctx_text) == EXIT_OK
+    assert "тулсеты: core, chat" in out(ctx_text)
+
+
+def test_build_gateway_runtime_wires_addressing_and_builtin_commands(
+    tmp_path, monkeypatch
+):
+    from prokop.cli import commands as commands_module
+    from prokop.gateway.adapters import SendResult
+    from prokop.gateway.commands import handle_builtin_command
+    from prokop.gateway.config import gateway_config_from_dict
+
+    class FakePolling:
+        platform = "max"
+        retry_safe = False
+        cursor = None
+
+        async def connect(self) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+        async def get_updates(self, timeout: int = 25):
+            return []
+
+        def normalize(self, update):
+            return None
+
+        def set_cursor(self, cursor) -> bool:
+            self.cursor = cursor
+            return True
+
+        async def send_text(self, chat_id, text, *, reply_to=None):
+            return SendResult.success("1")
+
+        async def set_typing(self, chat_id, *, action="typing") -> None:
+            return None
+
+    gateway = {
+        "enabled": True,
+        "require_mention": True,
+        "platforms": {
+            "max": {
+                "enabled": True,
+                "allow_all": True,
+                "allowed_chats": ["-100"],
+                "require_mention": False,
+            }
+        },
+    }
+    monkeypatch.setattr(
+        commands_module, "build_adapters", lambda cfg, env: [FakePolling()]
+    )
+    ctx = make_ctx(tmp_path, gateway=gateway, env=ENV)
+    gw = gateway_config_from_dict(gateway)
+
+    runtime = commands_module._build_gateway_runtime(ctx, gw)
+
+    assert runtime.event_command_handler is handle_builtin_command
+    assert runtime.gateway.event_command_handler is handle_builtin_command
+    assert runtime.addressing.require_mention is True
+    assert runtime.addressing_by_platform["max"].require_mention is False
+    gate = runtime.gateway.authorizer
+    assert gate.authorize("max", "u", chat_id="-100").allowed is True
+    assert gate.authorize("max", "u", chat_id="-200").allowed is False
 
 
 # --- run -------------------------------------------------------------------
