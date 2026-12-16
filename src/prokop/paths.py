@@ -66,6 +66,9 @@ DATABASE_NAME = "state.db"
 #: Имя файла индекса памяти профиля (SQLite FTS5).
 MEMORY_INDEX_NAME = "memory.db"
 
+#: Имя файла памяти источников профиля (``sources.db``, schema version 1).
+SOURCES_DB_NAME = "sources.db"
+
 
 def resolve_base() -> Path:
     """Возвращает базу домашних каталогов (без профиля)."""
@@ -124,6 +127,20 @@ def replace_file(source: Path | str, target: Path | str, *, attempts: int = 3) -
             if attempt == tries - 1:
                 raise
             time.sleep(0.05)
+
+
+def sources_database_path(home: Path | str) -> Path:
+    """Путь к базе памяти источников в конкретном домашнем каталоге профиля."""
+    return Path(home) / SOURCES_DB_NAME
+
+
+def resolve_sources_path(profile: str | None = None) -> Path:
+    """Возвращает путь к базе памяти источников (``<дом>/sources.db``).
+
+    Каталог/файл не создаётся на диске — только вычисляется путь; база
+    появляется лишь при ``memory.sources.enabled: true``.
+    """
+    return resolve_home(profile) / SOURCES_DB_NAME
 
 
 def resolve_memory_index_path(profile: str | None = None) -> Path:

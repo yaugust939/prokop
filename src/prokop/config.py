@@ -271,13 +271,85 @@ class ModelConfig:
         return None
 
 
+def _default_memory_sessions() -> Any:
+    """Секция ``memory.sessions`` по умолчанию (ленивый импорт против цикла)."""
+    from prokop.memory.settings import SessionsConfig
+
+    return SessionsConfig()
+
+
+def _default_memory_sources() -> Any:
+    """Секция ``memory.sources`` по умолчанию (ленивый импорт против цикла)."""
+    from prokop.memory.settings import SourcesConfig
+
+    return SourcesConfig()
+
+
 @dataclass
 class MemoryConfig:
-    """Конфигурация постоянной памяти."""
+    """Конфигурация постоянной памяти.
+
+    ``sessions`` и ``sources`` — аддитивные секции 0.19.0 (обе opt-in,
+    по умолчанию выключены); строгий разбор — в :mod:`prokop.memory.settings`.
+    """
 
     provider: Optional[str] = None
     #: Настройки выбранного провайдера (разбираются самим провайдером).
     options: dict[str, Any] = field(default_factory=dict)
+    #: Журнал сообщений, саммари сессий и recall (``memory.sessions``).
+    sessions: Any = field(default_factory=_default_memory_sessions)
+    #: Память источников и участников чатов (``memory.sources``).
+    sources: Any = field(default_factory=_default_memory_sources)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Представление секции для записи в файл профиля."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "MemoryConfig":
+        """Разобрать секцию ``memory`` строго.
+
+        Отсутствие ключей — значения по умолчанию; ``provider``/``options``
+        сохраняют прежний контракт; ``sessions``/``sources`` разбираются
+        строго (:class:`ConfigError` на неизвестный ключ/неверный тип).
+        """
+        from prokop.memory.settings import (
+            sessions_config_from_dict,
+            sources_config_from_dict,
+        )
+
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ConfigError(
+                "секция memory должна быть словарём, получено "
+                f"{type(data).__name__}: задайте memory: {{provider: file, options: {{}}}}"
+            )
+        unknown = sorted(
+            str(key)
+            for key in data
+            if key not in {"provider", "options", "sessions", "sources"}
+        )
+        if unknown:
+            raise ConfigError(f"memory.{unknown[0]}: неизвестный ключ")
+        provider = data.get("provider")
+        if provider is not None and not isinstance(provider, str):
+            raise ConfigError(
+                f"memory.provider: ожидается строка, получено {type(provider).__name__}"
+            )
+        options = data.get("options")
+        if options is None:
+            options = {}
+        if not isinstance(options, dict):
+            raise ConfigError(
+                f"memory.options: ожидается словарь, получено {type(options).__name__}"
+            )
+        return cls(
+            provider=provider,
+            options=dict(options),
+            sessions=sessions_config_from_dict(data.get("sessions")),
+            sources=sources_config_from_dict(data.get("sources")),
+        )
 
 
 @dataclass
@@ -523,7 +595,7 @@ class Config:
         if not isinstance(data, dict):
             return cls()
         model = ModelConfig(**(data.get("model") or {}))
-        memory = MemoryConfig(**(data.get("memory") or {}))
+        memory = MemoryConfig.from_dict(data.get("memory"))
         toolsets = ToolsetsConfig(**(data.get("toolsets") or {}))
         auxiliary = {
             name: AuxiliaryModelConfig(**(spec or {}))
