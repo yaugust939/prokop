@@ -8,6 +8,7 @@ OpenAPI-схемы (github.com/max-messenger/api-schema).
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -15,11 +16,18 @@ from typing import Any, Callable, Optional
 import httpx
 import pytest
 
-from prokop.gateway.adapters import ErrorCategory, SendError, is_retryable, split_text
+from prokop.gateway.adapters import (
+    ErrorCategory,
+    FetchedAttachment,
+    SendError,
+    is_retryable,
+    split_text,
+)
 from prokop.gateway.events import MessageType
 from prokop.gateway.max import (
     DEFAULT_BASE_URL,
     DEFAULT_MEDIA_READY_DELAYS,
+    MAX_ATTACHMENT_BYTES,
     MAX_FILENAME_LIMIT,
     MaxAdapter,
     _extract_token,
@@ -617,6 +625,32 @@ def test_normalize_attachments():
     assert event is not None
     assert event.message_type is MessageType.PHOTO
     assert event.attachments == ["tok-1"]
+
+
+def test_normalize_attachments_prefers_url_over_token():
+    url = "https://platform-api2.max.ru/files/photo.jpg"
+    event = normalize(
+        {
+            "update_type": "message_created",
+            "chat_id": 1,
+            "message": {
+                "recipient": {"chat_id": 1, "chat_type": "dialog"},
+                "body": {
+                    "mid": "m",
+                    "text": "",
+                    "attachments": [
+                        {
+                            "type": "image",
+                            "payload": {"photo_id": "p1", "token": "tok-1", "url": url},
+                        }
+                    ],
+                },
+            },
+        }
+    )
+    assert event is not None
+    assert event.message_type is MessageType.PHOTO
+    assert event.attachments == [url]
 
 
 def test_normalize_reply_context():
@@ -1425,3 +1459,156 @@ def test_send_media_401_is_not_retried(tmp_path):
     assert result.error is ErrorCategory.AUTH
     assert calls["messages"] == 1
     assert snooze.delays == []
+
+
+# --- fetch_attachment (входящие вложения MAX) -----------------------------
+
+
+def test_max_attachment_limit_is_20_mib():
+    assert MAX_ATTACHMENT_BYTES == 20 * 1024 * 1024
+
+
+def test_fetch_attachment_downloads_url_with_auth():
+    url = "https://platform-api2.max.ru/files/photo.jpg?expires=123&sig=abc"
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=b"JPEG-bytes", headers={"content-type": "image/jpeg"}
+        )
+
+    adapter, recorder = make_adapter(responder)
+    fetched = run(adapter.fetch_attachment(url))
+
+    assert isinstance(fetched, FetchedAttachment)
+    assert fetched.data == b"JPEG-bytes"
+    assert fetched.filename == "photo.jpg"
+    assert fetched.content_type == "image/jpeg"
+    assert len(recorder.requests) == 1
+    request = recorder.requests[0]
+    assert request.method == "GET"
+    assert str(request.url) == url
+    assert request.headers.get("authorization") == TOKEN
+
+
+def test_fetch_attachment_allows_max_cdn_subdomain():
+    url = "https://cdn.okcdn.ru/media/pic.png"
+
+    adapter, recorder = make_adapter(
+        lambda request: httpx.Response(
+            200, content=b"PNG", headers={"content-type": "image/png"}
+        )
+    )
+    fetched = run(adapter.fetch_attachment(url))
+
+    assert fetched is not None
+    assert fetched.filename == "pic.png"
+    assert recorder.requests[0].headers.get("authorization") == TOKEN
+
+
+def test_fetch_attachment_filename_falls_back_to_content_type():
+    cases = [
+        ("image/jpeg", "attachment.jpg"),
+        ("image/png", "attachment.png"),
+        ("application/octet-stream", "attachment.bin"),
+    ]
+    for content_type, expected in cases:
+        adapter, _ = make_adapter(
+            lambda request, ct=content_type: httpx.Response(
+                200, content=b"data", headers={"content-type": ct}
+            )
+        )
+        fetched = run(adapter.fetch_attachment("https://max.ru/"))
+        assert fetched is not None
+        assert fetched.filename == expected
+
+
+def test_fetch_attachment_foreign_host_returns_none_without_auth(caplog):
+    secret_url = "https://evil.example/photo.jpg?token=QUERY-SECRET"
+    adapter, recorder = make_adapter(
+        lambda request: httpx.Response(200, content=b"bad")
+    )
+    with caplog.at_level(logging.WARNING):
+        assert run(adapter.fetch_attachment(secret_url)) is None
+    assert recorder.requests == []
+    assert TOKEN not in caplog.text
+    assert "QUERY-SECRET" not in caplog.text
+    assert "evil.example" in caplog.text
+
+
+def test_fetch_attachment_lookalike_host_returns_none():
+    adapter, recorder = make_adapter(
+        lambda request: httpx.Response(200, content=b"bad")
+    )
+    assert run(adapter.fetch_attachment("https://max.ru.evil.example/photo.jpg")) is None
+    assert recorder.requests == []
+
+
+def test_fetch_attachment_rejects_non_http_literal_ip_and_token(caplog):
+    adapter, recorder = make_adapter(
+        lambda request: httpx.Response(200, content=b"bad")
+    )
+    with caplog.at_level(logging.WARNING):
+        assert run(adapter.fetch_attachment("ftp://platform-api2.max.ru/x")) is None
+        assert run(adapter.fetch_attachment("http://127.0.0.1/x.jpg")) is None
+        assert run(adapter.fetch_attachment("tok-1")) is None
+    assert recorder.requests == []
+    assert TOKEN not in caplog.text
+    assert "нужен URL вложения из Update" in caplog.text
+
+
+def test_fetch_attachment_http_403_returns_none_without_token(caplog):
+    def responder(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"message": "forbidden"})
+
+    adapter, _ = make_adapter(responder)
+    with caplog.at_level(logging.WARNING):
+        assert run(adapter.fetch_attachment("https://platform-api2.max.ru/f/1")) is None
+    assert TOKEN not in caplog.text
+    assert "403" in caplog.text
+
+
+def test_fetch_attachment_network_error_returns_none_without_token(caplog):
+    def responder(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("network down", request=request)
+
+    url = "https://platform-api2.max.ru/f/1?sign=QUERY-SECRET"
+    adapter, _ = make_adapter(responder)
+    with caplog.at_level(logging.WARNING):
+        assert run(adapter.fetch_attachment(url)) is None
+    assert TOKEN not in caplog.text
+    assert "network down" not in caplog.text
+    assert "QUERY-SECRET" not in caplog.text
+
+
+def test_fetch_attachment_size_limit_by_content_length(monkeypatch, caplog):
+    monkeypatch.setattr("prokop.gateway.max.MAX_ATTACHMENT_BYTES", 4)
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"0123456789",
+            headers={"content-type": "image/jpeg", "content-length": "10"},
+        )
+
+    adapter, _ = make_adapter(responder)
+    with caplog.at_level(logging.WARNING):
+        assert run(adapter.fetch_attachment("https://platform-api2.max.ru/f/1")) is None
+    assert TOKEN not in caplog.text
+    assert "больше" in caplog.text
+
+
+def test_fetch_attachment_size_limit_streaming(monkeypatch, caplog):
+    monkeypatch.setattr("prokop.gateway.max.MAX_ATTACHMENT_BYTES", 4)
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(b"0123456789"),
+            headers={"content-type": "image/png"},
+        )
+
+    adapter, _ = make_adapter(responder)
+    with caplog.at_level(logging.WARNING):
+        assert run(adapter.fetch_attachment("https://platform-api2.max.ru/f/1")) is None
+    assert TOKEN not in caplog.text
+    assert "больше" in caplog.text
