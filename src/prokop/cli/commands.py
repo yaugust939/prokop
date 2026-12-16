@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, TextIO
 from uuid import uuid4
@@ -85,9 +86,11 @@ from prokop.memory.factory import (
 from prokop.memory.file_provider import FileMemoryProvider
 from prokop.memory.manager import MemoryManager
 from prokop.memory.provider import MemoryProvider
+from prokop.memory.recall import ALL as RECALL_ALL
+from prokop.memory.recall import format_recall_block, recall as recall_sessions
 from prokop.memory.session_summary import update_session_summary
 from prokop.memory.settings import SessionsConfig, SourcesConfig
-from prokop.memory.sources import SourceMemory, SourceStore
+from prokop.memory.sources import SourceMemory, SourceStore, parse_source_key
 from prokop.paths import (
     GATEWAY_DIR,
     HEALTH_FILENAME,
@@ -129,7 +132,12 @@ from prokop.skills import metrics as skill_metrics
 from prokop.skills.curator import Curator
 from prokop.skills.discovery import SkillStore, discover_skills
 from prokop.store.journal import TurnJournal
-from prokop.store.search import ensure_fts, search_sessions
+from prokop.store.search import (
+    ensure_fts,
+    search_journal,
+    search_sessions,
+    search_summaries,
+)
 from prokop.store.sessions import LEGACY_DB_FILENAME, SessionStore
 from prokop.subagents.pump import deliver_pending, deliver_waiting
 from prokop.tasks.config import tasks_config_from_dict as _tasks_config_from_dict
@@ -139,6 +147,7 @@ from prokop.subagents.runtime import SessionRuntime
 from prokop.subagents.tool import DELEGATION_TOOL_NAME, bind_engine, reset_engine
 from prokop.tools.registry import ToolRegistry
 from prokop.tools.toolsets import build_toolbelt, restrict_registry
+from prokop.timeutil import utcnow
 from prokop.trace.config import TraceConfig, trace_config_from_dict
 from prokop.trace.reader import export_trace, read_events
 from prokop.trace.retention import apply_retention
@@ -1177,6 +1186,7 @@ async def run_turn_once(
     turn_id = turn_id or uuid4().hex
     sessions_cfg = _memory_sessions(config)
     sessions_enabled = bool(sessions_cfg.enabled)
+    sources_enabled = bool(_memory_sources(config).enabled)
     turn_origin = origin if origin is not None else current_turn_origin()
     if (
         turn_origin is None
@@ -1202,7 +1212,7 @@ async def run_turn_once(
 
         if manager is not None:
             try:
-                if sessions_enabled:
+                if sessions_enabled or sources_enabled:
                     platform, agent_context = _turn_memory_context(
                         source, turn_origin
                     )
@@ -1798,6 +1808,77 @@ def _tasks_check(ctx: Context, config: Config) -> tuple[bool, str]:
     )
 
 
+def _readonly_table_count(conn: sqlite3.Connection, table: str) -> int:
+    """COUNT(*) таблицы на read-only соединении; нет таблицы — ``0``."""
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+
+
+def _memory30_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Read-only чек памяти 3.0: ``state.db`` журнал/саммари и ``sources.db``.
+
+    Базы не создаются и не изменяются (URI ``mode=ro``); отсутствие файла —
+    норма, битый файл — предупреждение (``ok=False``), не сбой ``doctor``.
+    """
+    sessions_cfg = _memory_sessions(config)
+    sources_cfg = _memory_sources(config)
+    mode = (
+        f"sessions: {'вкл' if sessions_cfg.enabled else 'выкл'}, "
+        f"sources: {'вкл' if sources_cfg.enabled else 'выкл'}"
+    )
+    ok = True
+    details: list[str] = []
+    state_path = database_path(ctx.home)
+    if state_path.exists():
+        try:
+            conn = sqlite3.connect(
+                f"{state_path.resolve().as_uri()}?mode=ro", uri=True
+            )
+            try:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                meta = _readonly_table_count(conn, "message_meta")
+                summaries = _readonly_table_count(conn, "session_summaries")
+            finally:
+                conn.close()
+            details.append(
+                f"state.db (user_version={version}, meta {meta}, "
+                f"саммари {summaries})"
+            )
+        except sqlite3.Error as exc:
+            ok = False
+            details.append(
+                f"предупреждение: {state_path.name} не читается ({exc})"
+            )
+    else:
+        details.append("state.db ещё нет")
+    sources_path = sources_database_path(ctx.home)
+    if sources_path.exists():
+        try:
+            conn = sqlite3.connect(
+                f"{sources_path.resolve().as_uri()}?mode=ro", uri=True
+            )
+            try:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                sources_count = _readonly_table_count(conn, "sources")
+                participants = _readonly_table_count(conn, "participants")
+            finally:
+                conn.close()
+            details.append(
+                f"sources.db (user_version={version}, источников {sources_count}, "
+                f"участников {participants})"
+            )
+        except sqlite3.Error as exc:
+            ok = False
+            details.append(
+                f"предупреждение: {sources_path.name} не читается ({exc})"
+            )
+    else:
+        details.append("sources.db ещё нет")
+    return ok, f"{mode}; " + "; ".join(details)
+
+
 def doctor(ctx: Context, *, live: bool = False) -> Result:
     """Проверить окружение профиля, не обращаясь к модели (сеть — только ``live``)."""
     config = ctx.config_loader(ctx.home)
@@ -1857,6 +1938,8 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
                 False,
                 f"{memory_name} — не инициализирован, используется встроенная",
             )
+
+    add("память 3.0", *_memory30_check(ctx, config))
 
     registry = ctx.registry_factory()
     registry.discover()
@@ -2223,6 +2306,14 @@ def sessions_list(ctx: Context, *, limit: int = 50) -> Result:
     store = ctx.session_store_factory(ctx.home)
     try:
         sessions = store.list_sessions()[:limit]
+        summaries = {
+            str(s.get("id")): store.get_summary(str(s.get("id")))
+            for s in sessions
+        }
+        meta_counts = {
+            str(s.get("id")): store.count_session_meta(str(s.get("id")))
+            for s in sessions
+        }
     finally:
         store.close()
 
@@ -2234,6 +2325,13 @@ def sessions_list(ctx: Context, *, limit: int = 50) -> Result:
             "started_at": s.get("started_at"),
             "last_activity": s.get("last_activity"),
             "message_count": s.get("message_count"),
+            "has_summary": summaries.get(str(s.get("id"))) is not None,
+            "summary": (
+                summaries[str(s.get("id"))].get("summary")
+                if summaries.get(str(s.get("id"))) is not None
+                else None
+            ),
+            "meta_count": meta_counts.get(str(s.get("id")), 0),
         }
         for s in sessions
     ]
@@ -2249,13 +2347,15 @@ def sessions_list(ctx: Context, *, limit: int = 50) -> Result:
 
 
 def sessions_show(ctx: Context, session_id: str) -> Result:
-    """Показать одну сессию с сообщениями."""
+    """Показать одну сессию с сообщениями, метаданными и саммари."""
     store = ctx.session_store_factory(ctx.home)
     try:
         session = store.get_session(session_id)
         if session is None:
             raise CliError(f"сессия {session_id!r} не найдена")
         messages = store.get_messages(session_id)
+        meta = store.get_session_meta(session_id)
+        summary = store.get_summary(session_id)
     finally:
         store.close()
 
@@ -2267,13 +2367,23 @@ def sessions_show(ctx: Context, session_id: str) -> Result:
         }
         for m in messages
     ]
-    data = {"session": session, "messages": rows, "count": len(rows)}
+    data = {
+        "session": session,
+        "messages": rows,
+        "count": len(rows),
+        "meta": meta,
+        "summary": summary,
+    }
     if rows:
         text = "\n".join(
             f"[{r['position']}] {r['role']}: {r['content'] or ''}" for r in rows
         )
     else:
         text = f"Сессия {session_id}: сообщений нет."
+    if summary and summary.get("summary"):
+        text += f"\n\nСаммари:\n{summary['summary']}"
+    if meta:
+        text += f"\n\nМетаданные: {len(meta)} записей."
     return Result(data=data, text=text)
 
 
@@ -2299,6 +2409,114 @@ def sessions_search(ctx: Context, query: str, *, limit: int = 20) -> Result:
     else:
         text = "Совпадений нет."
     return Result(data={"results": hits, "count": len(hits)}, text=text)
+
+
+def sessions_summary(
+    ctx: Context, session_id: str, *, refresh: bool = False
+) -> Result:
+    """Собрать или обновить саммари сессии (``session_summaries``)."""
+    config = ctx.config_loader(ctx.home)
+    sessions_cfg = _memory_sessions(config)
+    if not database_path(ctx.home).exists():
+        raise CliError(f"сессия {session_id!r} не найдена")
+    store = ctx.session_store_factory(ctx.home)
+    try:
+        session = store.get_session(session_id)
+        if session is None:
+            raise CliError(f"сессия {session_id!r} не найдена")
+        build_cfg = (
+            sessions_cfg
+            if sessions_cfg.summaries
+            else replace(sessions_cfg, summaries=True)
+        )
+        row = store.get_summary(session_id)
+        refreshed = False
+        if refresh or row is None:
+            update_session_summary(store, session_id, sessions_config=build_cfg)
+            row = store.get_summary(session_id)
+            refreshed = True
+        meta = store.get_session_meta(session_id)
+    finally:
+        store.close()
+    summary_text = str(row.get("summary") or "") if row else ""
+    data = {
+        "session_id": session_id,
+        "session": session,
+        "summary": summary_text,
+        "record": row,
+        "meta": meta,
+        "refreshed": refreshed,
+    }
+    text = (
+        summary_text
+        if summary_text
+        else f"Саммари сессии {session_id} не собрано."
+    )
+    return Result(data=data, text=text)
+
+
+def sessions_recall(
+    ctx: Context, query: str, *, limit: Optional[int] = None
+) -> Result:
+    """Найти прошлые сессии (операторский scope ``ALL``) по окну времени/FTS."""
+    config = ctx.config_loader(ctx.home)
+    sessions_cfg = _memory_sessions(config)
+    wanted = int(limit) if limit is not None else int(sessions_cfg.recall_limit)
+    if wanted <= 0:
+        wanted = 5
+    hits: list[dict[str, Any]] = []
+    block = ""
+    if database_path(ctx.home).exists():
+        store = ctx.session_store_factory(ctx.home)
+        try:
+            hits = recall_sessions(
+                store, query, scope=RECALL_ALL, limit=wanted
+            )
+        finally:
+            store.close()
+        block = format_recall_block(
+            hits, max_chars=sessions_cfg.recall_budget_chars
+        )
+    data = {"query": query, "hits": hits, "count": len(hits), "block": block}
+    text = block if hits else "Совпадений нет."
+    return Result(data=data, text=text)
+
+
+def sessions_prune(ctx: Context, *, days: Optional[int] = None) -> Result:
+    """Удалить старые сообщения журнала и саммари (``SessionStore.prune_journal``)."""
+    config = ctx.config_loader(ctx.home)
+    sessions_cfg = _memory_sessions(config)
+    if days is None:
+        days = int(sessions_cfg.retention_days or 0)
+    try:
+        days_value = int(days)
+    except (TypeError, ValueError):
+        raise CliError("--days: ожидается целое число", EXIT_USAGE) from None
+    if days_value <= 0:
+        raise CliError(
+            "укажите --days N (N > 0) или memory.sessions.retention_days",
+            EXIT_USAGE,
+        )
+    cutoff = (utcnow() - timedelta(days=days_value)).isoformat()
+    removed = {"messages": 0, "summaries": 0}
+    if database_path(ctx.home).exists():
+        store = ctx.session_store_factory(ctx.home)
+        try:
+            removed = store.prune_journal(cutoff)
+        finally:
+            store.close()
+    data = {
+        "days": days_value,
+        "cutoff": cutoff,
+        "removed": removed,
+        "messages": int(removed.get("messages") or 0),
+        "summaries": int(removed.get("summaries") or 0),
+    }
+    text = (
+        f"Удалено: сообщений {data['messages']}, саммари {data['summaries']} "
+        f"(старше {days_value} дн.)."
+    )
+    return Result(data=data, text=text)
 
 
 def skills_list(ctx: Context) -> Result:
@@ -2860,42 +3078,195 @@ def memory_list(ctx: Context) -> Result:
     )
 
 
+def _search_journal_and_summaries(
+    ctx: Context, query: str, *, limit: int
+) -> dict[str, Any]:
+    """Дополнительный поиск по журналу и саммари ``state.db`` (без создания БД)."""
+    supplement: dict[str, Any] = {
+        "journal": [],
+        "summaries": [],
+        "journal_count": 0,
+    }
+    db_path = database_path(ctx.home)
+    if not db_path.exists() or not str(query or "").strip():
+        return supplement
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            journal = search_journal(conn, query, limit=limit)
+        except sqlite3.Error as exc:
+            log.warning("Поиск по журналу не удался: %s", exc)
+            journal = []
+        try:
+            summaries = search_summaries(conn, query, limit=limit)
+        except sqlite3.Error as exc:
+            log.warning("Поиск по саммари не удался: %s", exc)
+            summaries = []
+    finally:
+        conn.close()
+    supplement["journal"] = journal
+    supplement["summaries"] = summaries
+    supplement["journal_count"] = len(journal)
+    return supplement
+
+
 def memory_search(ctx: Context, query: str, *, limit: int = 10) -> Result:
-    """Найти записи в постоянной памяти."""
+    """Найти записи в постоянной памяти, журнале ходов и саммари сессий."""
     provider = _file_memory(ctx)
     if provider is None:
         return _memory_unsupported(ctx)
 
     records = provider.search(query, limit=limit)
+    supplement = _search_journal_and_summaries(ctx, query, limit=limit)
+    blocks: list[str] = []
     if records:
-        text = "\n".join(
-            f"{record.get('kind')}: "
-            f"{str(record.get('key')) + ' = ' if record.get('key') else ''}"
-            f"{record.get('value')}"
-            for record in records
+        blocks.append(
+            "\n".join(
+                f"{record.get('kind')}: "
+                f"{str(record.get('key')) + ' = ' if record.get('key') else ''}"
+                f"{record.get('value')}"
+                for record in records
+            )
         )
-    else:
-        text = "Совпадений нет."
+    if supplement["journal"]:
+        blocks.append(
+            "Журнал ходов:\n"
+            + "\n".join(
+                f"- {hit.get('session_id')} [{hit.get('role')}]: "
+                f"{hit.get('snippet')}"
+                for hit in supplement["journal"]
+            )
+        )
+    if supplement["summaries"]:
+        blocks.append(
+            "Саммари сессий:\n"
+            + "\n".join(
+                f"- {hit.get('session_id')}: "
+                f"{str(hit.get('summary') or '')[:200]}"
+                for hit in supplement["summaries"]
+            )
+        )
+    text = "\n\n".join(blocks) if blocks else "Совпадений нет."
     return Result(
         data={
             "provider": provider.name,
             "query": query,
             "records": records,
             "count": len(records),
+            "journal": supplement["journal"],
+            "journal_count": supplement["journal_count"],
+            "summaries": supplement["summaries"],
         },
         text=text,
     )
 
 
-def memory_forget(ctx: Context, key: str, *, all: bool = False) -> Result:
+def _resolve_source_key(
+    store: SourceStore, target: str, *, platform: Optional[str] = None
+) -> Optional[str]:
+    """Ключ источника из ``source_key`` или ``chat_id`` (без записи в БД)."""
+    text = str(target or "").strip()
+    if not text:
+        return None
+    try:
+        parse_source_key(text)
+        return text
+    except ValueError:
+        pass
+    row = store.find_source(text, platform=platform)
+    if row and row.get("source_key"):
+        return str(row["source_key"])
+    return None
+
+
+def memory_forget(
+    ctx: Context,
+    key: str,
+    *,
+    all: bool = False,
+    source: Optional[str] = None,
+    platform: Optional[str] = None,
+    purge: bool = False,
+) -> Result:
     """Удалить факт из постоянной памяти (``all=True`` — всю память профиля).
 
     Забывание сквозное: JSONL, индекс памяти и полнотекстовые индексы
     сообщений в ``state.db`` (см. :func:`prokop.memory.resolver.forget`).
+    ``source`` — забыть один источник (``source_key`` или ``chat_id``):
+    источник/участники/события/заметки, журнал/саммари/мета и scoped-факты.
+    ``all=True`` сохраняет W2-семантику ``removed`` и дополнительно чистит
+    ``message_meta``/``session_summaries``/``sources.db``; ``purge`` физически
+    удаляет журнальные сообщения.
     """
     provider = _file_memory(ctx)
     if provider is None:
         return _memory_unsupported(ctx)
+
+    if source:
+        source_store = SourceStore(sources_database_path(ctx.home))
+        try:
+            source_key = _resolve_source_key(
+                source_store, source, platform=platform
+            )
+            if not source_key:
+                removed_zeros = {
+                    "jsonl": 0,
+                    "index": 0,
+                    "messages": 0,
+                    "meta": 0,
+                    "summaries": 0,
+                    "sources": 0,
+                    "participants": 0,
+                    "events": 0,
+                    "notes": 0,
+                }
+                return Result(
+                    data={
+                        "provider": provider.name,
+                        "mode": provider.retrieval,
+                        "source": source,
+                        "source_key": None,
+                        "found": False,
+                        "removed": removed_zeros,
+                        "removed_total": 0,
+                    },
+                    text=f"Источник {source!r} не найден.",
+                )
+            source_removed = source_store.forget_source(source_key)
+        finally:
+            source_store.close()
+        journal_removed = provider.forget_source(source_key)
+        removed = {
+            "jsonl": int(journal_removed.get("jsonl") or 0),
+            "index": int(journal_removed.get("index") or 0),
+            "messages": int(journal_removed.get("messages") or 0),
+            "meta": int(journal_removed.get("meta") or 0),
+            "summaries": int(journal_removed.get("summaries") or 0),
+            "sources": int(source_removed.get("sources") or 0),
+            "participants": int(source_removed.get("participants") or 0),
+            "events": int(source_removed.get("events") or 0),
+            "notes": int(source_removed.get("notes") or 0),
+        }
+        total = sum(removed.values())
+        data = {
+            "provider": provider.name,
+            "mode": provider.retrieval,
+            "source": source,
+            "source_key": source_key,
+            "found": True,
+            "removed": removed,
+            "removed_total": total,
+        }
+        text = (
+            f"Источник {source_key} забыт: "
+            f"jsonl {removed['jsonl']}, индекс {removed['index']}, "
+            f"сообщений {removed['messages']}, мета {removed['meta']}, "
+            f"саммари {removed['summaries']}, источников {removed['sources']}, "
+            f"участников {removed['participants']}, событий {removed['events']}, "
+            f"заметок {removed['notes']}."
+        )
+        return Result(data=data, text=text)
 
     report = provider.forget_report(key, all=all)
     removed = {
@@ -2903,13 +3274,43 @@ def memory_forget(ctx: Context, key: str, *, all: bool = False) -> Result:
         "index": report.index,
         "messages": report.messages,
     }
+    cleaned: dict[str, int] = {
+        "meta": 0,
+        "summaries": 0,
+        "journal_messages": 0,
+        "sources": 0,
+        "participants": 0,
+        "events": 0,
+        "notes": 0,
+    }
+    if all:
+        if database_path(ctx.home).exists():
+            store = ctx.session_store_factory(ctx.home)
+            try:
+                journal_counts = store.delete_all_journal(purge=bool(purge))
+            finally:
+                store.close()
+            cleaned["meta"] = int(journal_counts.get("meta") or 0)
+            cleaned["summaries"] = int(journal_counts.get("summaries") or 0)
+            cleaned["journal_messages"] = int(journal_counts.get("messages") or 0)
+        source_store = SourceStore(sources_database_path(ctx.home))
+        try:
+            sources_removed = source_store.forget_all()
+        finally:
+            source_store.close()
+        cleaned["sources"] = int(sources_removed.get("sources") or 0)
+        cleaned["participants"] = int(sources_removed.get("participants") or 0)
+        cleaned["events"] = int(sources_removed.get("events") or 0)
+        cleaned["notes"] = int(sources_removed.get("notes") or 0)
     data = {
         "provider": provider.name,
         "mode": provider.retrieval,
         "key": key,
         "all": bool(all),
+        "purge": bool(purge),
         "removed": removed,
         "removed_total": report.total,
+        "cleaned": cleaned,
     }
     if all:
         text = (
@@ -2917,6 +3318,12 @@ def memory_forget(ctx: Context, key: str, *, all: bool = False) -> Result:
             f"jsonl {report.jsonl}, индекс {report.index}, "
             f"сообщения {report.messages}."
         )
+        if any(cleaned.values()):
+            text += (
+                f" Журнал: мета {cleaned['meta']}, саммари {cleaned['summaries']}, "
+                f"сообщений {cleaned['journal_messages']}; "
+                f"источников {cleaned['sources']}."
+            )
     elif report.total:
         text = (
             f"Факт {key!r} удалён: "
@@ -2925,6 +3332,143 @@ def memory_forget(ctx: Context, key: str, *, all: bool = False) -> Result:
         )
     else:
         text = f"Факт {key!r} не найден."
+    return Result(data=data, text=text)
+
+
+def memory_sources_list(
+    ctx: Context, *, platform: Optional[str] = None
+) -> Result:
+    """Перечислить источники памяти (``sources.db``) без создания БД."""
+    config = ctx.config_loader(ctx.home)
+    sources_cfg = _memory_sources(config)
+    memory = SourceMemory(
+        SourceStore(sources_database_path(ctx.home)), config=sources_cfg
+    )
+    try:
+        rows = memory.list_sources(platform=platform)
+        counts = {
+            str(row.get("source_key")): memory.store.count_participants(
+                str(row.get("source_key"))
+            )
+            for row in rows
+        }
+    finally:
+        memory.store.close()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["participants_count"] = counts.get(str(row.get("source_key")), 0)
+        items.append(item)
+    if items:
+        text = "\n".join(
+            f"{item.get('source_key')}  "
+            f"{item.get('title') or item.get('username') or '—'}  "
+            f"сообщений {item.get('message_count') or 0}  "
+            f"участников {item.get('participants_count', 0)}"
+            for item in items
+        )
+    else:
+        text = "Источников нет."
+    return Result(
+        data={"sources": items, "count": len(items)}, text=text
+    )
+
+
+def memory_sources_show(
+    ctx: Context, target: str, *, platform: Optional[str] = None
+) -> Result:
+    """Показать источник (карточку, участников, заметки, события)."""
+    config = ctx.config_loader(ctx.home)
+    sources_cfg = _memory_sources(config)
+    store = SourceStore(sources_database_path(ctx.home))
+    memory = SourceMemory(store, config=sources_cfg)
+    try:
+        key = _resolve_source_key(store, target, platform=platform)
+        source = memory.get_source(key) if key else None
+        found = source is not None
+        participants = memory.participants(key) if key else []
+        notes = memory.notes(key) if key else []
+        events = memory.events(key) if key else []
+        card = (
+            memory.render_card(
+                key, max_chars=sources_cfg.prompt_budget_chars
+            )
+            if key and found
+            else ""
+        )
+    finally:
+        store.close()
+    data = {
+        "found": found,
+        "target": target,
+        "source_key": key if found else None,
+        "source": source,
+        "card": card,
+        "participants": participants,
+        "notes": notes,
+        "events": events,
+        "counts": {
+            "participants": len(participants),
+            "notes": len(notes),
+            "events": len(events),
+        },
+    }
+    if not found:
+        return Result(
+            data=data, text=f"Источник {target!r} не найден."
+        )
+    lines = [card or f"Источник: {key}"]
+    lines.append(f"Участники ({len(participants)}):")
+    for row in participants:
+        label = row.get("name") or row.get("username") or row.get("user_id")
+        lines.append(
+            f"- {label} ({row.get('user_id')}; "
+            f"сообщений {row.get('message_count') or 0})"
+        )
+    lines.append(f"Заметки ({len(notes)}):")
+    for note in notes:
+        lines.append(f"- {note.get('key')}: {note.get('value')}")
+    lines.append(f"События ({len(events)}):")
+    for event in events:
+        detail = event.get("detail")
+        lines.append(
+            f"- {event.get('at')} {event.get('event')}"
+            + (f": {detail}" if detail else "")
+        )
+    return Result(data=data, text="\n".join(lines))
+
+
+def memory_sources_note(
+    ctx: Context,
+    target: str,
+    key: str,
+    value: str,
+    *,
+    platform: Optional[str] = None,
+) -> Result:
+    """Сохранить заметку об источнике (значение редактируется)."""
+    config = ctx.config_loader(ctx.home)
+    sources_cfg = _memory_sources(config)
+    store = SourceStore(sources_database_path(ctx.home))
+    memory = SourceMemory(store, config=sources_cfg)
+    try:
+        source_key = _resolve_source_key(store, target, platform=platform)
+        if not source_key:
+            raise CliError(
+                f"источник {target!r} не найден: укажите source_key или "
+                "chat_id известного источника",
+                EXIT_USAGE,
+            )
+        note = memory.set_note(source_key, key, value)
+        if note is None:
+            raise CliError("пустой ключ или значение заметки", EXIT_USAGE)
+    finally:
+        store.close()
+    data = {"ok": True, "source_key": source_key, "note": note}
+    text = (
+        f"Заметка сохранена: {source_key} / {note.get('key')} = "
+        f"{note.get('value')}"
+    )
     return Result(data=data, text=text)
 
 

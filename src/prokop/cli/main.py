@@ -84,6 +84,31 @@ def build_parser() -> argparse.ArgumentParser:
     sessions_search_p.add_argument("query", help="поисковая строка")
     sessions_search_p.add_argument("--limit", type=int, default=20)
     _add_json_flag(sessions_search_p)
+    sessions_summary_p = sessions_sub.add_parser(
+        "summary", help="саммари сессии (собрать или обновить)"
+    )
+    sessions_summary_p.add_argument("session_id", help="идентификатор сессии")
+    sessions_summary_p.add_argument(
+        "--refresh", action="store_true", help="пересобрать саммари заново"
+    )
+    _add_json_flag(sessions_summary_p)
+    sessions_recall_p = sessions_sub.add_parser(
+        "recall", help="найти прошлые сессии (окно времени или FTS)"
+    )
+    sessions_recall_p.add_argument(
+        "query", nargs="+", help="запрос (например: что делал 3 дня назад)"
+    )
+    sessions_recall_p.add_argument(
+        "--limit", type=int, default=None, help="сколько сессий вернуть"
+    )
+    _add_json_flag(sessions_recall_p)
+    sessions_prune_p = sessions_sub.add_parser(
+        "prune", help="удалить старые сообщения журнала и саммари"
+    )
+    sessions_prune_p.add_argument(
+        "--days", type=int, default=None, help="старше скольких дней"
+    )
+    _add_json_flag(sessions_prune_p)
 
     # skills list
     skills_p = sub.add_parser("skills", help="навыки профиля")
@@ -223,7 +248,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="удалить всю память профиля: файл, индекс и индексы сообщений",
     )
+    mem_forget_p.add_argument(
+        "--source",
+        help="забыть источник (source_key или chat_id): память и журнал чата",
+    )
+    mem_forget_p.add_argument(
+        "--platform", help="платформа для поиска источника по chat_id"
+    )
+    mem_forget_p.add_argument(
+        "--purge",
+        action="store_true",
+        help="с --all: физически удалить журнальные сообщения и саммари",
+    )
     _add_json_flag(mem_forget_p)
+    mem_sources_p = mem_sub.add_parser(
+        "sources", help="память источников (чаты и каналы)"
+    )
+    mem_sources_sub = mem_sources_p.add_subparsers(
+        dest="memory_sources_command", metavar="<подкоманда>"
+    )
+    mem_sources_list_p = mem_sources_sub.add_parser(
+        "list", help="перечислить источники"
+    )
+    mem_sources_list_p.add_argument("--platform", default=None, help="фильтр платформы")
+    _add_json_flag(mem_sources_list_p)
+    mem_sources_show_p = mem_sources_sub.add_parser(
+        "show", help="показать источник, участников, заметки и события"
+    )
+    mem_sources_show_p.add_argument("target", help="source_key или chat_id")
+    mem_sources_show_p.add_argument("--platform", default=None, help="платформа chat_id")
+    _add_json_flag(mem_sources_show_p)
+    mem_sources_note_p = mem_sources_sub.add_parser(
+        "note", help="сохранить заметку об источнике"
+    )
+    mem_sources_note_p.add_argument("target", help="source_key или chat_id")
+    mem_sources_note_p.add_argument("key", help="ключ заметки")
+    mem_sources_note_p.add_argument("value", help="значение заметки")
+    mem_sources_note_p.add_argument("--platform", default=None, help="платформа chat_id")
+    _add_json_flag(mem_sources_note_p)
 
     # security
     sec_p = sub.add_parser("security", help="политики безопасности")
@@ -577,7 +639,9 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
 
     if command == "sessions":
         sub = _require_subcommand(
-            args.sessions_command, "sessions", "list|show <id>|search <запрос>"
+            args.sessions_command,
+            "sessions",
+            "list|show <id>|search <запрос>|summary <id>|recall <запрос>|prune",
         )
         if sub == "list":
             return commands.sessions_list(ctx)
@@ -585,6 +649,16 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
             return commands.sessions_show(ctx, args.session_id)
         if sub == "search":
             return commands.sessions_search(ctx, args.query, limit=args.limit)
+        if sub == "summary":
+            return commands.sessions_summary(
+                ctx, args.session_id, refresh=bool(args.refresh)
+            )
+        if sub == "recall":
+            return commands.sessions_recall(
+                ctx, " ".join(args.query), limit=args.limit
+            )
+        if sub == "prune":
+            return commands.sessions_prune(ctx, days=args.days)
         raise CliError(f"неизвестная подкоманда sessions {sub!r}", EXIT_USAGE)
 
     if command == "skills":
@@ -669,16 +743,58 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
 
     if command == "memory":
         sub = _require_subcommand(
-            args.memory_command, "memory", "list|search <запрос>|forget <ключ>|forget --all"
+            args.memory_command,
+            "memory",
+            "list|search <запрос>|forget <ключ>|forget --all|forget --source|sources",
         )
         if sub == "list":
             return commands.memory_list(ctx)
         if sub == "search":
             return commands.memory_search(ctx, args.query, limit=args.limit)
+        if sub == "sources":
+            source_sub = _require_subcommand(
+                args.memory_sources_command,
+                "memory sources",
+                "list|show <id>|note <id> <ключ> <значение>",
+            )
+            if source_sub == "list":
+                return commands.memory_sources_list(ctx, platform=args.platform)
+            if source_sub == "show":
+                return commands.memory_sources_show(
+                    ctx, args.target, platform=args.platform
+                )
+            if source_sub == "note":
+                return commands.memory_sources_note(
+                    ctx,
+                    args.target,
+                    args.key,
+                    args.value,
+                    platform=args.platform,
+                )
+            raise CliError(
+                f"неизвестная подкоманда memory sources {source_sub!r}", EXIT_USAGE
+            )
         if sub == "forget":
+            if args.source and args.all:
+                raise CliError("--source и --all несовместимы", EXIT_USAGE)
+            if args.purge and not args.all:
+                raise CliError("--purge используется только с --all", EXIT_USAGE)
+            if args.source:
+                return commands.memory_forget(
+                    ctx,
+                    args.key or "",
+                    all=False,
+                    source=args.source,
+                    platform=args.platform,
+                )
             if not args.key and not args.all:
-                raise CliError("укажите ключ или --all", EXIT_USAGE)
-            return commands.memory_forget(ctx, args.key or "", all=bool(args.all))
+                raise CliError("укажите ключ или --all (либо --source)", EXIT_USAGE)
+            return commands.memory_forget(
+                ctx,
+                args.key or "",
+                all=bool(args.all),
+                purge=bool(args.purge),
+            )
         raise CliError(f"неизвестная подкоманда memory {sub!r}", EXIT_USAGE)
 
     if command == "security":
