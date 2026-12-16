@@ -1349,6 +1349,19 @@ def test_redaction_journal_notes_summary_and_logs(tmp_path, caplog):
         assert SECRET_MAIL not in summary_blob
         assert SECRET_PHONE not in summary_blob
         assert SECRET_SK not in summary_blob
+        # Фрагменты ключевых слов не утекают в саммари.
+        summary_text = str(summary["summary"] or "")
+        keywords_line = (
+            summary_text.split("ключевые слова:", 1)[1].splitlines()[0]
+            if "ключевые слова:" in summary_text
+            else ""
+        )
+        for fragment in (SECRET_TOKEN, "canary", "1234567890abcdef", "mail", "user"):
+            assert fragment not in keywords_line
+            assert fragment not in summary_blob
+        assert "[PHONE]" not in keywords_line
+        assert "[EMAIL]" not in keywords_line
+        assert "[REDACTED]" not in keywords_line
     finally:
         store.close()
     logs = "\n".join(record.getMessage() for record in caplog.records)

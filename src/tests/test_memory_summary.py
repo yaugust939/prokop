@@ -229,6 +229,52 @@ def test_secrets_are_redacted_in_summary_and_fields():
     assert "***" in data.summary or "[" in data.summary
 
 
+def test_keywords_do_not_leak_secret_fragments():
+    repro = "token=abc123 user@mail.ru +79991234567 sk-canary-1234567890abcdef"
+    messages = [msg("user", repro, created_at=T1)]
+    first = summarize(make_session(), messages, [])
+    second = summarize(make_session(), list(messages), [])
+
+    # Детерминизм не ломается.
+    assert first.summary == second.summary
+    assert first.to_columns() == second.to_columns()
+
+    keywords_line = first.summary.split("ключевые слова:", 1)[1].splitlines()[0]
+    forbidden = (
+        "abc123",
+        "canary",
+        "1234567890abcdef",
+        "mail",
+        "user",
+        "79991234567",
+        "1234567890",
+        "[EMAIL]",
+        "[PHONE]",
+        "[REDACTED]",
+        "***",
+    )
+    for fragment in forbidden:
+        assert fragment not in keywords_line, f"фрагмент в ключевых словах: {fragment}"
+    for fragment in ("abc123", "canary", "1234567890abcdef", "user@mail.ru", "79991234567"):
+        assert fragment not in first.summary
+
+    # Секреты в саммари замаскированы, маркеры редакции не дублируются.
+    assert "token=***" in first.summary
+    assert "[EMAIL]" in first.summary
+    assert "[PHONE]" in first.summary
+    assert "[REDACTED]" in first.summary
+
+    # Обычный текст сохраняет ключевые слова.
+    normal = summarize(
+        make_session(),
+        [msg("user", "настройка почтового сервера", created_at=T1)],
+        [],
+    )
+    normal_keywords = normal.summary.split("ключевые слова:", 1)[1].splitlines()[0]
+    assert "настройк" in normal_keywords
+    assert "сервер" in normal_keywords
+
+
 def test_gateway_source_and_title():
     messages = [msg("user", "привет в группе", created_at=T1)]
     meta = [

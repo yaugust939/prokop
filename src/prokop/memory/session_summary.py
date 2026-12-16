@@ -74,6 +74,9 @@ STOP_WORDS = frozenset(
 #: Маркеры незавершённой работы в тексте сообщений.
 OPEN_MARKERS = ("todo", "не завершено", "осталось", "следующий шаг")
 
+#: Служебные токены-маркеры редакции, не попадающие в ключевые слова.
+_REDACT_MARKERS = frozenset({"email", "phone", "digits", "redacted"})
+
 #: Регулярка URL.
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+")
 #: Регулярка путей (POSIX/Windows, относительные файлы с расширением).
@@ -305,12 +308,17 @@ def _topics_and_keywords(
         role = str(_get(message, "role", "") or "")
         if role not in ("user", "assistant"):
             continue
-        text = str(_get(message, "content", "") or "")
+        text = redact_for_storage(str(_get(message, "content", "") or ""))
         for token in tokens_of(text, min_length=3):
-            if token in STOP_WORDS:
+            if token in STOP_WORDS or token in _REDACT_MARKERS:
                 continue
             stem = lexeme(token)
-            if not stem or stem in STOP_WORDS:
+            if (
+                not stem
+                or stem in STOP_WORDS
+                or stem in _REDACT_MARKERS
+                or "***" in token
+            ):
                 continue
             counts[stem] += 1
     keywords = [
