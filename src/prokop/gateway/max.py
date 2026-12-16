@@ -17,7 +17,12 @@
   HTTP-клиент; ручной Content-Type без boundary ломает разбор), затем токен
   прикладывается к сообщению. Имя файла обрезается до 200 символов с
   сохранением расширения; отправка вложения повторяется с backoff, если
-  платформа отвечает `attachment.not.ready` / `errors.process.attachment.file.not.processed`.
+  платформа отвечает `attachment.not.ready` / `errors.process.attachment.file.not.processed`;
+- текст уходит с `"format": "markdown"`: MAX разбирает markdown на сервере
+  в `body.markup` (`*italic*`, `**bold**`, `~~strike~~`, `++underline++`,
+  `` `code` ``, `[text](url)`, `# heading`, `> quote`); неизвестные
+  конструкции, таблицы и незакрытая разметка не дают ошибку — платформа
+  возвращает обычный текст (`markup: null`).
 
 Клиент `httpx` инжектируется — тесты подменяют транспорт и не выходят в сеть.
 """
@@ -54,6 +59,9 @@ DEFAULT_TIMEOUT = 60.0
 
 #: Предел длины текста одного сообщения.
 MAX_TEXT_LENGTH = 4000
+
+#: Формат текста исходящих сообщений: MAX парсит markdown на сервере.
+TEXT_FORMAT = "markdown"
 
 #: Виды чатов платформы → вид чата события.
 CHAT_KINDS: dict[str, str] = {
@@ -379,9 +387,11 @@ class MaxAdapter(PlatformAdapter):
     ) -> SendResult:
         """Отправить текст, разбив его по лимиту платформы.
 
-        Треды (темы) платформа в отправке не поддерживает, поэтому аргумента
-        ``thread_id`` здесь нет: рантайм передаёт его только тем адаптерам,
-        которые его принимают.
+        Каждая часть уходит с ``"format": "markdown"``: MAX разбирает
+        markdown на сервере в разметку сообщения, неизвестные конструкции
+        деградируют в обычный текст без ошибки. Треды (темы) платформа в
+        отправке не поддерживает, поэтому аргумента ``thread_id`` здесь нет:
+        рантайм передаёт его только тем адаптерам, которые его принимают.
         """
         parts = split_text(text, self.max_text_length)
         if not parts:
@@ -390,7 +400,7 @@ class MaxAdapter(PlatformAdapter):
         params = recipient_params(chat_id)
         last_id: Optional[str] = None
         for index, part in enumerate(parts):
-            payload: dict[str, Any] = {"text": part}
+            payload: dict[str, Any] = {"text": part, "format": TEXT_FORMAT}
             if reply_to and index == 0:
                 payload["link"] = {"type": "reply", "mid": str(reply_to)}
             result = await self._send("POST", "messages", params=params, json=payload)

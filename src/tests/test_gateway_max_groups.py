@@ -229,6 +229,7 @@ def test_group_mention_runs_turn_and_replies_with_link():
     assert posts[0]["params"]["chat_id"] == "-100"
     assert "user_id" not in posts[0]["params"]
     assert posts[0]["body"]["text"] == "ответ агента"
+    assert posts[0]["body"]["format"] == "markdown"
     assert posts[0]["body"]["link"] == {"type": "reply", "mid": "mid-1"}
 
 
@@ -247,6 +248,7 @@ def test_group_reply_splits_and_links_only_first_part():
     assert all("user_id" not in item["params"] for item in posts)
     assert posts[0]["body"]["link"] == {"type": "reply", "mid": "mid-77"}
     assert all("link" not in item["body"] for item in posts[1:])
+    assert all(item["body"]["format"] == "markdown" for item in posts)
 
 
 def test_reply_to_bot_message_runs_turn():
@@ -332,6 +334,7 @@ def test_channel_with_mention_replies_to_chat_id():
     assert len(posts) == 1
     assert posts[0]["params"]["chat_id"] == "-200"
     assert "user_id" not in posts[0]["params"]
+    assert posts[0]["body"]["format"] == "markdown"
     assert posts[0]["body"]["link"] == {"type": "reply", "mid": "mid-ch"}
 
 

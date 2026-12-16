@@ -194,6 +194,21 @@ def test_send_text_success():
     assert result.message_id == "mid-777"
     assert recorder.requests[0].url.params["chat_id"] == "100"
     assert recorder.json_bodies[0]["text"] == "привет"
+    assert recorder.json_bodies[0]["format"] == "markdown"
+
+
+def test_send_text_payload_is_markdown_with_reply():
+    adapter, recorder = make_adapter(message_response())
+
+    run(adapter.send_text("100", "**жирный**", reply_to="mid-1"))
+
+    assert recorder.json_bodies == [
+        {
+            "text": "**жирный**",
+            "format": "markdown",
+            "link": {"type": "reply", "mid": "mid-1"},
+        }
+    ]
 
 
 def test_send_text_to_user():
@@ -213,6 +228,7 @@ def test_send_text_splits_long_text():
     assert result.ok is True
     assert len(recorder.json_bodies) > 1
     assert all(len(body["text"]) <= adapter.max_text_length for body in recorder.json_bodies)
+    assert all(body["format"] == "markdown" for body in recorder.json_bodies)
 
 
 def test_send_text_reply_only_on_first_part():
@@ -221,6 +237,7 @@ def test_send_text_reply_only_on_first_part():
 
     assert recorder.json_bodies[0]["link"] == {"type": "reply", "mid": "mid-original"}
     assert all("link" not in body for body in recorder.json_bodies[1:])
+    assert all(body["format"] == "markdown" for body in recorder.json_bodies)
 
 
 def test_send_text_empty_is_invalid():
