@@ -25,7 +25,12 @@ from typing import Any, Iterable, Mapping, Optional
 from prokop.logging_setup import get_logger
 from prokop.memory.provider import render_parts
 from prokop.memory.resolver import Record, digest_fingerprint, parse_timestamp
-from prokop.memory.store import lexeme, tokens_of
+from prokop.memory.store import (
+    lexeme,
+    normalize_allowed_sources,
+    source_allowed,
+    tokens_of,
+)
 
 log = get_logger("memory.retrieval")
 
@@ -94,6 +99,8 @@ def rank(
     candidates: Iterable[Mapping[str, Any] | Record],
     query: str,
     cfg: Optional[RetrievalConfig] = None,
+    *,
+    allowed_sources: Optional[Iterable[Optional[str]]] = None,
 ) -> list[tuple[float, Record]]:
     """Отранжировать кандидатов: ``(score, запись)``, лучшие первыми.
 
@@ -113,6 +120,9 @@ def rank(
         return []
 
     records = [Record.from_mapping(item) for item in candidates]
+    allowed = normalize_allowed_sources(allowed_sources)
+    if allowed is not None:
+        records = [r for r in records if source_allowed(r.source, allowed)]
     query_tokens = tokens(query)
     if not query_tokens:
         return [(0.0, record) for record in _recent_facts(records, limit)]
@@ -141,6 +151,8 @@ def select_parts(
     candidates: Iterable[Mapping[str, Any] | Record],
     query: str,
     cfg: Optional[RetrievalConfig] = None,
+    *,
+    allowed_sources: Optional[Iterable[Optional[str]]] = None,
 ) -> list[dict[str, Any]]:
     """Отобрать части предзагрузки: порог, дедупликация, лимит, порядок.
 
@@ -148,7 +160,12 @@ def select_parts(
     части ``{"kind", "key", "text"}`` плюс ``score`` (для логов и shadow-режима;
     :func:`prokop.memory.provider.render_parts` лишний ключ игнорирует).
     """
-    return [_part(record, value) for value, record in rank(candidates, query, cfg)]
+    return [
+        _part(record, value)
+        for value, record in rank(
+            candidates, query, cfg, allowed_sources=allowed_sources
+        )
+    ]
 
 
 def render_block(

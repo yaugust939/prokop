@@ -13,7 +13,7 @@
 Раскладка (``rowid`` FTS равен ``memory_records.id``)::
 
     memory_records(id, source_line, fingerprint UNIQUE, kind, key, key_display,
-                   value, session, at, superseded_by, expires_at)
+                   value, session, at, superseded_by, expires_at, source)
     memory_fts(key_display, value)                        -- обычный токенизатор
     memory_fts_tri(key_display, value, tokenize='trigram')-- словоформы/подстроки
     memory_meta(key, value)
@@ -32,7 +32,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from prokop.logging_setup import get_logger
 from prokop.memory.provider import normalize_key, one_line
@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS memory_records (
     session TEXT,
     at TEXT,
     superseded_by INTEGER,
-    expires_at TEXT
+    expires_at TEXT,
+    source TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_records_kind_key ON memory_records(kind, key);
@@ -129,13 +130,72 @@ class MigrationReport:
     total: int
 
 
-def fingerprint_of(kind: str, key: str, value: str, at: Any) -> str:
-    """Отпечаток записи: ``sha256(kind|key|value|at)``.
+def fingerprint_of(
+    kind: str, key: str, value: str, at: Any, source: str = ""
+) -> str:
+    """Отпечаток записи: ``sha256(kind|key|value|at[|source])``.
 
     Ключ передаётся уже нормализованным: ``Проект`` и ``проект`` — один факт.
+    ``source`` входит в отпечаток только если он непустой: старые записи без
+    источника сохраняют прежние отпечатки.
     """
-    payload = "|".join([kind or "", key or "", value or "", str(at or "")])
+    parts = [kind or "", key or "", value or "", str(at or "")]
+    if source:
+        parts.append(str(source))
+    payload = "|".join(parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def normalize_allowed_sources(
+    allowed_sources: Optional[Iterable[Optional[str]]],
+) -> Optional[frozenset[Optional[str]]]:
+    """Привести ``allowed_sources`` к множеству (``None`` — без фильтра).
+
+    ``None`` и пустая строка означают глобальные (не scoped) записи и
+    сводятся к ``None``; строка воспринимается как один источник, а не как
+    последовательность символов.
+    """
+    if allowed_sources is None:
+        return None
+    if isinstance(allowed_sources, str):
+        items: Iterable[Optional[str]] = (allowed_sources,)
+    else:
+        items = allowed_sources
+    result: set[Optional[str]] = set()
+    for item in items:
+        text = "" if item is None else str(item)
+        result.add(text or None)
+    return frozenset(result)
+
+
+def source_allowed(
+    source: Any, allowed: Optional[frozenset[Optional[str]]]
+) -> bool:
+    """Разрешён ли источник записи при заданном фильтре ``allowed``."""
+    if allowed is None:
+        return True
+    text = "" if source is None else str(source)
+    return (text or None) in allowed
+
+
+def _source_condition(
+    allowed: Optional[frozenset[Optional[str]]],
+) -> tuple[str, list[Any]]:
+    """SQL-условие по колонке ``source`` и его параметры (пусто — без фильтра)."""
+    if allowed is None:
+        return "", []
+    parts: list[str] = []
+    params: list[Any] = []
+    if None in allowed:
+        parts.append("(source IS NULL OR source = '')")
+    named = sorted(str(item) for item in allowed if item is not None)
+    if named:
+        placeholders = ", ".join("?" for _ in named)
+        parts.append(f"source IN ({placeholders})")
+        params.extend(named)
+    if not parts:
+        return "0", []
+    return "(" + " OR ".join(parts) + ")", params
 
 
 def _parse_line(text: str) -> Optional[dict[str, Any]]:
@@ -240,6 +300,7 @@ class MemoryStore:
         первой правки JSONL.
         """
         self._conn.executescript(_SCHEMA)
+        self._ensure_source_column()
         self._ensure_fts()
         version = self._read_user_version()
         upgraded = version < SCHEMA_VERSION
@@ -253,6 +314,19 @@ class MemoryStore:
         )
         self._sync_fts(force=upgraded)
         return version
+
+    def _ensure_source_column(self) -> None:
+        """Идемпотентно добавить nullable ``source`` в ``memory_records``.
+
+        Старые базы (без колонки) мигрируют здесь же; ``schema_version``
+        остаётся 2 — изменение аддитивное (``ALTER TABLE ADD COLUMN``).
+        """
+        columns = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(memory_records)")
+        }
+        if "source" not in columns:
+            self._conn.execute("ALTER TABLE memory_records ADD COLUMN source TEXT")
 
     def schema_version(self) -> int:
         """Версия схемы индекса: ``PRAGMA user_version``, иначе мета."""
@@ -337,7 +411,9 @@ class MemoryStore:
 
     # ── миграция из JSONL ────────────────────────────────────────
 
-    def migrate_jsonl(self, path: Path | str) -> MigrationReport:
+    def migrate_jsonl(
+        self, path: Path | str, *, source: Optional[str] = None
+    ) -> MigrationReport:
         """Перенести записи JSONL в индекс; повторный прогон даёт ``added == 0``.
 
         Дубликат определяется отпечатком (``INSERT OR IGNORE``), поэтому
@@ -366,7 +442,7 @@ class MemoryStore:
                 if record is None:
                     log.warning("Строка %s памяти пропущена: не разобрана", number)
                     continue
-                if self._insert(record, source_line=number):
+                if self._insert(record, source_line=number, source=source):
                     added += 1
             self._commit()
         except Exception:
@@ -382,7 +458,13 @@ class MemoryStore:
         )
         return report
 
-    def _insert(self, record: Mapping[str, Any], *, source_line: Optional[int]) -> bool:
+    def _insert(
+        self,
+        record: Mapping[str, Any],
+        *,
+        source_line: Optional[int],
+        source: Optional[str] = None,
+    ) -> bool:
         """Вставить запись; ``False`` — дубликат по отпечатку."""
         kind = str(record.get("kind") or DEFAULT_KIND)
         key_display = one_line(record.get("key"))
@@ -391,12 +473,16 @@ class MemoryStore:
         session = record.get("session")
         at = record.get("at")
         expires_at = record.get("expires_at")
-        fingerprint = fingerprint_of(kind, key, value, at)
+        raw_source = source if source is not None else record.get("source")
+        record_source = None if raw_source in (None, "") else str(raw_source)
+        fingerprint = fingerprint_of(
+            kind, key, value, at, source=record_source or ""
+        )
         cursor = self._conn.execute(
             """INSERT OR IGNORE INTO memory_records
                (source_line, fingerprint, kind, key, key_display, value, session, at,
-                expires_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                expires_at, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 source_line,
                 fingerprint,
@@ -407,6 +493,7 @@ class MemoryStore:
                 None if session is None else str(session),
                 None if at is None else str(at),
                 None if expires_at is None else str(expires_at),
+                record_source,
             ),
         )
         if not cursor.rowcount:
@@ -416,15 +503,20 @@ class MemoryStore:
         return True
 
     def insert_record(
-        self, record: Mapping[str, Any], *, source_line: Optional[int] = None
+        self,
+        record: Mapping[str, Any],
+        *,
+        source_line: Optional[int] = None,
+        source: Optional[str] = None,
     ) -> bool:
         """Добавить одну запись в индекс, не читая JSONL (``False`` — дубликат).
 
         Половина upsert-а для провайдера: файл уже дописан, индекс догоняет
-        его одной строкой. Актуальность значения факта обеспечивает
-        :meth:`rebuild_superseded`.
+        его одной строкой. ``source`` — источник записи (scoped-память);
+        явный аргумент важнее поля ``"source"`` в записи. Актуальность значения
+        факта обеспечивает :meth:`rebuild_superseded`.
         """
-        return self._insert(record, source_line=source_line)
+        return self._insert(record, source_line=source_line, source=source)
 
     def _index_record(self, record_id: int, key_display: str, value: str) -> None:
         """Записать строку в FTS-индексы с ``rowid == memory_records.id``.
@@ -478,7 +570,11 @@ class MemoryStore:
     # ── чтение ───────────────────────────────────────────────────
 
     def candidates(
-        self, query: str, *, limit: int = DEFAULT_CANDIDATES
+        self,
+        query: str,
+        *,
+        limit: int = DEFAULT_CANDIDATES,
+        allowed_sources: Optional[Iterable[Optional[str]]] = None,
     ) -> list[dict[str, Any]]:
         """Записи, совпавшие с запросом по FTS (обычный + триграммный индекс).
 
@@ -494,46 +590,86 @@ class MemoryStore:
         свежие актуальные записи (без признака FTS).
         """
         text = (query or "").strip()
+        allowed = normalize_allowed_sources(allowed_sources)
         if not text:
-            return self.iter_active(limit=limit)
+            return self.iter_active(limit=limit, allowed_sources=allowed_sources)
         fts = or_query(text)
         wanted = max(int(limit), 0)
         if not fts or not wanted:
             return []
-        main_ids = self._fts_ids("memory_fts", fts, wanted)
-        trigram_ids = self._fts_ids("memory_fts_tri", fts, wanted)
-        return self._fetch(_interleave(main_ids, trigram_ids)[:wanted], fts_hit=True)
+        main_ids = self._fts_ids("memory_fts", fts, wanted, allowed=allowed)
+        trigram_ids = self._fts_ids("memory_fts_tri", fts, wanted, allowed=allowed)
+        return self._fetch(
+            _interleave(main_ids, trigram_ids)[:wanted],
+            fts_hit=True,
+            allowed=allowed,
+        )
 
-    def iter_active(self, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
-        """Актуальные записи (без устаревших и истёкших), свежие первыми."""
+    def iter_active(
+        self,
+        *,
+        limit: Optional[int] = None,
+        allowed_sources: Optional[Iterable[Optional[str]]] = None,
+    ) -> list[dict[str, Any]]:
+        """Актуальные записи (без устаревших и истёкших), свежие первыми.
+
+        ``allowed_sources`` — фильтр источников (``None`` — без фильтра,
+        старые вызовы возвращают всё); ``[None, ""]`` — только глобальные.
+        """
+        allowed = normalize_allowed_sources(allowed_sources)
+        condition, condition_params = _source_condition(allowed)
         query = (
             "SELECT * FROM memory_records WHERE superseded_by IS NULL "
-            "AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?) "
-            "ORDER BY id DESC"
+            "AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)"
         )
         params: list[Any] = [utcnow().isoformat()]
+        if condition:
+            query += f" AND {condition}"
+            params.extend(condition_params)
+        query += " ORDER BY id DESC"
         if limit is not None:
             query += " LIMIT ?"
             params.append(int(limit))
         return [dict(row) for row in self._conn.execute(query, params)]
 
-    def _fts_ids(self, table: str, fts: str, limit: int) -> list[int]:
+    def _fts_ids(
+        self,
+        table: str,
+        fts: str,
+        limit: int,
+        *,
+        allowed: Optional[frozenset[Optional[str]]] = None,
+    ) -> list[int]:
         """Идентификаторы записей по ``MATCH`` в указанном индексе."""
         if table == "memory_fts_tri" and not self.fts_trigram:
             return []
         if table == "memory_fts" and not self.fts_enabled:
             return []
+        sql = f"SELECT rowid FROM {table} WHERE {table} MATCH ?"
+        params: list[Any] = [fts]
+        if allowed is not None:
+            condition, condition_params = _source_condition(allowed)
+            sql += (
+                " AND rowid IN (SELECT id FROM memory_records WHERE "
+                f"{condition})"
+            )
+            params.extend(condition_params)
+        sql += " ORDER BY rank LIMIT ?"
+        params.append(limit)
         try:
-            rows = self._conn.execute(
-                f"SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY rank LIMIT ?",
-                (fts, limit),
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as exc:
             log.warning("Поиск в %s не удался: %s", table, exc)
             return []
         return [int(row[0]) for row in rows]
 
-    def _fetch(self, ids: list[int], *, fts_hit: bool = False) -> list[dict[str, Any]]:
+    def _fetch(
+        self,
+        ids: list[int],
+        *,
+        fts_hit: bool = False,
+        allowed: Optional[frozenset[Optional[str]]] = None,
+    ) -> list[dict[str, Any]]:
         """Записи по ids в заданном порядке; ``fts_hit`` — признак источника."""
         if not ids:
             return []
@@ -546,6 +682,8 @@ class MemoryStore:
         for record_id in ids:
             row = by_id.get(record_id)
             if row is None:
+                continue
+            if not source_allowed(row.get("source"), allowed):
                 continue
             row["fts_hit"] = bool(fts_hit)
             found.append(row)
@@ -603,27 +741,54 @@ class MemoryStore:
 
     # ── счётчики и ресурсы ───────────────────────────────────────
 
-    def counts(self) -> dict[str, int]:
-        """Счётчики базы и индексов — для проверок и ``prokop doctor``."""
-        records = self._count("memory_records")
-        superseded = self._count("memory_records", "superseded_by IS NOT NULL")
-        facts = self._count("memory_records", "kind = 'fact'")
+    def counts(
+        self, *, allowed_sources: Optional[Iterable[Optional[str]]] = None
+    ) -> dict[str, int]:
+        """Счётчики базы и индексов — для проверок и ``prokop doctor``.
+
+        ``allowed_sources`` фильтрует счётчики записей (как в выборках);
+        без фильтра считаются все записи.
+        """
+        allowed = normalize_allowed_sources(allowed_sources)
+        condition, condition_params = _source_condition(allowed)
+
+        def count_records(extra: Optional[str] = None) -> int:
+            conditions: list[str] = []
+            params: list[Any] = []
+            if condition:
+                conditions.append(condition)
+                params.extend(condition_params)
+            if extra:
+                conditions.append(extra)
+            where = " AND ".join(conditions) if conditions else None
+            return self._count("memory_records", where, params)
+
+        records = count_records()
+        superseded = count_records("superseded_by IS NOT NULL")
+        facts = count_records("kind = 'fact'")
+        sourced = count_records("source IS NOT NULL AND source != ''")
         return {
             "records": records,
             "active": records - superseded,
             "superseded": superseded,
             "facts": facts,
             "digests": records - facts,
+            "sourced": sourced,
             "fts": self._count("memory_fts") if self.fts_enabled else 0,
             "fts_trigram": self._count("memory_fts_tri") if self.fts_trigram else 0,
             "schema_version": self.schema_version(),
         }
 
-    def _count(self, table: str, where: Optional[str] = None) -> int:
+    def _count(
+        self,
+        table: str,
+        where: Optional[str] = None,
+        params: Iterable[Any] = (),
+    ) -> int:
         query = f"SELECT COUNT(*) FROM {table}"
         if where:
             query += f" WHERE {where}"
-        return int(self._conn.execute(query).fetchone()[0])
+        return int(self._conn.execute(query, list(params)).fetchone()[0])
 
     # ── мета ─────────────────────────────────────────────────────
 

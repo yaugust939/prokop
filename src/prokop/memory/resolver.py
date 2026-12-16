@@ -68,6 +68,8 @@ class Record:
     superseded_by: Optional[int] = None
     expires_at: Optional[str] = None
     id: Optional[int] = None
+    #: Источник записи (scoped-память, ``max:group:-100``); ``None`` — глобальная.
+    source: Optional[str] = None
     #: Признак «запись пришла из FTS»; выставляет источник кандидатов.
     fts_hit: bool = False
 
@@ -91,6 +93,7 @@ class Record:
             superseded_by=_opt_int(data.get("superseded_by")),
             expires_at=_opt_str(data.get("expires_at")),
             id=_opt_int(data.get("id")),
+            source=_opt_str(data.get("source")),
             fts_hit=bool(data.get("fts_hit", False)),
         )
 
@@ -109,6 +112,8 @@ class Record:
             data["at"] = self.at
         if self.expires_at:
             data["expires_at"] = self.expires_at
+        if self.source:
+            data["source"] = self.source
         return data
 
 
