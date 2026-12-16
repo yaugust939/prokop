@@ -18,6 +18,9 @@
   прикладывается к сообщению. Имя файла обрезается до 200 символов с
   сохранением расширения; отправка вложения повторяется с backoff, если
   платформа отвечает `attachment.not.ready` / `errors.process.attachment.file.not.processed`;
+- входящее вложение приходит в `payload.url` (временная прямая ссылка) и
+  `payload.token`; адаптер предпочитает URL и скачивает его только с хостов
+  MAX/CDN (allowlist доменов), не отправляя токен бота на чужой хост;
 - текст уходит с `"format": "markdown"`: MAX разбирает markdown на сервере
   в `body.markup` (`*italic*`, `**bold**`, `~~strike~~`, `++underline++`,
   `` `code` ``, `[text](url)`, `# heading`, `> quote`); неизвестные
@@ -30,17 +33,20 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import mimetypes
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
 from prokop.gateway.adapters import (
     ChatInfo,
     ErrorCategory,
+    FetchedAttachment,
     PlatformAdapter,
     SendError,
     SendResult,
@@ -116,6 +122,25 @@ USER_PREFIX = "user:"
 #: Лимит длины имени файла на платформе MAX (символов).
 MAX_FILENAME_LIMIT = 200
 
+#: Потолок размера скачиваемого входящего вложения (20 MiB).
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+#: Хосты MAX и CDN, на которые допустимо отправлять Authorization.
+MAX_TOKEN_HOSTS = (
+    "platform-api2.max.ru",
+    "platform-api.max.ru",
+    "max.ru",
+    "oneme.ru",
+    "okcdn.ru",
+)
+
+#: Расширение имени файла по MIME-типу вложения (по умолчанию ``bin``).
+_ATTACHMENT_EXTENSIONS: dict[str, str] = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+}
+
 #: Задержки повторов отправки вложения, пока платформа обрабатывает файл.
 DEFAULT_MEDIA_READY_DELAYS: tuple[float, ...] = (5.0, 15.0, 45.0, 90.0)
 
@@ -137,6 +162,26 @@ def error_category(status: int) -> ErrorCategory:
     if 400 <= status < 500:
         return ErrorCategory.INVALID
     return ErrorCategory.UNKNOWN
+
+
+def host_allows_token(host: Optional[str]) -> bool:
+    """True, если хост принадлежит MAX и может получить токен бота."""
+    value = str(host or "").lower().strip(".")
+    if not value:
+        return False
+    return any(
+        value == domain or value.endswith("." + domain) for domain in MAX_TOKEN_HOSTS
+    )
+
+
+def _attachment_filename(path: str, content_type: Optional[str]) -> str:
+    """Имя файла вложения: из пути URL, иначе ``attachment.<ext>`` по MIME."""
+    name = PurePosixPath(unquote(path or "")).name.strip()
+    if name and name not in (".", ".."):
+        return name
+    mime = str(content_type or "").split(";", 1)[0].strip().lower()
+    extension = _ATTACHMENT_EXTENSIONS.get(mime, "bin")
+    return f"attachment.{extension}"
 
 
 def upload_type_for(path: str | Path) -> str:
@@ -594,6 +639,91 @@ class MaxAdapter(PlatformAdapter):
 
     # ── входящие ──────────────────────────────────────────────────
 
+    async def fetch_attachment(
+        self, attachment: str
+    ) -> Optional[FetchedAttachment]:
+        """Скачать входящее вложение MAX по временному URL из Update.
+
+        MAX присылает вложение как ``{"photo_id", "token", "url"}``: ``url`` —
+        временная прямая ссылка, ``token`` без URL скачать нельзя. Токен
+        бота уходит заголовком ``Authorization`` только на хосты MAX и его
+        CDN (:data:`MAX_TOKEN_HOSTS`); чужой хост, литеральный IP, не-HTTP(S)
+        схема, превышение :data:`MAX_ATTACHMENT_BYTES`, HTTP-ошибка или
+        сетевой сбой дают ``None`` и предупреждение без токена и query URL.
+        """
+        value = str(attachment or "").strip()
+        if not value:
+            log.warning("MAX fetch_attachment: пустая ссылка вложения")
+            return None
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            log.warning("MAX fetch_attachment: некорректная ссылка вложения")
+            return None
+        if parts.scheme not in ("http", "https"):
+            log.warning(
+                "MAX fetch_attachment: нужен URL вложения из Update "
+                "(схема %r не поддерживается)",
+                parts.scheme or "нет",
+            )
+            return None
+        host = (parts.hostname or "").strip().lower()
+        if not host:
+            log.warning("MAX fetch_attachment: в ссылке вложения нет хоста")
+            return None
+        try:
+            literal = ipaddress.ip_address(host)
+        except ValueError:
+            literal = None
+        if literal is not None:
+            log.warning("MAX fetch_attachment: литеральный IP запрещён")
+            return None
+        if not host_allows_token(host):
+            log.warning("MAX fetch_attachment: хост %s не входит в домены MAX", host)
+            return None
+
+        headers = {"Authorization": self.token}
+        try:
+            async with self._http().stream("GET", value, headers=headers) as response:
+                if response.status_code != 200:
+                    log.warning(
+                        "MAX fetch_attachment: скачивание с %s — HTTP %s",
+                        host,
+                        response.status_code,
+                    )
+                    return None
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > MAX_ATTACHMENT_BYTES:
+                    log.warning(
+                        "MAX fetch_attachment: вложение больше %s байт",
+                        MAX_ATTACHMENT_BYTES,
+                    )
+                    return None
+                chunks = bytearray()
+                async for chunk in response.aiter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_ATTACHMENT_BYTES:
+                        log.warning(
+                            "MAX fetch_attachment: вложение больше %s байт",
+                            MAX_ATTACHMENT_BYTES,
+                        )
+                        return None
+                content_type = response.headers.get("content-type")
+        except asyncio.CancelledError:
+            raise
+        except httpx.HTTPError as exc:
+            log.warning("MAX fetch_attachment: сбой сети (%s)", type(exc).__name__)
+            return None
+        except Exception as exc:  # noqa: BLE001 — вложение не должно ронять ход
+            log.warning("MAX fetch_attachment: сбой (%s)", type(exc).__name__)
+            return None
+
+        return FetchedAttachment(
+            data=bytes(chunks),
+            filename=_attachment_filename(parts.path, content_type),
+            content_type=content_type,
+        )
+
     async def get_updates(
         self,
         *,
@@ -875,9 +1005,10 @@ class MaxAdapter(PlatformAdapter):
                 message_type = mapped
             payload = item.get("payload")
             if isinstance(payload, dict):
-                token = payload.get("token") or payload.get("url")
-                if token:
-                    found.append(str(token))
+                # URL — временная прямая ссылка из Update, токен — fallback.
+                value = payload.get("url") or payload.get("token")
+                if value:
+                    found.append(str(value))
         return message_type, found
 
     @staticmethod

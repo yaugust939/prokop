@@ -369,6 +369,66 @@ class AuxiliaryModelConfig:
     base_url: Optional[str] = None
     timeout: Optional[float] = None
     reasoning_effort: Optional[str] = None
+    #: Имя переменной окружения с ключом (ключ в файле не храним).
+    api_key_env: Optional[str] = None
+
+
+#: Допустимые ключи слота ``auxiliary.<name>``.
+_AUXILIARY_FIELDS = frozenset(
+    {"provider", "model", "base_url", "timeout", "reasoning_effort", "api_key_env"}
+)
+
+
+def _parse_auxiliary(data: Any) -> dict[str, AuxiliaryModelConfig]:
+    """Строго разобрать секцию вспомогательных моделей ``auxiliary``.
+
+    Отсутствие секции — пустой словарь. Не-словарь, неизвестный ключ слота
+    или неверный тип ``api_key_env``/``timeout`` — :class:`ConfigError`:
+    опечатка в имени ключа молча выключила бы зрение или компрессию.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция auxiliary должна быть словарём, получено "
+            f"{type(data).__name__}: задайте auxiliary: {{vision: {{model: ...}}}}"
+        )
+    result: dict[str, AuxiliaryModelConfig] = {}
+    for raw_name, raw_spec in data.items():
+        name = str(raw_name)
+        spec: dict[str, Any] = {} if raw_spec is None else raw_spec
+        if not isinstance(spec, dict):
+            raise ConfigError(
+                f"auxiliary.{name} должна быть словарём, получено {type(spec).__name__}"
+            )
+        unknown = sorted(str(key) for key in spec if key not in _AUXILIARY_FIELDS)
+        if unknown:
+            raise ConfigError(
+                f"auxiliary.{name}: неизвестные ключи: {', '.join(unknown)}"
+            )
+        values = dict(spec)
+        api_key_env = values.get("api_key_env")
+        if api_key_env is not None:
+            if not isinstance(api_key_env, str) or not api_key_env.strip():
+                raise ConfigError(
+                    f"auxiliary.{name}.api_key_env: ожидается имя переменной окружения строкой"
+                )
+            values["api_key_env"] = api_key_env.strip()
+        timeout = values.get("timeout")
+        if timeout is not None:
+            try:
+                timeout_value = float(timeout)
+            except (TypeError, ValueError):
+                raise ConfigError(
+                    f"auxiliary.{name}.timeout: ожидается число секунд"
+                ) from None
+            if timeout_value <= 0:
+                raise ConfigError(
+                    f"auxiliary.{name}.timeout: должно быть больше нуля"
+                )
+            values["timeout"] = timeout_value
+        result[name] = AuxiliaryModelConfig(**values)
+    return result
 
 
 @dataclass
@@ -597,10 +657,7 @@ class Config:
         model = ModelConfig(**(data.get("model") or {}))
         memory = MemoryConfig.from_dict(data.get("memory"))
         toolsets = ToolsetsConfig(**(data.get("toolsets") or {}))
-        auxiliary = {
-            name: AuxiliaryModelConfig(**(spec or {}))
-            for name, spec in (data.get("auxiliary") or {}).items()
-        }
+        auxiliary = _parse_auxiliary(data.get("auxiliary"))
         logging_cfg = LoggingConfig(**(data.get("logging") or {}))
         mcp = data.get("mcp")
         checkpoints = data.get("checkpoints")

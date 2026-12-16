@@ -69,6 +69,7 @@ from prokop.gateway.origin import (
     reset_turn_origin,
 )
 from prokop.gateway.state import GatewayState
+from prokop.gateway.vision import MediaIngest, PHOTO_FALLBACK_TEXT
 from prokop.lockfile import FileLock, LockError
 from prokop.logging_setup import get_logger
 from prokop.timeutil import utcnow
@@ -161,12 +162,15 @@ class GatewayRuntime:
         trace_retention: Optional[Callable[[], Any]] = None,
         source_memory: Optional[Any] = None,
         summary_updater: Optional[Callable[[str], Any]] = None,
+        media_ingest: Optional[MediaIngest] = None,
     ) -> None:
         self.adapters: list[PollingAdapter] = self._polling_adapters(adapters)
         self.run_turn = run_turn
         self.state = state
         #: Приём входящего голоса (``VoiceIngest``); ``None`` — поведение 0.12.0.
         self.voice_ingest = voice_ingest
+        #: Приём входящих фото (``MediaIngest``); ``None`` — поведение 0.18.1.
+        self.media_ingest = media_ingest
         #: Куда писать состояние; ``None`` — путь профиля по умолчанию.
         self.state_path = Path(state_path) if state_path is not None else None
         self.guard = guard if guard is not None else SessionGuard()
@@ -577,6 +581,27 @@ class GatewayRuntime:
                 event = await self._ingest_voice(adapter, event)
                 if event is None:
                     return
+            if (
+                self.media_ingest is not None
+                and event.message_type is MessageType.PHOTO
+                and event.attachments
+            ):
+                original = event
+                try:
+                    updated = await self.media_ingest.ingest(adapter, event)
+                    if isinstance(updated, InboundEvent):
+                        event = updated
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — сбой медиа не рушит цикл
+                    self.log.warning(
+                        "приём изображения в сессии %s не удался: %s",
+                        event.session_key,
+                        type(exc).__name__,
+                    )
+                    event = original
+                if not str(getattr(event, "text", "") or "").strip():
+                    event = replace(event, text=PHOTO_FALLBACK_TEXT)
             await self._ensure_chat_info(adapter, event)
             origin_token = bind_turn_origin(origin_from_event(event))
             binding = bind_chat_delivery(adapter, event.source.chat_id)

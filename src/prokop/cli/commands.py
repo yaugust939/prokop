@@ -44,6 +44,7 @@ from prokop.gateway.config import (
 from prokop.gateway.origin import current_turn_origin, origin_from_session_key
 from prokop.gateway.runtime import GatewayConnectionError, GatewayRuntime
 from prokop.gateway.state import LOCK_FILENAME, STATE_FILENAME, GatewayState
+from prokop.gateway.vision import MediaIngest, OpenAIVisionDescriber
 from prokop.graph.model import Graph
 from prokop.graph.runner import (
     RUN_DENIED,
@@ -5562,6 +5563,55 @@ def _gateway_run_turn(
     return run_turn
 
 
+#: Базовые URL OpenAI-совместимого зрения по имени провайдера.
+VISION_BASE_URLS: dict[str, str] = {
+    "gigachat": "http://127.0.0.1:8787/v1",
+    "openai-compatible": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
+
+def _build_vision_describer(config: Config) -> Optional[OpenAIVisionDescriber]:
+    """Собрать описание изображений по слоту ``auxiliary.vision``.
+
+    ``None`` — слот не настроен (``model`` пуст) или неизвестен провайдер
+    без ``base_url``: медиа получит заглушку, ход не упадёт. Ключ берётся
+    только из переменной окружения ``api_key_env`` (в файл не пишется).
+    """
+    aux = config.aux("vision")
+    model = getattr(aux, "model", None)
+    if not model:
+        return None
+    provider = str(getattr(aux, "provider", None) or "").strip().lower()
+    base_url = getattr(aux, "base_url", None) or VISION_BASE_URLS.get(provider)
+    if not base_url:
+        log.warning(
+            "auxiliary.vision: не задан base_url и неизвестен провайдер %r — зрение выключено",
+            provider or "не задан",
+        )
+        return None
+    api_key_env = getattr(aux, "api_key_env", None)
+    api_key = os.environ.get(api_key_env) if api_key_env else None
+    timeout = getattr(aux, "timeout", None) or 90.0
+    return OpenAIVisionDescriber(
+        str(base_url), str(model), api_key=api_key, timeout=float(timeout)
+    )
+
+
+def _close_vision_describer(runtime: Any) -> None:
+    """Best-effort закрыть описатель зрения после остановки гейтвея."""
+    describer = getattr(getattr(runtime, "media_ingest", None), "describer", None)
+    aclose = getattr(describer, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        closed = aclose()
+        if inspect.isawaitable(closed):
+            asyncio.run(closed)
+    except Exception:  # noqa: BLE001 — закрытие зрения не роняет остановку
+        pass
+
+
 def _build_gateway_runtime(
     ctx: Context,
     gw: GatewayConfig,
@@ -5628,6 +5678,8 @@ def _build_gateway_runtime(
         except VoiceError as exc:
             raise _voice_cli_error(exc) from exc
         voice_ingest = VoiceIngest(voice_service)
+    vision_describer = _build_vision_describer(config)
+    media_ingest = MediaIngest(vision_describer)
     target = resolve_turn_target(ctx, config, health=health_state)
     cache = AgentCache()
     runtime = GatewayRuntime(
@@ -5665,6 +5717,7 @@ def _build_gateway_runtime(
         trace_retention=trace_retention,
         source_memory=source_memory,
         summary_updater=summary_updater,
+        media_ingest=media_ingest,
     )
     # Для слива/закрытия dispatcher в gateway_run (вне конструктора runtime).
     runtime._prokop_cli_hooks = (hooks_dispatcher, hooks_cfg)  # type: ignore[attr-defined]
@@ -5714,6 +5767,7 @@ def gateway_run(
                 close_sources()
             except Exception:  # noqa: BLE001 — закрытие источников не роняет остановку
                 pass
+        _close_vision_describer(runtime)
 
     state = getattr(runtime, "state", None)
     platforms = [adapter.platform for adapter in getattr(runtime, "adapters", [])]
