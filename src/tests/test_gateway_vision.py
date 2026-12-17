@@ -36,10 +36,12 @@ from prokop.gateway.state import GatewayState
 from prokop.gateway.vision import (
     IMAGE_FAILED_TEXT,
     IMAGE_UNCONFIGURED_TEXT,
+    OCR_TEXT_PREFIX,
     MediaIngest,
     OpenAIVisionDescriber,
     VisionDescriber,
 )
+from prokop.ocr import DeepSeekOcrEngine, OcrConfig, OcrResult
 
 TOKEN = "max-vision-token-SECRET"
 VISION_KEY = "vision-api-key-SECRET"
@@ -797,3 +799,365 @@ def test_config_auxiliary_strict_errors():
     with pytest.raises(ConfigError):
         Config.from_dict({"auxiliary": "vision"})
     assert Config.from_dict({"auxiliary": None}).auxiliary == {}
+
+
+# --- OCR в MediaIngest (0.21.0) --------------------------------------------
+
+
+_UNSET = object()
+
+
+class FakeOcr:
+    def __init__(
+        self,
+        result: Any = _UNSET,
+        *,
+        error: Optional[Exception] = None,
+        delay: float = 0.0,
+        text: Any = _UNSET,
+    ) -> None:
+        if text is not _UNSET:
+            self.text = text
+        elif result is not _UNSET:
+            self.text = result
+        else:
+            self.text = "Распознанный текст"
+        self.error = error
+        self.delay = delay
+        self.calls: list[tuple[bytes, str, str, Optional[str]]] = []
+
+    async def recognize(
+        self,
+        data: bytes,
+        *,
+        filename: str = "",
+        content_type: str = "",
+        purpose: Optional[str] = None,
+    ) -> Optional[OcrResult]:
+        self.calls.append((data, filename, content_type, purpose))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        if self.text is None:
+            return None
+        return OcrResult(
+            text=self.text,
+            pages=(self.text,),
+            purpose=purpose or "text_recognition",
+            page_count=1,
+        )
+
+
+def ocr_config(**overrides: Any) -> OcrConfig:
+    params: dict[str, Any] = {
+        "enabled": True,
+        "timeout_s": 30.0,
+        "purpose": "text_recognition",
+        "fallback_vision": True,
+        "min_text_chars": 5,
+    }
+    params.update(overrides)
+    return OcrConfig(**params)
+
+
+def webp_adapter() -> FakeFetchedAdapter:
+    return FakeFetchedAdapter(
+        fetched=FetchedAttachment(
+            data=IMAGE_BYTES, filename="photo.webp", content_type="image/webp"
+        )
+    )
+
+
+def test_media_ingest_ocr_success_uses_text_and_skips_describer():
+    event = photo_event("")
+    adapter = webp_adapter()
+    describer = FakeDescriber("Кот на столе")
+    ocr = FakeOcr("Счёт на оплату № 42")
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, event
+        )
+    )
+
+    assert result.text == f"{OCR_TEXT_PREFIX}Счёт на оплату № 42]"
+    assert result.message_type is MessageType.PHOTO
+    assert event.text == "", "исходное событие не мутировано"
+    assert describer.calls == [], "describer при успешном OCR не вызывается"
+    assert ocr.calls == [
+        (IMAGE_BYTES, "photo.webp", "image/webp", "text_recognition")
+    ]
+
+
+def test_media_ingest_ocr_success_keeps_caption():
+    event = photo_event("Что тут написано?")
+    adapter = webp_adapter()
+    describer = FakeDescriber()
+    ocr = FakeOcr("Текст на картинке")
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, event
+        )
+    )
+
+    assert result.text == (
+        f"Что тут написано?\n\n{OCR_TEXT_PREFIX}Текст на картинке]"
+    )
+    assert describer.calls == []
+
+
+def test_media_ingest_ocr_short_text_falls_back_to_vision():
+    event = photo_event("")
+    adapter = webp_adapter()
+    describer = FakeDescriber("Кот на столе")
+    ocr = FakeOcr("абв")
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config(min_text_chars=20)).ingest(
+            adapter, event
+        )
+    )
+
+    assert result.text == "[Изображение: Кот на столе]"
+    assert len(ocr.calls) == 1
+    assert len(describer.calls) == 1
+
+
+@pytest.mark.parametrize("text", [None, "", "   "])
+def test_media_ingest_ocr_none_or_empty_falls_back_to_vision(text):
+    event = photo_event("")
+    adapter = webp_adapter()
+    describer = FakeDescriber("Кот на столе")
+    ocr = FakeOcr(text=text)
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, event
+        )
+    )
+
+    assert result.text == "[Изображение: Кот на столе]"
+    assert len(describer.calls) == 1
+
+
+def test_media_ingest_ocr_error_falls_back_to_vision_without_details(caplog):
+    event = photo_event("")
+    adapter = webp_adapter()
+    describer = FakeDescriber("Кот на столе")
+    ocr = FakeOcr(error=RuntimeError("секрет-ocr"))
+
+    with caplog.at_level(logging.WARNING):
+        result = run(
+            MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+                adapter, event
+            )
+        )
+
+    assert result.text == "[Изображение: Кот на столе]"
+    assert "RuntimeError" in caplog.text
+    assert "секрет-ocr" not in caplog.text
+    assert len(describer.calls) == 1
+
+
+def test_media_ingest_ocr_timeout_falls_back_to_vision(caplog):
+    event = photo_event("")
+    adapter = webp_adapter()
+    describer = FakeDescriber("Кот на столе")
+    ocr = FakeOcr("поздно", delay=1.0)
+
+    with caplog.at_level(logging.WARNING):
+        result = run(
+            MediaIngest(
+                describer,
+                ocr=ocr,
+                ocr_config=ocr_config(timeout_s=-5.0),
+            ).ingest(adapter, event)
+        )
+
+    assert result.text == "[Изображение: Кот на столе]"
+    assert "таймаут" in caplog.text
+
+
+def test_media_ingest_fallback_vision_false_gives_failed_stub():
+    event = photo_event("")
+    adapter = webp_adapter()
+    describer = FakeDescriber("Кот на столе")
+    ocr = FakeOcr(text=None)
+
+    result = run(
+        MediaIngest(
+            describer,
+            ocr=ocr,
+            ocr_config=ocr_config(fallback_vision=False),
+        ).ingest(adapter, event)
+    )
+
+    assert result.text == IMAGE_FAILED_TEXT
+    assert describer.calls == []
+
+
+def test_media_ingest_ocr_without_describer_works_and_fails_to_stub():
+    adapter = webp_adapter()
+    ocr = FakeOcr("Текст распознан")
+    result = run(
+        MediaIngest(None, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, photo_event("")
+        )
+    )
+    assert result.text == f"{OCR_TEXT_PREFIX}Текст распознан]"
+
+    ocr_none = FakeOcr(text=None)
+    failed = run(
+        MediaIngest(None, ocr=ocr_none, ocr_config=ocr_config()).ingest(
+            adapter, photo_event("")
+        )
+    )
+    assert failed.text == IMAGE_FAILED_TEXT
+
+
+def test_media_ingest_fetch_failure_with_ocr_skips_ocr_and_describer():
+    ocr = FakeOcr("Текст")
+    describer = FakeDescriber("Кот")
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            FakeFetchedAdapter(error=RuntimeError("сеть")), photo_event("")
+        )
+    )
+    assert result.text == IMAGE_FAILED_TEXT
+    assert ocr.calls == []
+    assert describer.calls == []
+
+
+def test_media_ingest_ocr_none_keeps_020_behaviour():
+    adapter = webp_adapter()
+    # ocr=None и describer=None: заглушка без скачивания, даже если ocr_config задан.
+    result = run(
+        MediaIngest(None, ocr=None, ocr_config=ocr_config()).ingest(
+            adapter, photo_event("")
+        )
+    )
+    assert result.text == IMAGE_UNCONFIGURED_TEXT
+    assert adapter.calls == []
+
+    # ocr=None и describer задан: прежний путь [Изображение: ...].
+    describer = FakeDescriber("Кот на столе")
+    adapter2 = webp_adapter()
+    described = run(
+        MediaIngest(describer, ocr=None, ocr_config=ocr_config()).ingest(
+            adapter2, photo_event("")
+        )
+    )
+    assert described.text == "[Изображение: Кот на столе]"
+    assert len(describer.calls) == 1
+
+
+def test_media_ingest_ocr_table_hint_uses_rich_layout_purpose():
+    ocr = FakeOcr("| A | B |")
+    result = run(
+        MediaIngest(
+            None, ocr=ocr, ocr_config=ocr_config(purpose="text_recognition")
+        ).ingest(webp_adapter(), photo_event("Распознай таблицу расходов"))
+    )
+    assert result.text.startswith("Распознай таблицу расходов\n\n[Текст на изображении: ")
+    assert ocr.calls[0][3] == "rich_layout_recognition"
+
+    ocr_en = FakeOcr("| A | B |")
+    run(
+        MediaIngest(
+            None, ocr=ocr_en, ocr_config=ocr_config(purpose="text_recognition")
+        ).ingest(webp_adapter(), photo_event("extract table please"))
+    )
+    assert ocr_en.calls[0][3] == "rich_layout_recognition"
+
+    ocr_plain = FakeOcr("обычный текст")
+    run(
+        MediaIngest(
+            None, ocr=ocr_plain, ocr_config=ocr_config(purpose="text_recognition")
+        ).ingest(webp_adapter(), photo_event("что на фото?"))
+    )
+    assert ocr_plain.calls[0][3] == "text_recognition"
+
+    ocr_cfg = FakeOcr("структура")
+    run(
+        MediaIngest(
+            None, ocr=ocr_cfg, ocr_config=ocr_config(purpose="rich_layout_recognition")
+        ).ingest(webp_adapter(), photo_event("просто текст"))
+    )
+    assert ocr_cfg.calls[0][3] == "rich_layout_recognition"
+
+
+def test_close_vision_describer_also_closes_ocr():
+    closed: list[str] = []
+
+    class Resource:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def aclose(self) -> None:
+            closed.append(self.name)
+
+    class Runtime:
+        media_ingest = MediaIngest(Resource("describer"), ocr=Resource("ocr"))
+
+    commands._close_vision_describer(Runtime())
+    assert sorted(closed) == ["describer", "ocr"]
+
+
+class OcrRouter:
+    def __init__(self, text: str = "Итого 42") -> None:
+        self.text = text
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "ocr-max-1",
+                "purpose": "text_recognition",
+                "page_count": 1,
+                "pages": [{"index": 0, "text": self.text}],
+            },
+        )
+
+
+def test_max_photo_webp_ocr_replaces_vision_without_vision_request():
+    router = MaxVisionRouter([[photo_update("")]])
+    vision = VisionRouter("На фото кот")
+    ocr_router = OcrRouter("Текст с монитора: итого 42")
+    ocr_client = httpx.AsyncClient(transport=httpx.MockTransport(ocr_router))
+    engine = DeepSeekOcrEngine(
+        "https://api.deepseek.com/v1",
+        api_key="ocr-key-SECRET",
+        timeout=5.0,
+        client=ocr_client,
+    )
+    media_ingest = MediaIngest(
+        None,
+        ocr=engine,
+        ocr_config=ocr_config(min_text_chars=5),
+    )
+    turns: list[tuple[str, str]] = []
+    runtime, _adapter = make_max_runtime(
+        router, vision, turns, media_ingest=media_ingest
+    )
+
+    run(runtime.run(once=True))
+
+    assert turns == [
+        ("max:dm:500", "[Текст на изображении: Текст с монитора: итого 42]")
+    ]
+    assert vision.requests == [], "vision-запрос не уходил"
+    assert len(router.downloads) == 1
+    assert len(ocr_router.requests) == 1
+    request = ocr_router.requests[0]
+    assert request.method == "POST"
+    assert request.url.path == "/v1/tools/ocr"
+    assert request.headers.get("authorization") == "Bearer ocr-key-SECRET"
+    assert b'name="purpose"' in request.content
+    assert b"text_recognition" in request.content
+    assert len(router.messages) == 1
+    assert router.messages[0]["params"].get("chat_id") == "500"
+    assert router.messages[0]["body"].get("text") == "ответ"

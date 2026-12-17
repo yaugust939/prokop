@@ -36,6 +36,7 @@ GATEWAY = {
 def gateway_config_loader(
     section: Optional[dict[str, Any]],
     toolsets_enabled: Optional[list[str]] = None,
+    ocr: Optional[dict[str, Any]] = None,
 ):
     """Загрузчик конфигурации профиля с заданной секцией гейтвея."""
 
@@ -46,6 +47,8 @@ def gateway_config_loader(
         config.gateway = dict(section or {})
         if toolsets_enabled is not None:
             config.toolsets.enabled = list(toolsets_enabled)
+        if ocr is not None:
+            config.ocr = dict(ocr)
         return config
 
     return loader
@@ -457,3 +460,81 @@ def test_gateway_package_exports_public_api():
     # Прежние экспорты не сломаны.
     for name in ("Gateway", "SenderGate", "AgentCache", "InboundEvent"):
         assert hasattr(gateway, name), name
+
+
+# --- проводка OCR в _build_gateway_runtime (0.21.0) -------------------------
+
+
+def _runtime_with_ocr(tmp_path, ocr: Optional[dict[str, Any]]):
+    from prokop.cli import commands as commands_module
+    from prokop.gateway.config import gateway_config_from_dict
+
+    ctx = Context(
+        home=tmp_path / "home",
+        profile="test",
+        env=dict(ENV),
+        stdin=io.StringIO(),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        config_loader=gateway_config_loader(GATEWAY, ocr=ocr),
+    )
+    gw = gateway_config_from_dict(GATEWAY)
+    return commands_module._build_gateway_runtime(ctx, gw)
+
+
+def test_build_runtime_with_ocr_enabled_wires_engine(tmp_path):
+    from prokop.gateway.vision import MediaIngest
+    from prokop.ocr import DeepSeekOcrEngine, OcrConfig
+
+    runtime = _runtime_with_ocr(
+        tmp_path,
+        {
+            "enabled": True,
+            "api_key_env": "DEEPSEEK_API_KEY",
+            "base_url": "https://ocr.test/v1",
+            "timeout_s": 120,
+            "max_chars": 4000,
+            "purpose": "rich_layout_recognition",
+            "min_text_chars": 15,
+        },
+    )
+
+    assert isinstance(runtime.media_ingest, MediaIngest)
+    assert isinstance(runtime.media_ingest.ocr_config, OcrConfig)
+    assert runtime.media_ingest.ocr_config.enabled is True
+    assert runtime.media_ingest.ocr_config.min_text_chars == 15
+    engine = runtime.media_ingest.ocr
+    assert isinstance(engine, DeepSeekOcrEngine)
+    assert engine.base_url == "https://ocr.test/v1"
+    assert engine.timeout == 120.0
+    assert engine.max_chars == 4000
+    assert engine.purpose == "rich_layout_recognition"
+    assert engine.api_key_env == "DEEPSEEK_API_KEY"
+    assert engine._api_key == ENV["DEEPSEEK_API_KEY"]
+    assert runtime.media_ingest.describer is None
+
+
+def test_build_runtime_without_ocr_keeps_020_shape(tmp_path):
+    from prokop.gateway.vision import MediaIngest
+
+    runtime = _runtime_with_ocr(tmp_path, None)
+    media = runtime.media_ingest
+    assert isinstance(media, MediaIngest)
+    assert media.describer is None
+    assert media.ocr is None
+    assert media.ocr_config is None
+
+    disabled = _runtime_with_ocr(tmp_path, {"enabled": False})
+    assert disabled.media_ingest.ocr is None
+    assert disabled.media_ingest.ocr_config is None
+
+
+def test_build_runtime_with_broken_ocr_section_raises_config_error(tmp_path):
+    import pytest
+
+    from prokop.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        _runtime_with_ocr(tmp_path, {"enabled": True, "unknown": 1})
+    with pytest.raises(ConfigError):
+        _runtime_with_ocr(tmp_path, {"enabled": "yes"})

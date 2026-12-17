@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 from dataclasses import replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
@@ -38,6 +39,23 @@ VISION_PROMPT = (
 
 #: Блок текста события, когда изображение описано.
 IMAGE_PREFIX = "[Изображение: "
+
+#: Блок текста события, когда текст распознан OCR (0.21.0).
+OCR_TEXT_PREFIX = "[Текст на изображении: "
+
+#: Подсказка в подписи, включающая разметку rich_layout (таблицы/структура).
+_OCR_LAYOUT_HINT_RE = re.compile(r"таблиц|table|разметк|структур", re.IGNORECASE)
+
+#: Расширение по content-type для имени файла части OCR-запроса.
+_OCR_CONTENT_EXTENSIONS: dict[str, str] = {
+    "image/webp": "webp",
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "application/pdf": "pdf",
+}
 
 #: Заглушка: зрение включено, но описание получить не удалось.
 IMAGE_FAILED_TEXT = (
@@ -214,6 +232,14 @@ class MediaIngest:
     непустую заглушку, чтобы ход не падал на пустом prompt. Тип события
     остаётся ``PHOTO`` (подменяется только текст через
     ``dataclasses.replace``).
+
+    С 0.21.0 опционально подключается OCR (``ocr`` + ``ocr_config``): для
+    фото сначала пробуется распознавание текста; если текста достаточно
+    (``min_text_chars``), событие получает блок
+    ``[Текст на изображении: ...]`` и описатель не вызывается. При пустом
+    результате/сбое и ``fallback_vision`` используется прежний путь
+    ``auxiliary.vision``. При ``ocr=None`` поведение 0.20.0 сохраняется
+    байт-в-байт.
     """
 
     def __init__(
@@ -221,9 +247,13 @@ class MediaIngest:
         describer: Optional[VisionDescriber] = None,
         *,
         timeout: float = 30.0,
+        ocr: Optional[Any] = None,
+        ocr_config: Optional[Any] = None,
     ) -> None:
         self.describer = describer
         self.timeout = float(timeout)
+        self.ocr = ocr
+        self.ocr_config = ocr_config
 
     async def ingest(self, adapter: Any, event: Any) -> Any:
         """Вернуть событие с текстом-описанием изображения (или заглушкой)."""
@@ -235,23 +265,114 @@ class MediaIngest:
             return event
 
         caption = str(getattr(event, "text", "") or "").strip()
+        if self.ocr is None:
+            return await self._ingest_vision_only(adapter, event, attachments[0], caption)
+
+        downloaded = await self._download(adapter, attachments[0])
+        if downloaded is None:
+            return self._with_block(event, caption, IMAGE_FAILED_TEXT)
+        payload, content_type, filename = downloaded
+
+        ocr_text = await self._recognize(payload, filename, content_type, caption)
+        if ocr_text and len(ocr_text) >= self._min_text_chars():
+            return self._with_block(
+                event, caption, f"{OCR_TEXT_PREFIX}{ocr_text}]"
+            )
+
+        if self._fallback_vision() and self.describer is not None:
+            description = await self._describe(payload, content_type, caption)
+            if description:
+                return self._with_block(event, caption, f"{IMAGE_PREFIX}{description}]")
+        return self._with_block(event, caption, IMAGE_FAILED_TEXT)
+
+    async def _ingest_vision_only(
+        self, adapter: Any, event: Any, attachment: str, caption: str
+    ) -> Any:
+        """Путь 0.20.0 без OCR — байт-в-байт прежнее поведение."""
         if self.describer is None:
             return self._with_block(event, caption, IMAGE_UNCONFIGURED_TEXT)
-
-        data = await self._fetch(adapter, attachments[0])
+        data = await self._fetch(adapter, attachment)
         if data is None:
             return self._with_block(event, caption, IMAGE_FAILED_TEXT)
         payload, content_type = data
-
         description = await self._describe(payload, content_type, caption)
         if description:
             return self._with_block(event, caption, f"{IMAGE_PREFIX}{description}]")
         return self._with_block(event, caption, IMAGE_FAILED_TEXT)
 
-    async def _fetch(
+    def _min_text_chars(self) -> int:
+        value = getattr(self.ocr_config, "min_text_chars", 20)
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 20
+
+    def _fallback_vision(self) -> bool:
+        value = getattr(self.ocr_config, "fallback_vision", True)
+        return True if value is None else bool(value)
+
+    def _ocr_purpose(self, hint: str) -> str:
+        """Режим OCR: из конфига; таблица/структура в подписи → rich_layout."""
+        purpose = "text_recognition"
+        if self.ocr_config is not None:
+            configured = getattr(self.ocr_config, "purpose", None)
+            if isinstance(configured, str) and configured.strip():
+                purpose = configured.strip()
+        if hint and _OCR_LAYOUT_HINT_RE.search(hint):
+            return "rich_layout_recognition"
+        return purpose
+
+    async def _recognize(
+        self, data: bytes, filename: str, content_type: str, hint: str
+    ) -> Optional[str]:
+        """Текст от OCR с таймаутом ``timeout_s + 5``; сбой — warning и ``None``."""
+        try:
+            base_timeout = float(getattr(self.ocr_config, "timeout_s", 180.0) or 180.0)
+        except (TypeError, ValueError):
+            base_timeout = 180.0
+        purpose = self._ocr_purpose(hint)
+        try:
+            result = await asyncio.wait_for(
+                self.ocr.recognize(
+                    data,
+                    filename=filename,
+                    content_type=content_type,
+                    purpose=purpose,
+                ),
+                timeout=base_timeout + 5.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            log.warning("media ingest: OCR не уложился в таймаут")
+            return None
+        except Exception as exc:  # noqa: BLE001 — OCR не роняет ход
+            log.warning("media ingest: OCR не получен (%s)", type(exc).__name__)
+            return None
+        text = getattr(result, "text", None)
+        if not isinstance(text, str):
+            return None
+        return text.strip() or None
+
+    async def _download(
         self, adapter: Any, attachment: str
-    ) -> Optional[tuple[bytes, str]]:
-        """Скачать первое вложение; сбой — warning и ``None``."""
+    ) -> Optional[tuple[bytes, str, str]]:
+        """Скачать первое вложение: данные, content-type и имя файла."""
+        fetched_meta = await self._fetch_raw(adapter, attachment)
+        if fetched_meta is None:
+            return None
+        fetched, raw, content_type = fetched_meta
+        filename = str(getattr(fetched, "filename", "") or "").strip()
+        if not filename:
+            ext = _OCR_CONTENT_EXTENSIONS.get(
+                content_type.split(";", 1)[0].strip().lower()
+            )
+            filename = f"photo.{ext}" if ext else "photo.bin"
+        return raw, content_type, filename
+
+    async def _fetch_raw(
+        self, adapter: Any, attachment: str
+    ) -> Optional[tuple[Any, bytes, str]]:
         fetch = getattr(adapter, "fetch_attachment", None)
         if not callable(fetch):
             log.warning("media ingest: адаптер не умеет скачивать вложения")
@@ -270,7 +391,17 @@ class MediaIngest:
             log.warning("media ingest: пустое вложение")
             return None
         content_type = str(getattr(fetched, "content_type", "") or "image/jpeg")
-        return bytes(raw), content_type
+        return fetched, bytes(raw), content_type
+
+    async def _fetch(
+        self, adapter: Any, attachment: str
+    ) -> Optional[tuple[bytes, str]]:
+        """Скачать первое вложение; сбой — warning и ``None``."""
+        meta = await self._fetch_raw(adapter, attachment)
+        if meta is None:
+            return None
+        _fetched, raw, content_type = meta
+        return raw, content_type
 
     async def _describe(
         self, data: bytes, content_type: str, hint: str

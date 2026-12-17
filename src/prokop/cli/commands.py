@@ -155,6 +155,12 @@ from prokop.trace.retention import apply_retention
 from prokop.trace.schema import TraceValidationError, TraceVersionError
 from prokop.trace.writer import TraceWriter
 from prokop.transport.http_transport import ChatCompletionsTransport
+from prokop.ocr import (
+    DeepSeekOcrEngine,
+    OcrConfig,
+    guess_content_type,
+    ocr_config_from_dict,
+)
 from prokop.voice import (
     VoiceError,
     VoiceErrorCategory,
@@ -246,6 +252,9 @@ class Context:
     #: Фабрика голосового сервиса ``(VoiceConfig, env) -> VoiceService``
     #: (тесты и обвязка подменяют); ``None`` — штатная сборка из конфигурации.
     voice_service_factory: Optional[Callable[..., Any]] = None
+    #: Фабрика OCR-движка ``(OcrConfig, env) -> engine`` (тесты подменяют);
+    #: ``None`` — штатный ``DeepSeekOcrEngine`` по секции ``ocr``.
+    ocr_engine_factory: Optional[Callable[..., Any]] = None
     #: Фабрика исполнителя Task Engine ``(ctx, provider=None, model=None) ->
     #: TaskRunner`` (тесты подменяют); ``None`` — штатный ``CliTaskRunner``
     #: (ход через существующий ``_turn_async``/``run_turn_resume``).
@@ -5340,6 +5349,124 @@ def voice_say(ctx: Context, text: str, out: Optional[str] = None) -> Result:
     return Result(data=data, text=f"Сохранено: {out} ({size} Б, {fmt})")
 
 
+#: Допустимые режимы ``prokop ocr --purpose``.
+OCR_PURPOSES = ("text_recognition", "rich_layout_recognition")
+
+
+def ocr_recognize(
+    ctx: Context,
+    path: str,
+    *,
+    purpose: Optional[str] = None,
+    layout: bool = False,
+    max_chars: Optional[int] = None,
+) -> Result:
+    """Распознать текст с файла через DeepSeek OCR API (``prokop ocr``)."""
+    config = ctx.config_loader(ctx.home)
+    ocr_cfg = ocr_config_from_dict(getattr(config, "ocr", None))
+    if not ocr_cfg.enabled:
+        raise CliError("OCR выключен: ocr.enabled: false", EXIT_USAGE)
+
+    resolved_purpose = ocr_cfg.purpose
+    if layout:
+        resolved_purpose = "rich_layout_recognition"
+    if purpose is not None:
+        candidate = str(purpose).strip().lower()
+        if candidate not in OCR_PURPOSES:
+            raise CliError(
+                "OCR: --purpose должен быть text_recognition или "
+                "rich_layout_recognition",
+                EXIT_USAGE,
+            )
+        if not layout:
+            resolved_purpose = candidate
+
+    eff_max_chars = ocr_cfg.max_chars
+    if max_chars is not None:
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+            raise CliError("OCR: --max-chars должен быть целым числом больше 0", EXIT_USAGE)
+        eff_max_chars = max_chars
+
+    source = Path(str(path or "")).expanduser()
+    if not source.exists():
+        raise CliError(f"файл не найден: {path}", EXIT_USAGE)
+    if not source.is_file():
+        raise CliError(f"путь не является обычным файлом: {path}", EXIT_USAGE)
+    try:
+        size = source.stat().st_size
+    except OSError:
+        raise CliError(f"файл недоступен: {path}", EXIT_USAGE) from None
+    if size > ocr_cfg.max_file_bytes:
+        raise CliError(
+            f"файл больше лимита OCR ({ocr_cfg.max_file_bytes} байт): {path}",
+            EXIT_USAGE,
+        )
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise CliError(
+            f"не удалось прочитать {path}: {type(exc).__name__}", EXIT_USAGE
+        ) from exc
+
+    key = str(ctx.env.get(ocr_cfg.api_key_env) or "").strip()
+    if not key:
+        raise CliError(
+            f"нет ключа OCR: задайте переменную окружения {ocr_cfg.api_key_env}",
+            EXIT_USAGE,
+        )
+
+    effective_cfg = replace(
+        ocr_cfg, purpose=resolved_purpose, max_chars=eff_max_chars
+    )
+    engine = _build_ocr_engine(ctx, effective_cfg)
+
+    async def _run() -> Any:
+        try:
+            return await engine.recognize(
+                data,
+                filename=source.name,
+                content_type=guess_content_type(source.name),
+                purpose=resolved_purpose,
+            )
+        finally:
+            aclose = getattr(engine, "aclose", None)
+            if callable(aclose):
+                try:
+                    closed = aclose()
+                    if inspect.isawaitable(closed):
+                        await closed
+                except Exception:  # noqa: BLE001 — закрытие не роняет команду
+                    pass
+
+    try:
+        result = asyncio.run(_run())
+    except asyncio.CancelledError:
+        raise CliError("OCR отменён", EXIT_RUNTIME) from None
+    except Exception as exc:  # noqa: BLE001 — сбой OCR не роняет CLI
+        log.warning("ocr: сбой распознавания (%s)", type(exc).__name__)
+        result = None
+
+    if result is None:
+        message = "OCR не вернул текст (ошибка, пустой ответ или превышен лимит)"
+        return Result(
+            data={"ok": False, "error": message},
+            text=message,
+            code=EXIT_USAGE,
+        )
+
+    pages = list(getattr(result, "pages", ()) or ())
+    text = str(getattr(result, "text", "") or "")
+    payload = {
+        "ok": True,
+        "purpose": str(getattr(result, "purpose", resolved_purpose) or resolved_purpose),
+        "page_count": int(getattr(result, "page_count", len(pages)) or 0),
+        "text": text,
+        "pages": pages,
+        "truncated": bool(getattr(result, "truncated", False)),
+    }
+    return Result(data=payload, text=text)
+
+
 def _gateway_dir(ctx: Context) -> Path:
     """Каталог состояния гейтвея профиля (по ``ctx.home``, не по окружению)."""
     return ctx.home / GATEWAY_DIR
@@ -5598,18 +5725,44 @@ def _build_vision_describer(config: Config) -> Optional[OpenAIVisionDescriber]:
     )
 
 
-def _close_vision_describer(runtime: Any) -> None:
-    """Best-effort закрыть описатель зрения после остановки гейтвея."""
-    describer = getattr(getattr(runtime, "media_ingest", None), "describer", None)
-    aclose = getattr(describer, "aclose", None)
+def _close_media_resource(obj: Any) -> None:
+    """Best-effort закрыть объект с ``aclose()`` (sync/async)."""
+    aclose = getattr(obj, "aclose", None)
     if not callable(aclose):
         return
     try:
         closed = aclose()
         if inspect.isawaitable(closed):
             asyncio.run(closed)
-    except Exception:  # noqa: BLE001 — закрытие зрения не роняет остановку
+    except Exception:  # noqa: BLE001 — закрытие не роняет остановку
         pass
+
+
+def _close_vision_describer(runtime: Any) -> None:
+    """Best-effort закрыть описатель зрения и OCR-движок после гейтвея."""
+    media_ingest = getattr(runtime, "media_ingest", None)
+    _close_media_resource(getattr(media_ingest, "describer", None))
+    _close_media_resource(getattr(media_ingest, "ocr", None))
+
+
+def _build_ocr_engine(ctx: Context, cfg: OcrConfig) -> Any:
+    """Собрать OCR-движок по секции ``ocr`` (или фабрикой контекста)."""
+    if ctx.ocr_engine_factory is not None:
+        return ctx.ocr_engine_factory(cfg, ctx.env)
+    key = ""
+    if cfg.api_key_env:
+        key = str(ctx.env.get(cfg.api_key_env) or "").strip()
+        if not key:
+            key = str(os.environ.get(cfg.api_key_env) or "").strip()
+    return DeepSeekOcrEngine(
+        base_url=cfg.base_url,
+        api_key=key or None,
+        api_key_env=cfg.api_key_env,
+        timeout=cfg.timeout_s,
+        purpose=cfg.purpose,
+        max_chars=cfg.max_chars,
+        max_file_bytes=cfg.max_file_bytes,
+    )
 
 
 def _build_gateway_runtime(
@@ -5679,7 +5832,14 @@ def _build_gateway_runtime(
             raise _voice_cli_error(exc) from exc
         voice_ingest = VoiceIngest(voice_service)
     vision_describer = _build_vision_describer(config)
-    media_ingest = MediaIngest(vision_describer)
+    ocr_cfg = ocr_config_from_dict(getattr(config, "ocr", None))
+    if ocr_cfg.enabled:
+        ocr_engine = _build_ocr_engine(ctx, ocr_cfg)
+        media_ingest = MediaIngest(
+            vision_describer, ocr=ocr_engine, ocr_config=ocr_cfg
+        )
+    else:
+        media_ingest = MediaIngest(vision_describer)
     target = resolve_turn_target(ctx, config, health=health_state)
     cache = AgentCache()
     runtime = GatewayRuntime(
