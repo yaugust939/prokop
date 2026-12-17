@@ -252,6 +252,43 @@ def _parse_ocr(data: Any) -> dict[str, Any]:
     return dict(data)
 
 
+def _parse_mail(data: Any) -> dict[str, Any]:
+    """Разобрать секцию почты (``mail``).
+
+    Отсутствие секции — почта выключена (пустой словарь): обращение к
+    IMAP/SMTP и отправка писем включаются человеком явно
+    (``mail.enabled: true``). Любая другая форма, кроме словаря, — ошибка
+    конфигурации. Строгий разбор ключей и диапазонов — в
+    :mod:`prokop.mail.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция mail должна быть словарём, получено "
+            f"{type(data).__name__}: задайте mail: {{enabled: false}}"
+        )
+    return dict(data)
+
+
+def _parse_calendar(data: Any) -> dict[str, Any]:
+    """Разобрать секцию календаря (``calendar``).
+
+    Отсутствие секции — календарь выключен (пустой словарь): обращение к
+    Яндекс.Календарю включается человеком явно (``calendar.enabled: true``).
+    Любая другая форма, кроме словаря, — ошибка конфигурации. Строгий разбор
+    ключей и диапазонов — в :mod:`prokop.calendar.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция calendar должна быть словарём, получено "
+            f"{type(data).__name__}: задайте calendar: {{enabled: false}}"
+        )
+    return dict(data)
+
+
 def _parse_hooks(data: Any) -> dict[str, Any]:
     """Разобрать секцию hooks (``hooks``).
 
@@ -663,6 +700,14 @@ class Config:
     #: словарём из YAML; строгий разбор — в :mod:`prokop.ocr.config`
     #: (по умолчанию OCR выключен, поведение 0.20.0 сохраняется).
     ocr: dict[str, Any] = field(default_factory=dict)
+    #: Секция почты (``mail``): IMAP/SMTP, opt-in. Хранится сырым словарём из
+    #: YAML; строгий разбор — в :mod:`prokop.mail.config` (по умолчанию почта
+    #: выключена).
+    mail: dict[str, Any] = field(default_factory=dict)
+    #: Секция календаря (``calendar``): Яндекс.Календарь (CalDAV), opt-in.
+    #: Хранится сырым словарём из YAML; строгий разбор — в
+    #: :mod:`prokop.calendar.config` (по умолчанию календарь выключен).
+    calendar: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -700,6 +745,8 @@ class Config:
         web = _parse_web(data.get("web"))
         documents = _parse_documents(data.get("documents"))
         ocr = _parse_ocr(data.get("ocr"))
+        mail = _parse_mail(data.get("mail"))
+        calendar = _parse_calendar(data.get("calendar"))
         return cls(
             model=model,
             memory=memory,
@@ -725,6 +772,8 @@ class Config:
             web=web,
             documents=documents,
             ocr=ocr,
+            mail=mail,
+            calendar=calendar,
         )
 
 

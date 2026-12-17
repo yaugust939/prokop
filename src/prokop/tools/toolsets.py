@@ -33,6 +33,8 @@ TOOL_REGISTRARS = (
     ("prokop.documents.tool", "register_tools"),
     ("prokop.tools.chat_file", "register_tools"),
     ("prokop.tools.ocr_tool", "register_tools"),
+    ("prokop.mail.tools", "register_tools"),
+    ("prokop.calendar.tools", "register_tools"),
     ("prokop.subagents.tool", "register_tools"),
 )
 
@@ -131,6 +133,43 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         description="Распознавание текста с изображений и документов (ocr_recognize).",
         includes=["core"],
         tools=["ocr_recognize"],
+    ),
+    #: Почта (IMAP/SMTP): opt-in набор, подчиняется авторитетному флагу
+    #: ``mail.enabled``: при выключенном почта принудительно вычитается из
+    #: схем, при включённом — добавляется в конец тулбелта перед ``calendar``
+    #: и ``subagents``.
+    "mail": Toolset(
+        name="mail",
+        description="Почта: аккаунты, папки, чтение, поиск, флаги, отправка.",
+        tools=[
+            "mail_accounts",
+            "mail_folders",
+            "mail_list",
+            "mail_search",
+            "mail_read",
+            "mail_attachments",
+            "mail_flag",
+            "mail_move",
+            "mail_send",
+        ],
+    ),
+    #: Яндекс.Календарь (CalDAV): opt-in набор, подчиняется авторитетному
+    #: флагу ``calendar.enabled``: при выключенном календарь принудительно
+    #: вычитается из схем, при включённом — добавляется в конец тулбелта
+    #: перед ``subagents``.
+    "calendar": Toolset(
+        name="calendar",
+        description="Яндекс.Календарь: календари, события, создание, правка, удаление.",
+        tools=[
+            "cal_calendars",
+            "cal_events",
+            "cal_event_get",
+            "cal_today",
+            "cal_week",
+            "cal_create",
+            "cal_update",
+            "cal_delete",
+        ],
     ),
     #: Делегирование подзадач субагентам. Набор включается только при
     #: ``subagents.enabled: true``; capability нужна обвязке доступа, чтобы
@@ -328,6 +367,15 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
 
     web_config = web_config_from_dict(getattr(config, "web", None))
 
+    # Секции ``mail``/``calendar`` разбираются так же строго: ConfigError
+    # пробрасывается, чтобы ошибка конфигурации не превращалась в тихий
+    # пустой тулбелт.
+    from prokop.mail.config import mail_config_from_dict
+    from prokop.calendar.config import calendar_config_from_dict
+
+    mail_config = mail_config_from_dict(getattr(config, "mail", None))
+    calendar_config = calendar_config_from_dict(getattr(config, "calendar", None))
+
     subagents = getattr(config, "subagents", None)
     subagents_enabled = bool(getattr(subagents, "enabled", False))
     disabled = _as_names(config.toolsets.disabled)
@@ -343,6 +391,27 @@ def build_toolbelt(config: Config) -> tuple[ToolRegistry, list[dict[str, Any]]]:
             enabled = [*enabled, "web"]
     elif "web" not in disabled:
         disabled = [*disabled, "web"]
+    # Флаги mail.enabled/calendar.enabled авторитетны: включён — набор
+    # добавляется в конец включённых (если не выключен явно), после web и до
+    # subagents; выключен — принудительно вычитается даже из all/*.
+    if mail_config.enabled:
+        if (
+            "mail" not in disabled
+            and "mail" not in enabled
+            and not any(alias in enabled for alias in ALL_ALIASES)
+        ):
+            enabled = [*enabled, "mail"]
+    elif "mail" not in disabled:
+        disabled = [*disabled, "mail"]
+    if calendar_config.enabled:
+        if (
+            "calendar" not in disabled
+            and "calendar" not in enabled
+            and not any(alias in enabled for alias in ALL_ALIASES)
+        ):
+            enabled = [*enabled, "calendar"]
+    elif "calendar" not in disabled:
+        disabled = [*disabled, "calendar"]
     if subagents_enabled:
         # Делегирование включается флагом и добавляется последним набором:
         # схема ``delegate`` стабильно последняя.
