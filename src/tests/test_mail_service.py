@@ -161,7 +161,14 @@ class FakeImapConnection:
             return ("OK", [b"1"])
         if cmd == "COPY":
             return ("OK", [b"[COPYUID 2 1 2]"])
+        if cmd == "MOVE":
+            return ("OK", [b"[COPYUID 2 1 2]"])
+        if cmd == "EXPUNGE":
+            return ("OK", [b"1"])
         return ("OK", [b""])
+
+    def capability(self):
+        return ("OK", [b"IMAP4rev1 MOVE UIDPLUS"])
 
     def expunge(self):
         self.expunges += 1
@@ -673,10 +680,9 @@ def test_move_with_allow_write(service, conn):
         "target": "Archive",
     }
     assert conn.selects == [('"INBOX"', False)]
-    assert [cmd for cmd, _ in conn.uid_calls] == ["COPY", "STORE"]
+    assert [cmd for cmd, _ in conn.uid_calls] == ["MOVE"]
     assert conn.uid_calls[0][1] == ("5", '"Archive"')
-    assert conn.uid_calls[1][1] == ("5", "+FLAGS", "(\\Deleted)")
-    assert conn.expunges == 1
+    assert conn.expunges == 0
 
 
 # ── отправка ────────────────────────────────────────────────────────────────

@@ -339,6 +339,7 @@ def test_fetch_events_period_rrule_query_and_enrichment(tmp_path: Path):
     assert by_uid["in@x"]["calendar"] == "Работа"
     assert by_uid["in@x"]["calendar_id"] == "events-abc"
     assert by_uid["in@x"]["href"] == "/calends/1/events-abc/in.ics"
+    assert by_uid["in@x"]["raw_ics"] == inside.replace("\r\n", "\n")
     assert by_uid["in@x"]["start"] == "2026-12-17 10:00"
     assert by_uid["master@x"]["rrule"] == "FREQ=DAILY"
     body = body_seen[0]
@@ -388,20 +389,27 @@ def test_fetch_events_errors(tmp_path: Path):
 # ── поиск события ─────────────────────────────────────────────────
 
 
-def test_find_event_retries_and_found(tmp_path: Path):
+def test_find_event_retries_and_found_via_report_actual_href(tmp_path: Path):
     ics = _event_ics("evt@x", "Найдено", "20261217T070000Z", "20261217T080000Z")
-    attempts: list[str] = []
+    actual_href = "/calends/1/events-abc/opaque-server-name-123.ics"
+    attempts: list[tuple[str, bytes]] = []
     sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PROPFIND":
             return httpx.Response(207, text=_calendars_xml())
-        if request.method == "GET":
-            attempts.append(request.url.path)
+        if request.method == "REPORT":
+            assert request.url.path == "/calends/1/events-abc/"
+            assert request.headers["depth"] == "1"
+            attempts.append((request.url.path, request.content))
             if len(attempts) < 2:
-                return httpx.Response(404)
-            return httpx.Response(200, text=ics, headers={"ETag": '"e9"'})
-        raise AssertionError(request.method)
+                return httpx.Response(
+                    207, text=HOME_XML_HEAD + "</d:multistatus>"
+                )
+            return httpx.Response(
+                207, text=_report_xml([(actual_href, '"e9"', ics)])
+            )
+        raise AssertionError(f"unexpected {request.method} {request.url}")
 
     client, _store, _path = _make(tmp_path, handler, sleeps=sleeps, retry_delays=(0.0, 1.0, 2.0))
     event = client.find_event("evt@x")
@@ -410,19 +418,29 @@ def test_find_event_retries_and_found(tmp_path: Path):
     assert event["summary"] == "Найдено"
     assert event["calendar"] == "Работа"
     assert event["calendar_id"] == "events-abc"
-    assert event["href"] == "/calends/1/events-abc/evt@x.ics"
+    # фактический href из multistatus, а не <uid>.ics
+    assert event["href"] == actual_href
+    assert event["raw_ics"] == ics.replace("\r\n", "\n")
     assert event["etag"] == '"e9"'
     assert len(attempts) == 2
     assert sleeps == [1.0]
+    body = attempts[0][1]
+    assert b"calendar-query" in body
+    assert b'<c:prop-filter name="UID">' in body
+    assert b'<c:text-match collation="i;octet">evt@x</c:text-match>' in body
+    # GET по угаданному URL не выполняется (handler падает на любом не-REPORT)
+    assert all(path == "/calends/1/events-abc/" for path, _ in attempts)
 
 
 def test_find_event_not_found_and_errors(tmp_path: Path):
     sleeps: list[float] = []
+    report_empty = HOME_XML_HEAD + "</d:multistatus>"
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PROPFIND":
             return httpx.Response(207, text=_calendars_xml())
-        return httpx.Response(404)
+        assert request.method == "REPORT"
+        return httpx.Response(207, text=report_empty)
 
     client, _store, _path = _make(tmp_path, handler, sleeps=sleeps, retry_delays=(0.0, 1.0, 2.0))
     assert client.find_event("missing@x") is None
@@ -441,6 +459,30 @@ def test_find_event_not_found_and_errors(tmp_path: Path):
     with pytest.raises(CalendarRuntimeError) as exc_info:
         client2.find_event("evt@x")
     assert "HTTP 500" in str(exc_info.value)
+
+
+def test_find_event_rejects_foreign_absolute_href(tmp_path: Path):
+    ics = _event_ics("evt@x", "Найдено", "20261217T070000Z", "20261217T080000Z")
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "PROPFIND":
+            return httpx.Response(207, text=_calendars_xml())
+        if request.method == "REPORT":
+            return httpx.Response(
+                207,
+                text=_report_xml(
+                    [("https://evil.example/calends/1/events-abc/x.ics", '"e9"', ics)]
+                ),
+            )
+        raise AssertionError(request.method)
+
+    client, _store, _path = _make(tmp_path, handler)
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client.find_event("evt@x")
+    assert "чужого origin" in str(exc_info.value)
+    assert all(req.url.host == "caldav.example" for req in requests)
 
 
 # ── запись ────────────────────────────────────────────────────────
@@ -522,6 +564,12 @@ def test_update_event_if_match_and_412(tmp_path: Path):
             return httpx.Response(200, headers={"ETag": '"e2"'})
         return httpx.Response(404)
 
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:e@x\r\nDTSTART:20261217T070000Z\r\nDTEND:20261217T080000Z\r\n"
+        "SUMMARY:Старое\r\nDESCRIPTION:описание\r\nLOCATION:место\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
     client, _store, _path = _make(tmp_path, handler)
     event = {
         "uid": "e@x",
@@ -537,10 +585,12 @@ def test_update_event_if_match_and_412(tmp_path: Path):
         "status": "",
         "etag": '"e1"',
         "href": "/calends/1/events-abc/e%40x.ics",
+        "raw_ics": raw_ics,
     }
     result = client.update_event(event, fields={"summary": "Новое"})
     assert result["etag"] == '"e2"'
     request = seen[0]
+    assert request.method == "PUT"
     assert request.headers["if-match"] == '"e1"'
     assert request.headers["content-type"] == "text/calendar; charset=utf-8"
     body = request.content.decode("utf-8")
@@ -566,6 +616,163 @@ def test_update_event_if_match_and_412(tmp_path: Path):
     # нет href
     with pytest.raises(CalendarUsageError):
         client.update_event({"uid": "x"}, fields={"summary": "S"})
+
+
+def test_update_event_preserves_ics_fields_and_other_vevents(tmp_path: Path):
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\n"
+        "VERSION:2.0\r\n"
+        "BEGIN:VTIMEZONE\r\nTZID:Europe/Moscow\r\n"
+        "BEGIN:STANDARD\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\n"
+        "DTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:e@x\r\n"
+        "DTSTART:20261217T070000Z\r\n"
+        "DTEND:20261217T080000Z\r\n"
+        "SUMMARY:Старое\r\n"
+        "ATTENDEE;CN=Иван:mailto:ivan@example.com\r\n"
+        "EXDATE:20261224T070000Z\r\n"
+        "RECURRENCE-ID:20261210T070000Z\r\n"
+        "CATEGORIES:Работа,Важное\r\n"
+        "X-CUSTOM-FIELD:keep-me\r\n"
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n"
+        "DESCRIPTION:Старое\r\nEND:VALARM\r\n"
+        "END:VEVENT\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:other@x\r\n"
+        "DTSTART:20261218T070000Z\r\n"
+        "DTEND:20261218T080000Z\r\n"
+        "SUMMARY:Другое событие\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, headers={"ETag": '"e3"'})
+
+    client, _store, _path = _make(tmp_path, handler)
+    event = {
+        "uid": "e@x",
+        "recurrence_id": "2026-12-10 10:00",
+        "href": "/calends/1/events-abc/opaque-evt.ics",
+        "etag": '"e1"',
+        "raw_ics": raw_ics,
+    }
+    result = client.update_event(event, fields={"summary": "Новое"})
+    assert result == {"etag": '"e3"', "href": "/calends/1/events-abc/opaque-evt.ics"}
+    assert len(seen) == 1 and seen[0].method == "PUT"
+    assert seen[0].url.path == "/calends/1/events-abc/opaque-evt.ics"
+    body = seen[0].content.decode("utf-8")
+    assert "SUMMARY:Новое" in body
+    assert "SUMMARY:Старое" not in body
+    for preserved in (
+        "ATTENDEE;CN=Иван:mailto:ivan@example.com",
+        "EXDATE:20261224T070000Z",
+        "RECURRENCE-ID:20261210T070000Z",
+        "CATEGORIES:Работа,Важное",
+        "X-CUSTOM-FIELD:keep-me",
+        "TRIGGER:-PT15M",
+        "BEGIN:VTIMEZONE",
+        "UID:other@x",
+        "SUMMARY:Другое событие",
+    ):
+        assert preserved in body
+
+
+def test_update_event_fetches_ics_when_raw_missing(tmp_path: Path):
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:e@x\r\nDTSTART:20261217T070000Z\r\nDTEND:20261217T080000Z\r\n"
+        "SUMMARY:Старое\r\nATTENDEE:mailto:a@example.com\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, text=raw_ics)
+        if request.method == "PUT":
+            return httpx.Response(204)
+        raise AssertionError(request.method)
+
+    client, _store, _path = _make(tmp_path, handler)
+    event = {
+        "uid": "e@x",
+        "href": "/calends/1/events-abc/real.ics",
+        "etag": '"e1"',
+    }
+    result = client.update_event(event, fields={"summary": "Новое"})
+    assert result["href"] == "/calends/1/events-abc/real.ics"
+    assert [req.method for req in seen] == ["GET", "PUT"]
+    assert seen[0].url.path == "/calends/1/events-abc/real.ics"
+    assert seen[0].headers["authorization"] == f"OAuth {TOKEN}"
+    body = seen[1].content.decode("utf-8")
+    assert "SUMMARY:Новое" in body
+    assert "ATTENDEE:mailto:a@example.com" in body
+    assert seen[1].headers["if-match"] == '"e1"'
+
+
+def test_update_event_rejects_unsupported_field_without_requests(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    client, _store, _path = _make(tmp_path, handler)
+    event = {"uid": "e@x", "href": "/calends/1/events-abc/e.ics", "raw_ics": "..."}
+    for bad_fields in ({"attendee": "x"}, {"exdate": "x"}, {"uid": "other"}):
+        with pytest.raises(CalendarUsageError) as exc_info:
+            client.update_event(event, fields=bad_fields)
+        assert "неизвестное поле" in str(exc_info.value)
+    assert requests == []
+
+
+def test_update_event_dates_all_day_and_reminders(tmp_path: Path):
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:e@x\r\nDTSTART;TZID=Europe/Moscow:20261217T100000\r\n"
+        "DTEND;TZID=Europe/Moscow:20261217T110000\r\n"
+        "SUMMARY:Встреча\r\nATTENDEE:mailto:a@example.com\r\n"
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n"
+        "DESCRIPTION:Встреча\r\nEND:VALARM\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, headers={"ETag": '"e4"'})
+
+    client, _store, _path = _make(tmp_path, handler)
+    event = {
+        "uid": "e@x",
+        "href": "/calends/1/events-abc/e.ics",
+        "etag": '"e1"',
+        "raw_ics": raw_ics,
+    }
+    client.update_event(
+        event,
+        fields={
+            "start": "2026-12-20",
+            "end": "2026-12-22",
+            "all_day": True,
+            "reminders": (0, 30),
+            "description": "",
+        },
+    )
+    body = seen[0].content.decode("utf-8")
+    assert "DTSTART;VALUE=DATE:20261220" in body
+    assert "DTEND;VALUE=DATE:20261222" in body
+    assert "X-MICROSOFT-CDO-ALLDAYEVENT:1" in body
+    assert body.count("BEGIN:VALARM") == 2
+    assert "TRIGGER:PT0S" in body
+    assert "TRIGGER:-PT30M" in body
+    assert "TRIGGER:-PT15M" not in body
+    assert "ATTENDEE:mailto:a@example.com" in body
 
 
 def test_delete_event_statuses(tmp_path: Path):

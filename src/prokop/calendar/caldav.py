@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote, urlsplit
+from xml.sax.saxutils import escape as _xml_escape
 
 import httpx
 
@@ -27,7 +28,16 @@ from prokop.calendar.config import (
     CalendarUsageError,
 )
 from prokop.calendar.creds import CredentialsStore
-from prokop.calendar.ics import MSK, build_event_ics, parse_dt, parse_ics_events
+from prokop.calendar.ics import (
+    MSK,
+    UPDATE_EVENT_FIELDS,
+    _IcsNotFoundError,
+    _IcsParseError,
+    build_event_ics,
+    parse_dt,
+    parse_ics_events,
+    update_event_ics,
+)
 from prokop.logging_setup import get_logger
 
 log = get_logger("calendar.caldav")
@@ -75,6 +85,18 @@ _REPORT_EVENTS_TEMPLATE = (
     "<c:filter><c:comp-filter name=\"VCALENDAR\">"
     "<c:comp-filter name=\"VEVENT\">"
     '<c:time-range start="{start}" end="{end}"/>'
+    "</c:comp-filter></c:comp-filter></c:filter>"
+    "</c:calendar-query>"
+)
+_REPORT_UID_TEMPLATE = (
+    _XML_DECL
+    + f'<c:calendar-query xmlns:d="{DAV_NS}" xmlns:c="{CAL_NS}">'
+    "<d:prop><d:getetag/><c:calendar-data/></d:prop>"
+    "<c:filter><c:comp-filter name=\"VCALENDAR\">"
+    "<c:comp-filter name=\"VEVENT\">"
+    "<c:prop-filter name=\"UID\">"
+    '<c:text-match collation="i;octet">{uid}</c:text-match>'
+    "</c:prop-filter>"
     "</c:comp-filter></c:comp-filter></c:filter>"
     "</c:calendar-query>"
 )
@@ -208,6 +230,15 @@ class CalDavClient:
         if not text:
             return base + "/"
         return base + "/" + text.lstrip("/")
+
+    def _check_href_origin(self, href: str) -> None:
+        """Отклонить абсолютный href из ответа CalDAV чужого origin."""
+        text = str(href or "").strip()
+        low = text.lower()
+        if (
+            low.startswith("http://") or low.startswith("https://")
+        ) and not self._same_origin(text):
+            raise CalendarRuntimeError("CalDAV вернул URL чужого origin")
 
     def _new_client(self) -> Any:
         factory = self.http_client_factory or httpx.Client
@@ -434,6 +465,7 @@ class CalDavClient:
         raw_events: list[dict[str, Any]] = []
         for response in _iter_responses(root):
             event_href = _response_href(response)
+            self._check_href_origin(event_href)
             props = _response_props(response)
             etag = _prop_text(props, _qname(DAV_NS, "getetag"))
             data_el = props.get(_qname(CAL_NS, "calendar-data"))
@@ -448,6 +480,7 @@ class CalDavClient:
                         "calendar": cal.get("name", ""),
                         "calendar_id": cal.get("id", ""),
                         "href": event_href,
+                        "raw_ics": ics_text,
                     }
                 )
                 raw_events.append(enriched)
@@ -527,33 +560,69 @@ class CalDavClient:
         return start_dt < range_end and end_dt > range_start
 
     def find_event(self, uid: Any) -> Optional[dict[str, Any]]:
-        """Найти событие по uid во всех календарях (с повторами)."""
+        """Найти событие по uid во всех календарях через REPORT (UID-фильтр).
+
+        Возвращает событие с фактическим ``href``/``etag`` из multistatus и
+        исходным ``raw_ics`` ресурса — URL не строится из UID.
+        """
         if not isinstance(uid, str) or not _UID_RE.match(uid):
             raise CalendarUsageError("uid: недопустимое значение")
         calendars = self.calendars()
         delays = self.retry_delays or (0.0,)
-        encoded_uid = quote(uid, safe="@-._~")
+        body = _REPORT_UID_TEMPLATE.format(uid=_xml_escape(uid))
         for attempt in range(len(delays)):
             if attempt > 0:
                 self.sleep_fn(delays[attempt])
             for cal in calendars:
-                path = cal["href"].rstrip("/") + "/" + encoded_uid + ".ics"
-                resp = self._request("GET", path)
-                if resp.status_code == 200:
-                    events = parse_ics_events(resp.text)
-                    if events:
-                        event = dict(events[0])
-                        event["etag"] = resp.headers.get("etag", "").strip()
-                        event["calendar"] = cal["name"]
-                        event["calendar_id"] = cal["id"]
-                        event["href"] = path
-                        return event
-                    continue
+                cal_href = cal.get("href") or ""
+                resp = self._request(
+                    "REPORT",
+                    cal_href,
+                    body=body,
+                    headers={"Content-Type": "application/xml; charset=utf-8"},
+                    depth="1",
+                )
                 if resp.status_code == 404:
                     continue
-                raise CalendarRuntimeError(
-                    f"CalDAV: чтение события: HTTP {resp.status_code}"
-                )
+                if resp.status_code not in (207, 200):
+                    raise CalendarRuntimeError(
+                        f"CalDAV: чтение события: HTTP {resp.status_code}"
+                    )
+                root = _parse_xml(resp.content)
+                for response in _iter_responses(root):
+                    event_href = _response_href(response)
+                    if not event_href:
+                        continue
+                    self._check_href_origin(event_href)
+                    props = _response_props(response)
+                    etag = _prop_text(props, _qname(DAV_NS, "getetag"))
+                    data_el = props.get(_qname(CAL_NS, "calendar-data"))
+                    if data_el is None:
+                        continue
+                    ics_text = data_el.text or ""
+                    if not ics_text.strip():
+                        continue
+                    matching = [
+                        item
+                        for item in parse_ics_events(ics_text)
+                        if str(item.get("uid") or "").strip() == uid
+                    ]
+                    if not matching:
+                        continue
+                    chosen = None
+                    for item in matching:
+                        if not item.get("recurrence_id"):
+                            chosen = item
+                            break
+                    if chosen is None:
+                        chosen = matching[0]
+                    event = dict(chosen)
+                    event["etag"] = etag
+                    event["calendar"] = cal.get("name", "")
+                    event["calendar_id"] = cal.get("id", "")
+                    event["href"] = event_href
+                    event["raw_ics"] = ics_text
+                    return event
         return None
 
     def create_event(
@@ -611,29 +680,54 @@ class CalDavClient:
     def update_event(
         self, event: dict[str, Any], *, fields: dict[str, Any]
     ) -> dict[str, Any]:
-        """Обновить событие PUT по его href с ``If-Match`` (если есть etag)."""
+        """Обновить событие PUT по его href с ``If-Match`` (если есть etag).
+
+        Патчится исходный ICS события (``raw_ics`` или GET по фактическому
+        href), а не пересобирается с нуля: ATTENDEE/EXDATE/RECURRENCE-ID/
+        CATEGORIES/X-* и другие компоненты сохраняются.
+        """
         href = event.get("href")
         if not isinstance(href, str) or not href.strip():
             raise CalendarUsageError("событие: не указан href для обновления")
+        if not isinstance(fields, dict):
+            raise CalendarUsageError("fields: ожидается словарь")
+        unknown = sorted(key for key in fields if key not in UPDATE_EVENT_FIELDS)
+        if unknown:
+            raise CalendarUsageError(f"неизвестное поле: {unknown[0]}")
+        uid = str(event.get("uid") or "").strip()
+        if not uid:
+            raise CalendarUsageError("событие: не указан uid для обновления")
+        recurrence_id = event.get("recurrence_id")
 
-        def pick(name: str, default: Any = "") -> Any:
-            if name in fields:
-                return fields[name]
-            return event.get(name, default)
+        def patch(raw_text: str) -> str:
+            return update_event_ics(
+                raw_text,
+                uid=uid,
+                fields=fields,
+                recurrence_id=recurrence_id,
+            )
 
-        body = build_event_ics(
-            uid=str(event.get("uid") or ""),
-            summary=pick("summary", ""),
-            start=pick("start"),
-            end=pick("end", None),
-            all_day=bool(pick("all_day", False)),
-            description=pick("description", ""),
-            location=pick("location", ""),
-            url=pick("url", ""),
-            rrule=pick("rrule", ""),
-            reminders=pick("reminders", ()) or (),
-            status=pick("status", ""),
-        ).encode("utf-8")
+        body_text: Optional[str] = None
+        raw_ics = event.get("raw_ics")
+        if isinstance(raw_ics, str) and raw_ics.strip():
+            try:
+                body_text = patch(raw_ics)
+            except (_IcsParseError, _IcsNotFoundError):
+                body_text = None
+        if body_text is None:
+            resp = self._request("GET", href)
+            if resp.status_code != 200:
+                raise CalendarRuntimeError(
+                    f"CalDAV: чтение события: HTTP {resp.status_code}"
+                )
+            try:
+                body_text = patch(resp.text)
+            except (_IcsParseError, _IcsNotFoundError):
+                raise CalendarRuntimeError(
+                    "CalDAV: не удалось разобрать ICS события"
+                ) from None
+
+        body = body_text.encode("utf-8")
         headers = {"Content-Type": "text/calendar; charset=utf-8"}
         etag = str(event.get("etag") or "").strip()
         if etag:

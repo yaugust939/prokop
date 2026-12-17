@@ -288,6 +288,40 @@ def _parse_meta(meta: str) -> dict[str, Any]:
     return parsed
 
 
+def parse_capabilities(result: Any) -> set[str]:
+    """Разобрать ответ ``capability()`` в множество токенов (верхний регистр).
+
+    ``data`` может быть ``list[bytes]`` / ``list[str]`` / ``bytes`` / ``str``;
+    при ошибке или некорректном ответе возвращается пустое множество.
+    """
+    caps: set[str] = set()
+    if not isinstance(result, (tuple, list)) or len(result) < 2:
+        return caps
+    typ, data = result[0], result[1]
+    if _norm_typ(typ) != "OK":
+        return caps
+    def add_item(item: Any) -> None:
+        if item is None:
+            return
+        if isinstance(item, (list, tuple)):
+            for sub in item:
+                add_item(sub)
+            return
+        if isinstance(item, (bytes, bytearray)):
+            text = bytes(item).decode("ascii", errors="ignore")
+        elif isinstance(item, str):
+            text = item
+        else:
+            return
+        for token in text.replace("[", " ").replace("]", " ").split():
+            cleaned = token.strip().upper()
+            if cleaned:
+                caps.add(cleaned)
+
+    add_item(data)
+    return caps
+
+
 def _parse_search_uids(data: Any) -> list[str]:
     text_parts: list[str] = []
     if data is None:
@@ -681,25 +715,87 @@ class MailImap:
 
         return self._guard("set_flag", run)
 
+    @staticmethod
+    def _capabilities(conn: Any) -> set[str]:
+        """Безопасно получить capabilities соединения (пусто при ошибке)."""
+        try:
+            result = conn.capability()
+        except Exception:  # noqa: BLE001 — нет/ошибка CAPABILITY → без возможностей
+            return set()
+        return parse_capabilities(result)
+
+    @staticmethod
+    def _is_missing_folder_response(data: Any) -> bool:
+        """Похож ли ответ NO на отсутствие целевой папки."""
+        texts: list[str] = []
+        if isinstance(data, (bytes, bytearray, str)):
+            data = [data]
+        if isinstance(data, (list, tuple)):
+            for item in data:
+                if item is None:
+                    continue
+                if isinstance(item, (bytes, bytearray)):
+                    texts.append(bytes(item).decode("ascii", errors="ignore"))
+                else:
+                    texts.append(str(item))
+        haystack = " ".join(texts).casefold()
+        markers = (
+            "trycreate",
+            "mailbox",
+            "folder",
+            "no such",
+            "not found",
+            "nonexistent",
+            "does not exist",
+            "unknown",
+            "папк",
+        )
+        return any(marker in haystack for marker in markers)
+
     def move(self, folder: str, uid: Any, target: str) -> bool:
-        """Переместить письмо: COPY → STORE +FLAGS (\\Deleted) → EXPUNGE."""
+        """Безопасно переместить письмо: MOVE (RFC 6851) или UIDPLUS (RFC 4315).
+
+        Никогда не используется папочный ``EXPUNGE`` (он удалил бы чужие
+        письма с флагом ``\\Deleted``). Без ``MOVE``/``UIDPLUS`` перенос
+        отклоняется без каких-либо изменений.
+        """
         uid_text = normalize_uid(uid)
         target_name = validate_folder_name(target, label="target")
 
         def run() -> bool:
             conn = self._require_conn()
+            caps = self._capabilities(conn)
+            has_move = "MOVE" in caps
+            has_uidplus = "UIDPLUS" in caps
+            if not has_move and not has_uidplus:
+                raise MailRuntimeError(
+                    "IMAP: сервер не поддерживает безопасный перенос (MOVE/UIDPLUS)"
+                )
             self._select(conn, folder, readonly=False)
-            copy_typ, _copy_data = conn.uid(
-                "COPY", uid_text, quote_folder(target_name)
+            quoted_target = quote_folder(target_name)
+            if has_move:
+                move_typ, move_data = conn.uid(
+                    "MOVE", uid_text, quoted_target
+                )
+                if _norm_typ(move_typ) == "OK":
+                    return True
+                if self._is_missing_folder_response(move_data):
+                    raise MailUsageError(f"папка не найдена: {target_name}")
+                raise MailRuntimeError("IMAP: не удалось переместить письмо")
+            # UIDPLUS: COPY → STORE +FLAGS (\Deleted) → UID EXPUNGE <uid>
+            copy_typ, copy_data = conn.uid(
+                "COPY", uid_text, quoted_target
             )
             if _norm_typ(copy_typ) != "OK":
-                raise MailUsageError(f"папка не найдена: {target_name}")
+                if self._is_missing_folder_response(copy_data):
+                    raise MailUsageError(f"папка не найдена: {target_name}")
+                raise MailRuntimeError("IMAP: не удалось переместить письмо")
             store_typ, _store_data = conn.uid(
                 "STORE", uid_text, "+FLAGS", "(\\Deleted)"
             )
             if _norm_typ(store_typ) != "OK":
                 raise MailRuntimeError("IMAP: не удалось переместить письмо")
-            expunge_typ, _expunge_data = conn.expunge()
+            expunge_typ, _expunge_data = conn.uid("EXPUNGE", uid_text)
             if _norm_typ(expunge_typ) != "OK":
                 raise MailRuntimeError("IMAP: не удалось переместить письмо")
             return True
@@ -715,6 +811,7 @@ __all__ = [
     "build_search_criteria",
     "imap_date",
     "normalize_uid",
+    "parse_capabilities",
     "quote_folder",
     "validate_folder_name",
     "validate_search_tokens",

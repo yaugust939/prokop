@@ -93,6 +93,14 @@ class FakeConnection:
         self.uid_error: Exception | None = None
         self.list_error: Exception | None = None
         self.empty_fetch = False
+        self.capabilities: list[str] = ["IMAP4rev1", "UIDPLUS", "MOVE"]
+        self.capability_response = None
+        self.capability_error: Exception | None = None
+        self.move_ok = True
+        self.move_response = None
+        self.uid_expunge_ok = True
+        self.uid_expunges: list[str] = []
+        self.capability_calls = 0
 
     def login(self, login: str, password: str):
         self.login_calls.append((login, password))
@@ -168,7 +176,26 @@ class FakeConnection:
             if not self.copy_ok:
                 return ("NO", [b"[TRYCREATE] no such mailbox"])
             return ("OK", [b"[COPYUID 2 1 2]"])
+        if cmd == "MOVE":
+            if self.move_response is not None:
+                return self.move_response
+            if not self.move_ok:
+                return ("NO", [b"move failed"])
+            return ("OK", [b"[COPYUID 2 1 2]"])
+        if cmd == "EXPUNGE":
+            self.uid_expunges.append(str(args[0]) if args else "")
+            if not self.uid_expunge_ok:
+                return ("NO", [b"[NO] expunge failed"])
+            return ("OK", [b"1"])
         return ("OK", [b""])
+
+    def capability(self):
+        self.capability_calls += 1
+        if self.capability_error is not None:
+            raise self.capability_error
+        if self.capability_response is not None:
+            return self.capability_response
+        return ("OK", [" ".join(self.capabilities).encode("ascii")])
 
     def expunge(self):
         self.expunges += 1
@@ -610,16 +637,128 @@ def test_set_flag_validation():
     assert conn.uid_calls == []
 
 
-def test_move_copy_store_expunge_order():
+def test_move_prefers_server_move_uid():
     conn = FakeConnection()
+    conn.capabilities = ["IMAP4rev1", "UIDPLUS", "MOVE"]
+    imap, _ = open_imap(conn)
+    with imap:
+        assert imap.move("INBOX", "5", "Archive") is True
+    assert conn.capability_calls == 1
+    assert conn.selects == [('"INBOX"', False)]
+    assert conn.uid_calls == [("MOVE", ("5", '"Archive"'))]
+    # MOVE не делает COPY/STORE и никаких EXPUNGE (в т.ч. папочных)
+    assert conn.expunges == 0
+    assert conn.uid_expunges == []
+
+
+def test_move_uidplus_copy_store_uid_expunge_only():
+    conn = FakeConnection()
+    conn.capabilities = ["IMAP4rev1", "UIDPLUS"]
     imap, _ = open_imap(conn)
     with imap:
         assert imap.move("INBOX", "5", "Archive") is True
     assert conn.selects == [('"INBOX"', False)]
-    assert [cmd for cmd, _ in conn.uid_calls] == ["COPY", "STORE"]
+    assert [cmd for cmd, _ in conn.uid_calls] == ["COPY", "STORE", "EXPUNGE"]
     assert conn.uid_calls[0] == ("COPY", ("5", '"Archive"'))
     assert conn.uid_calls[1] == ("STORE", ("5", "+FLAGS", "(\\Deleted)"))
-    assert conn.expunges == 1
+    # UID EXPUNGE строго нужного UID; папочный expunge() не вызывается,
+    # поэтому соседние письма с \Deleted не затрагиваются
+    assert conn.uid_calls[2] == ("EXPUNGE", ("5",))
+    assert conn.uid_expunges == ["5"]
+    assert conn.expunges == 0
+
+
+def test_move_without_safe_capabilities_makes_no_mutations():
+    for caps in (["IMAP4rev1"], [], ["IMAP4rev1", "IDLE"]):
+        conn = FakeConnection()
+        conn.capabilities = caps
+        imap, _ = open_imap(conn)
+        with pytest.raises(MailRuntimeError) as exc_info:
+            with imap:
+                imap.move("INBOX", "5", "Archive")
+        assert "MOVE/UIDPLUS" in str(exc_info.value)
+        assert conn.uid_calls == []
+        assert conn.expunges == 0
+        assert conn.uid_expunges == []
+
+
+def test_move_capability_error_treated_as_unsupported():
+    conn = FakeConnection()
+    conn.capability_error = OSError("capability down")
+    imap, _ = open_imap(conn)
+    with pytest.raises(MailRuntimeError) as exc_info:
+        with imap:
+            imap.move("INBOX", "2", "Archive")
+    assert "MOVE/UIDPLUS" in str(exc_info.value)
+    assert conn.uid_calls == []
+    assert conn.expunges == 0
+
+
+def test_move_capability_parser_variants():
+    from prokop.mail.imap import parse_capabilities
+
+    assert parse_capabilities(("OK", [b"IMAP4rev1 move UIDPLUS"])) == {
+        "IMAP4REV1",
+        "MOVE",
+        "UIDPLUS",
+    }
+    assert parse_capabilities(("OK", ["IMAP4rev1", "MOVE"])) == {"IMAP4REV1", "MOVE"}
+    assert parse_capabilities(("OK", "IMAP4rev1 [UIDPLUS]")) == {
+        "IMAP4REV1",
+        "UIDPLUS",
+    }
+    assert parse_capabilities(("NO", [b"MOVE"])) == set()
+    assert parse_capabilities(("OK", None)) == set()
+    assert parse_capabilities(None) == set()
+    assert parse_capabilities(("OK", [None, b"MOVE"])) == {"MOVE"}
+
+
+def test_move_uidplus_partial_failures_never_paren_expunge():
+    # STORE не OK после успешного COPY: ошибка, UID EXPUNGE не вызывается
+    conn = FakeConnection()
+    conn.capabilities = ["IMAP4rev1", "UIDPLUS"]
+    conn.store_ok = False
+    imap, _ = open_imap(conn)
+    with pytest.raises(MailRuntimeError):
+        with imap:
+            imap.move("INBOX", "5", "Archive")
+    assert [cmd for cmd, _ in conn.uid_calls] == ["COPY", "STORE"]
+    assert conn.uid_expunges == []
+    assert conn.expunges == 0
+
+    # UID EXPUNGE не OK: ошибка, папочный expunge не вызывается
+    conn2 = FakeConnection()
+    conn2.capabilities = ["IMAP4rev1", "UIDPLUS"]
+    conn2.uid_expunge_ok = False
+    imap2, _ = open_imap(conn2)
+    with pytest.raises(MailRuntimeError):
+        with imap2:
+            imap2.move("INBOX", "5", "Archive")
+    assert [cmd for cmd, _ in conn2.uid_calls] == ["COPY", "STORE", "EXPUNGE"]
+    assert conn2.expunges == 0
+
+
+def test_move_command_failures_no_fallback_to_copy():
+    # MOVE NO про отсутствие папки → MailUsageError, без COPY/STORE/EXPUNGE
+    conn = FakeConnection()
+    conn.move_response = ("NO", [b"[TRYCREATE] no such mailbox"])
+    imap, _ = open_imap(conn)
+    with pytest.raises(MailUsageError) as exc_info:
+        with imap:
+            imap.move("INBOX", "5", "Missing")
+    assert "папка не найдена" in str(exc_info.value)
+    assert [cmd for cmd, _ in conn.uid_calls] == ["MOVE"]
+    assert conn.expunges == 0
+
+    # MOVE BAD → MailRuntimeError, без fallback
+    conn2 = FakeConnection()
+    conn2.move_response = ("BAD", [b"bad command"])
+    imap2, _ = open_imap(conn2)
+    with pytest.raises(MailRuntimeError):
+        with imap2:
+            imap2.move("INBOX", "5", "Archive")
+    assert [cmd for cmd, _ in conn2.uid_calls] == ["MOVE"]
+    assert conn2.expunges == 0
 
 
 def test_move_validation_and_missing_target():
@@ -631,12 +770,14 @@ def test_move_validation_and_missing_target():
     assert conn.uid_calls == []
 
     conn2 = FakeConnection()
+    conn2.capabilities = ["IMAP4rev1", "UIDPLUS"]
     conn2.copy_ok = False
     imap2, _ = open_imap(conn2)
     with pytest.raises(MailUsageError) as exc_info:
         with imap2:
             imap2.move("INBOX", "5", "Missing")
     assert "папка не найдена" in str(exc_info.value)
+    assert [cmd for cmd, _ in conn2.uid_calls] == ["COPY"]
     assert conn2.expunges == 0
 
 

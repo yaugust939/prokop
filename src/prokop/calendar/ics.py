@@ -473,6 +473,445 @@ def _trigger_to_minutes(value: str) -> int | None:
     return -total_minutes if total_minutes else 0
 
 
+# ── обновление существующего ICS с сохранением полей ─────────────
+
+#: Поля, которые разрешено менять в существующем VEVENT.
+UPDATE_EVENT_FIELDS = frozenset(
+    {
+        "summary",
+        "description",
+        "location",
+        "url",
+        "status",
+        "rrule",
+        "start",
+        "end",
+        "all_day",
+        "reminders",
+    }
+)
+
+
+class _IcsParseError(CalendarUsageError):
+    """Внутренняя ошибка разбора исходного ICS при обновлении."""
+
+
+class _IcsNotFoundError(CalendarUsageError):
+    """Целевой VEVENT не найден в исходном ICS."""
+
+
+def _ics_logical_lines(text: str) -> list[str]:
+    """Разбить ICS на логические строки (со склейками RFC 5545)."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    physical = normalized.split("\n")
+    if physical and physical[-1] == "":
+        physical.pop()
+    groups: list[str] = []
+    for line in physical:
+        if line[:1] in (" ", "\t") and groups:
+            groups[-1] = groups[-1] + "\r\n" + line
+        else:
+            groups.append(line)
+    return groups
+
+
+def _unfold_group(raw: str) -> str:
+    parts = raw.split("\r\n")
+    if len(parts) == 1:
+        return raw
+    result = [parts[0]]
+    for part in parts[1:]:
+        if part[:1] in (" ", "\t"):
+            result.append(part[1:])
+        else:
+            result.append(part)
+    return "".join(result)
+
+
+def _ics_event_spans(groups: list[str]) -> list[tuple[int, int]]:
+    """Найти диапазоны ``BEGIN:VEVENT`` … ``END:VEVENT`` верхнего уровня."""
+    stack: list[tuple[str, int]] = []
+    spans: list[tuple[int, int]] = []
+    seen_vcalendar = False
+    for idx, raw in enumerate(groups):
+        upper = _unfold_group(raw).strip().upper()
+        if upper.startswith("BEGIN:"):
+            name = upper[6:].strip()
+            if name == "VCALENDAR":
+                seen_vcalendar = True
+            stack.append((name, idx))
+        elif upper.startswith("END:"):
+            name = upper[4:].strip()
+            if not stack or stack[-1][0] != name:
+                raise _IcsParseError("некорректный ICS: нарушена структура компонентов")
+            _comp, start = stack.pop()
+            if (
+                name == "VEVENT"
+                and len(stack) == 1
+                and stack[0][0] == "VCALENDAR"
+            ):
+                spans.append((start, idx))
+    if stack or not seen_vcalendar:
+        raise _IcsParseError("некорректный ICS: нет VCALENDAR или компонент не закрыт")
+    return spans
+
+
+def _ics_direct_props(
+    groups: list[str], start: int, end: int
+) -> list[tuple[int, str, dict[str, str], str]]:
+    """Свойства прямого уровня компонента (без вложенных VALARM и т.п.)."""
+    props: list[tuple[int, str, dict[str, str], str]] = []
+    depth = 0
+    for idx in range(start + 1, end):
+        text = _unfold_group(groups[idx]).lstrip("\ufeff")
+        upper = text.strip().upper()
+        if upper.startswith("BEGIN:"):
+            depth += 1
+            continue
+        if upper.startswith("END:"):
+            depth -= 1
+            continue
+        if depth != 0:
+            continue
+        parsed = _split_property(text)
+        if parsed is not None:
+            name, params, value = parsed
+            props.append((idx, name, params, value))
+    return props
+
+
+def _first_prop(
+    props: list[tuple[int, str, dict[str, str], str]], name: str
+) -> tuple[dict[str, str], str] | None:
+    for _idx, prop_name, params, value in props:
+        if prop_name == name:
+            return params, value
+    return None
+
+
+def _normalize_recurrence_value(
+    raw: Any, *, params: dict[str, str] | None = None
+) -> str:
+    text = ("" if raw is None else str(raw)).strip()
+    if not text:
+        return ""
+    if params is not None:
+        parsed, _all_day = _parse_ics_dt(text, params)
+        return parsed or text
+    parsed, _all_day = _parse_ics_dt(text, {})
+    if parsed:
+        return parsed
+    try:
+        return fmt_local(parse_dt(text))
+    except CalendarUsageError:
+        return text
+
+
+def update_event_ics(
+    raw_ics: str,
+    *,
+    uid: str,
+    fields: dict[str, Any],
+    recurrence_id: Any = None,
+) -> str:
+    """Обновить существующий VCALENDAR, сохранив остальные свойства.
+
+    Меняются только перечисленные в ``fields`` свойства поддерживаемого
+    набора (:data:`UPDATE_EVENT_FIELDS`) у VEVENT с указанным ``uid``
+    (и, при наличии, ``recurrence_id``). Остальные свойства (``ATTENDEE``,
+    ``EXDATE``, ``RECURRENCE-ID``, ``CATEGORIES``, ``X-*``), вложенные
+    компоненты и другие VEVENT/VTIMEZONE сохраняются дословно.
+
+    Неподдерживаемый ключ в ``fields`` → :class:`CalendarUsageError`.
+    """
+    if not isinstance(fields, dict):
+        raise CalendarUsageError("fields: ожидается словарь")
+    unknown = sorted(key for key in fields if key not in UPDATE_EVENT_FIELDS)
+    if unknown:
+        raise CalendarUsageError(f"неизвестное поле: {unknown[0]}")
+    if not isinstance(uid, str) or not uid.strip():
+        raise CalendarUsageError("uid: не задан")
+    uid_text = uid.strip()
+    if any(ch in uid_text for ch in ("\r", "\n", "\x00")):
+        raise CalendarUsageError("uid: недопустимые символы")
+    if not isinstance(raw_ics, str) or not raw_ics.strip():
+        raise _IcsParseError("некорректный ICS: пустые данные")
+
+    # Валидация значений до изменения текста.
+    summary_text: str | None = None
+    if "summary" in fields:
+        summary_text = "" if fields["summary"] is None else str(fields["summary"])
+    description_text = ""
+    if "description" in fields:
+        description_text = (
+            "" if fields["description"] is None else str(fields["description"])
+        )
+    location_text = ""
+    if "location" in fields:
+        location_text = (
+            "" if fields["location"] is None else str(fields["location"])
+        )
+    url_text = ""
+    if "url" in fields:
+        url_text = _escaped_prop_value(fields["url"], name="URL")
+    status_text = ""
+    if "status" in fields:
+        status_text = _escaped_prop_value(fields["status"], name="STATUS").upper()
+    rrule_text = ""
+    if "rrule" in fields:
+        rrule_text = (
+            "" if fields["rrule"] is None else str(fields["rrule"])
+        ).strip()
+        if rrule_text and not _RRULE_RE.match(rrule_text):
+            raise CalendarUsageError("rrule: недопустимое правило повторения")
+    if "all_day" in fields and not isinstance(fields["all_day"], bool):
+        raise CalendarUsageError("all_day: ожидается логическое значение")
+    reminder_values: list[int] = []
+    reminders_update = "reminders" in fields
+    if reminders_update:
+        raw_reminders = fields["reminders"]
+        if raw_reminders is None:
+            raw_reminders = ()
+        try:
+            reminder_items = list(raw_reminders)
+        except TypeError:
+            raise CalendarUsageError(
+                "reminders: ожидаются целые минуты 0..43200"
+            ) from None
+        for item in reminder_items:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise CalendarUsageError(
+                    "reminders: ожидаются целые минуты 0..43200"
+                )
+            reminder_values.append(item)
+
+    groups = _ics_logical_lines(raw_ics)
+    spans = _ics_event_spans(groups)
+
+    # Найти целевой VEVENT.
+    candidates: list[
+        tuple[
+            int,
+            int,
+            list[tuple[int, str, dict[str, str], str]],
+            str,
+        ]
+    ] = []
+    for start, end in spans:
+        props = _ics_direct_props(groups, start, end)
+        uid_prop = _first_prop(props, "UID")
+        if uid_prop is None or uid_prop[1].strip() != uid_text:
+            continue
+        rec_prop = _first_prop(props, "RECURRENCE-ID")
+        rec_norm = (
+            _normalize_recurrence_value(rec_prop[1], params=rec_prop[0])
+            if rec_prop is not None
+            else ""
+        )
+        candidates.append((start, end, props, rec_norm))
+    target = None
+    if recurrence_id is not None and str(recurrence_id).strip():
+        wanted_rec = _normalize_recurrence_value(recurrence_id)
+        for candidate in candidates:
+            if candidate[3] == wanted_rec:
+                target = candidate
+                break
+    else:
+        for candidate in candidates:
+            if not candidate[3]:
+                target = candidate
+                break
+        if target is None and candidates:
+            target = candidates[0]
+    if target is None:
+        raise _IcsNotFoundError("событие не найдено в ICS")
+    start_idx, end_idx, props, _rec = target
+
+    replacements: dict[str, list[str] | None] = {}
+    if "summary" in fields and summary_text is not None:
+        replacements["SUMMARY"] = [
+            fold_line(f"SUMMARY:{escape_text(summary_text)}")
+        ]
+    if "description" in fields:
+        replacements["DESCRIPTION"] = (
+            [fold_line(f"DESCRIPTION:{escape_text(description_text)}")]
+            if description_text
+            else None
+        )
+    if "location" in fields:
+        replacements["LOCATION"] = (
+            [fold_line(f"LOCATION:{escape_text(location_text)}")]
+            if location_text
+            else None
+        )
+    if "url" in fields:
+        replacements["URL"] = (
+            [fold_line(f"URL:{url_text}")] if url_text else None
+        )
+    if "status" in fields:
+        replacements["STATUS"] = (
+            [fold_line(f"STATUS:{status_text}")] if status_text else None
+        )
+    if "rrule" in fields:
+        replacements["RRULE"] = (
+            [fold_line(f"RRULE:{rrule_text}")] if rrule_text else None
+        )
+
+    dates_update = any(key in fields for key in ("start", "end", "all_day"))
+    if dates_update:
+        existing_dtstart = _first_prop(props, "DTSTART")
+        existing_dtend = _first_prop(props, "DTEND")
+        existing_start = ""
+        existing_end = ""
+        existing_all_day = False
+        if existing_dtstart is not None:
+            existing_start, existing_all_day = _parse_ics_dt(
+                existing_dtstart[1], existing_dtstart[0]
+            )
+        if existing_dtend is not None:
+            existing_end, _ = _parse_ics_dt(existing_dtend[1], existing_dtend[0])
+        all_day_final = (
+            bool(fields["all_day"]) if "all_day" in fields else existing_all_day
+        )
+        if "start" in fields:
+            start_value = fields["start"]
+            if start_value is None or (
+                isinstance(start_value, str) and not start_value.strip()
+            ):
+                raise CalendarUsageError("start: не задан")
+        else:
+            if not existing_start:
+                raise CalendarUsageError("start: не задан")
+            start_value = existing_start
+        if "end" in fields:
+            end_value = fields["end"]
+        else:
+            end_value = existing_end or None
+        if all_day_final:
+            start_dt = parse_dt(start_value)
+            start_date = start_dt.date()
+            if end_value is not None and str(end_value).strip():
+                end_date = parse_dt(end_value).date()
+            else:
+                end_date = start_date + timedelta(days=1)
+            if end_date <= start_date:
+                end_date = start_date + timedelta(days=1)
+            replacements["DTSTART"] = [
+                f"DTSTART;VALUE=DATE:{start_date.strftime('%Y%m%d')}"
+            ]
+            replacements["DTEND"] = [
+                f"DTEND;VALUE=DATE:{end_date.strftime('%Y%m%d')}"
+            ]
+            replacements["X-MICROSOFT-CDO-ALLDAYEVENT"] = [
+                "X-MICROSOFT-CDO-ALLDAYEVENT:1"
+            ]
+        else:
+            start_dt = parse_dt(start_value)
+            if end_value is not None and str(end_value).strip():
+                end_dt = parse_dt(end_value)
+            else:
+                end_dt = start_dt + timedelta(hours=1)
+            if end_dt <= start_dt:
+                end_dt = start_dt + timedelta(hours=1)
+            replacements["DTSTART"] = [
+                f"DTSTART:{start_dt.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+            ]
+            replacements["DTEND"] = [
+                f"DTEND:{end_dt.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+            ]
+            replacements["X-MICROSOFT-CDO-ALLDAYEVENT"] = None
+
+    alarm_groups: list[str] = []
+    if reminders_update:
+        if summary_text is not None:
+            alarm_summary = summary_text
+        else:
+            summary_prop = _first_prop(props, "SUMMARY")
+            alarm_summary = (
+                unescape_text(summary_prop[1]) if summary_prop is not None else ""
+            )
+        for minutes in reminder_values:
+            trigger = "PT0S" if minutes == 0 else f"-PT{minutes}M"
+            for line in (
+                "BEGIN:VALARM",
+                "ACTION:DISPLAY",
+                f"TRIGGER:{trigger}",
+                f"DESCRIPTION:{escape_text(alarm_summary)}",
+                "END:VALARM",
+            ):
+                alarm_groups.append(fold_line(line))
+
+    inner = groups[start_idx + 1 : end_idx]
+    new_inner: list[str] = []
+    depth = 0
+    emitted: set[str] = set()
+    index = 0
+    while index < len(inner):
+        raw = inner[index]
+        text = _unfold_group(raw).lstrip("\ufeff")
+        upper = text.strip().upper()
+        if upper.startswith("BEGIN:"):
+            comp_name = upper[6:].strip()
+            if reminders_update and depth == 0 and comp_name == "VALARM":
+                index += 1
+                level = 0
+                while index < len(inner):
+                    inner_upper = _unfold_group(inner[index]).strip().upper()
+                    if inner_upper.startswith("BEGIN:"):
+                        level += 1
+                    elif inner_upper.startswith("END:"):
+                        if level == 0:
+                            index += 1
+                            break
+                        level -= 1
+                    index += 1
+                continue
+            depth += 1
+            new_inner.append(raw)
+            index += 1
+            continue
+        if upper.startswith("END:"):
+            depth -= 1
+            new_inner.append(raw)
+            index += 1
+            continue
+        if depth == 0:
+            parsed = _split_property(text)
+            if parsed is not None and parsed[0] in replacements:
+                name = parsed[0]
+                if name not in emitted:
+                    replacement = replacements[name]
+                    if replacement is not None:
+                        new_inner.extend(replacement)
+                    emitted.add(name)
+                index += 1
+                continue
+        new_inner.append(raw)
+        index += 1
+
+    order = (
+        "DTSTART",
+        "DTEND",
+        "SUMMARY",
+        "DESCRIPTION",
+        "LOCATION",
+        "URL",
+        "STATUS",
+        "RRULE",
+        "X-MICROSOFT-CDO-ALLDAYEVENT",
+    )
+    for name in order:
+        if name in replacements and name not in emitted:
+            replacement = replacements[name]
+            if replacement is not None:
+                new_inner.extend(replacement)
+    if reminders_update:
+        new_inner.extend(alarm_groups)
+
+    new_groups = groups[: start_idx + 1] + new_inner + groups[end_idx:]
+    return "\r\n".join(new_groups) + "\r\n"
+
+
 def parse_ics_events(text: Any) -> list[dict[str, Any]]:
     """Разобрать ICS и вернуть список событий (никогда не бросает).
 
@@ -616,6 +1055,7 @@ __all__ = [
     "MSK",
     "PRODID",
     "TZID_OFFSETS",
+    "UPDATE_EVENT_FIELDS",
     "build_event_ics",
     "escape_text",
     "fmt_local",
@@ -624,4 +1064,5 @@ __all__ = [
     "parse_dt",
     "parse_ics_events",
     "unescape_text",
+    "update_event_ics",
 ]
