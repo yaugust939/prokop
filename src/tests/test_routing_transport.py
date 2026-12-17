@@ -394,6 +394,34 @@ def test_spec_params_applied_when_not_set_in_call_config(tmp_path):
     assert seen[0].reasoning_effort == "low"
     assert seen[0].messages == [{"role": "user", "content": "x"}]
 
+    # Транспорт с профилем, поддерживающим reasoning, кладёт поле в тело;
+    # без поддержки — fail-safe опускает его.
+    from prokop.transport.base import ModelResponse as _MR, ModelTransport
+
+    class _Capture(ModelTransport):
+        async def call(self, config):  # pragma: no cover
+            return _MR(content="ok")
+
+    supported = _Capture(ProviderProfile(name="p", supports_reasoning=True))
+    body = supported.prepare_request(
+        TransportConfig(
+            model="primary-model",
+            messages=[{"role": "user", "content": "x"}],
+            reasoning_effort="low",
+        )
+    )
+    assert body["reasoning_effort"] == "low"
+
+    unsupported = _Capture(ProviderProfile(name="local"))
+    body_plain = unsupported.prepare_request(
+        TransportConfig(
+            model="primary-model",
+            messages=[{"role": "user", "content": "x"}],
+            reasoning_effort="low",
+        )
+    )
+    assert "reasoning_effort" not in body_plain
+
     # явные параметры вызова не перетираются
     explicit = TransportConfig(
         model="primary-model",

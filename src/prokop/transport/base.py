@@ -12,7 +12,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from prokop import logging_setup
 from prokop.providers.profile import ProviderProfile
+
+log = logging_setup.get_logger("transport.base")
 
 
 @dataclass
@@ -78,7 +81,20 @@ class ModelTransport(ABC):
         if config.temperature is not None:
             body["temperature"] = config.temperature
         if config.reasoning_effort is not None:
-            body["reasoning_effort"] = config.reasoning_effort
+            effort = config.reasoning_effort
+            normalized = effort.strip().lower() if isinstance(effort, str) else effort
+            if (
+                self.profile.supports_reasoning
+                and isinstance(normalized, str)
+                and normalized in self.profile.reasoning_effort_values
+            ):
+                body[self.profile.reasoning_effort_field] = normalized
+            else:
+                log.warning(
+                    "transport: reasoning_effort=%r не поддержан профилем %s — поле не отправлено",
+                    effort,
+                    self.profile.name,
+                )
 
         if self.profile.build_extra_body is not None:
             extra = self.profile.build_extra_body(body)

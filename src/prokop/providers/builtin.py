@@ -30,6 +30,7 @@ BUILTIN_PROFILES: list[ProviderProfile] = [
         supports_health_check=True,
         supports_vision=True,
         supports_vision_tool_messages=True,
+        supports_reasoning=True,
         default_max_tokens=4096,
     ),
     ProviderProfile(
@@ -54,6 +55,7 @@ BUILTIN_PROFILES: list[ProviderProfile] = [
         hostname="openrouter.ai",
         supports_health_check=True,
         supports_vision=True,
+        supports_reasoning=True,
         default_max_tokens=4096,
     ),
     ProviderProfile(
@@ -64,6 +66,7 @@ BUILTIN_PROFILES: list[ProviderProfile] = [
         base_url="https://api.deepseek.com/v1",
         hostname="api.deepseek.com",
         supports_health_check=True,
+        supports_reasoning=True,
         default_max_tokens=4096,
     ),
     ProviderProfile(
@@ -81,6 +84,7 @@ BUILTIN_PROFILES: list[ProviderProfile] = [
         hostname="127.0.0.1",
         supports_health_check=True,
         supports_vision=True,
+        supports_reasoning=True,
         default_max_tokens=4096,
     ),
     ProviderProfile(
