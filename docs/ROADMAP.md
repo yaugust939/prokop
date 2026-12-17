@@ -257,8 +257,8 @@
 > абсолютных `href`, IMAP запрет `\`. Вне 0.23.0: несколько вложений —
 > только первое; DOC/PPT по возможностям DeepSeek OCR API; голос MAX —
 > `unsupported`; `gigachat` требует прокси; почта/календарь без
-> OAuth/IDLE и новых CLI-команд. **4958 passed, 3 skipped** (собрано 4961;
-> +60 к 0.22.0).
+> OAuth/IDLE и новых CLI-команд. **4961 passed, 3 skipped** (собрано 4964;
+> +63 к 0.22.0).
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

@@ -68,8 +68,8 @@
   слова, повтор rich_layout), `test_ocr_engine.py`, `test_ocr_cli.py`,
   `test_ocr_tool.py` (усечение `pages`, границы `--max-chars`),
   `test_calendar_caldav.py` (origin-check), `test_mail_imap.py` (обратный
-  слэш). Итог — **4958 passed, 3 skipped, 0 failed** (собрано 4961;
-  +60 к 0.22.0). OpenSpec: change `prokop-max-docs-ocr` валиден; после
+  слэш). Итог — **4961 passed, 3 skipped, 0 failed** (собрано 4964;
+  +63 к 0.22.0). OpenSpec: change `prokop-max-docs-ocr` валиден; после
   архивации 37/0.
 
 ### Ограничения (0.23.0)
