@@ -55,6 +55,12 @@ class ProviderProfile:
     supports_vision: bool = False
     supports_vision_tool_messages: bool = False
     supports_prompt_cache_key: bool = False
+    #: Провайдер принимает OpenAI-совместимое поле уровня reasoning в теле.
+    supports_reasoning: bool = False
+    #: Имя поля в теле запроса (провайдер может переопределить под свой API).
+    reasoning_effort_field: str = "reasoning_effort"
+    #: Допустимые уровни reasoning (канонические значения).
+    reasoning_effort_values: tuple[str, ...] = ("low", "medium", "high")
     fallback_models: list[str] = field(default_factory=list)
     hostname: Optional[str] = None
     default_headers: dict[str, str] = field(default_factory=dict)
@@ -75,6 +81,27 @@ class ProviderProfile:
             raise ValueError(f"Неизвестный режим API: {self.api_mode!r}")
         if self.auth_type not in AUTH_TYPES:
             raise ValueError(f"Неизвестный тип аутентификации: {self.auth_type!r}")
+        if not isinstance(self.reasoning_effort_field, str) or not self.reasoning_effort_field.strip():
+            raise ValueError(
+                f"Имя поля reasoning должно быть непустой строкой: {self.reasoning_effort_field!r}"
+            )
+        values = self.reasoning_effort_values
+        if isinstance(values, list):
+            values = tuple(values)
+            self.reasoning_effort_values = values
+        if not isinstance(values, (tuple, list)):
+            raise ValueError(
+                f"reasoning_effort_values должно быть последовательностью строк: {values!r}"
+            )
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"reasoning_effort_values: ожидается непустая строка, получено {value!r}"
+                )
+        if self.supports_reasoning and not values:
+            raise ValueError(
+                "reasoning_effort_values не может быть пустым при supports_reasoning=True"
+            )
         if self.display_name is None:
             self.display_name = self.name
 

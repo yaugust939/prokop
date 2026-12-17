@@ -23,6 +23,7 @@ def test_builtin_gigachat_profile_fields():
     assert profile.env_vars == ["GIGACHAT_PROXY_KEY"]
     assert profile.hostname == "127.0.0.1"
     assert profile.supports_vision is True
+    assert profile.supports_reasoning is True
     assert profile.supports_health_check is True
     assert profile.default_max_tokens == 4096
 
