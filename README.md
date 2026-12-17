@@ -970,7 +970,7 @@ python -m pytest tests -q
 ## Автор и правообладатель
 
 - **Автор / правообладатель:** Вишняков Андрей Владимирович (Andrey Vishniakov, `yaugust939`)
-- **ИП:** ИНН 781910285960, ОГРНИП 317784700076892
+- **ИП:** ИНН 781910285960
 - **Репозитории:** [GitVerse](https://gitverse.ru/rightdigits/prokop) · [GitHub](https://github.com/yaugust939/prokop)
 - Полная атрибуция — в [`NOTICE`](NOTICE) и [`LICENSE`](LICENSE).
 
