@@ -29,8 +29,9 @@
   `CHANGELOG.md`, README, GUIDE, FAQ, PARITY, PRODUCT_SPEC, EVOLUTION,
   ROADMAP, BACKLOG. Полный прогон, `compileall`, `openspec validate --all
   --strict`.
-- [ ] T6. **Интегратор (M).** Ревью G4, мерж `feat/max-docs-ocr` в `main`,
-  архивирование change, `bench gate --publish`, тег `v0.23.0`, пуш в
-  GitVerse/GitHub, синхронизация `D:\HARNESS\prokop`; на LXC обновить код,
-  удалить ручной entry-point плагин `gigachat` и проверить, что builtin
-  профиль работает.
+- [x] T6. **Интегратор (M).** Ревью G4 (accept после закрытия блокеров
+  origin-check home и USER_AGENT), мерж `feat/max-docs-ocr` в `main`
+  (`4f4d73a`..`992a304`), архивирование change, `bench gate --publish`, тег
+  `v0.23.0`, пуш в GitVerse/GitHub, синхронизация `D:\HARNESS\prokop`; на LXC
+  обновить код, удалить ручной entry-point плагин `gigachat` и проверить, что
+  builtin профиль работает.

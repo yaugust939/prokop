@@ -442,11 +442,14 @@ legacy `command_handler`, кэша ответов и агентного хода
 
 Гейтвей SHALL принимать необязательный `media_ingest` в конце параметров
 `GatewayRuntime.__init__` (по умолчанию `None`). Если `media_ingest` задан,
-событие имеет тип `MessageType.PHOTO` и непустые `attachments`, рантайм SHALL
-получить событие через `await media_ingest.ingest(adapter, event)` до
+событие имеет тип `MessageType.PHOTO` или `MessageType.DOCUMENT` платформы
+MAX (`event.source.platform == "max"`) и непустые `attachments`, рантайм
+SHALL получить событие через `await media_ingest.ingest(adapter, event)` до
 индикатора набора/модельного хода и MUST заменить событие результатом, не
 мутируя исходное. `MediaIngest` SHALL возвращать событие без изменений для
-не-PHOTO и для фото без вложений. Для фото с вложениями `MediaIngest` SHALL
+типов, отличных от `PHOTO` и `DOCUMENT`, и для событий без вложений;
+`DOCUMENT` других платформ рантайм MUST NOT передавать в `media_ingest`.
+Для фото с вложениями `MediaIngest` SHALL
 скачать первое вложение через `adapter.fetch_attachment`; при наличии
 описателя SHALL запросить `describer.describe(data, content_type, hint=caption)`
 с таймаутом (по умолчанию 30 с) и сформировать текст события:
@@ -460,9 +463,10 @@ legacy `command_handler`, кэша ответов и агентного хода
 Тип события MAY оставаться `PHOTO`. Если вызов `media_ingest.ingest` поднял
 исключение (кроме отмены), рантайм MUST записать предупреждение с классом
 ошибки, продолжить с исходным событием и, если текст пуст, подставить
-`[Пользователь прислал изображение]`; ход MUST NOT падать. Если
+`[Пользователь прислал изображение]` для `PHOTO` или
+`[Пользователь прислал файл]` для `DOCUMENT`; ход MUST NOT падать. Если
 `media_ingest` равен `None`, поведение рантайма MUST оставаться как в 0.18.1:
-фото не перехватываются и загрузка вложений не вызывается.
+фото и документы не перехватываются и загрузка вложений не вызывается.
 
 `OpenAIVisionDescriber(base_url, model, api_key=None, timeout=90.0, client=None,
 max_tokens=400)` SHALL отправлять `POST {base_url}/chat/completions` с телом
@@ -582,4 +586,111 @@ best-effort.
 
 - **WHEN** в профиле `ocr.enabled: true`
 - **THEN** `_build_gateway_runtime` создаёт `MediaIngest` с `DeepSeekOcrEngine` по полям секции `ocr`, а при `ocr.enabled: false` — `MediaIngest` без OCR
+
+### Requirement: Входящие документы MAX в MediaIngest
+
+`MediaIngest.ingest` SHALL обрабатывать события типов `PHOTO` и `DOCUMENT`
+(по значению `event.message_type`); для других типов или без вложений
+событие MUST возвращаться без изменений. Для `DOCUMENT` ingest SHALL:
+
+- при `ocr is None` вернуть событие с блоком
+  `[Пользователь прислал файл «файл»; распознавание документов не настроено]`
+  без скачивания вложения и без вызова describer (подпись сохраняется);
+- скачать первое вложение через `adapter.fetch_attachment` с именем файла из
+  `FetchedAttachment.filename`, а при его отсутствии — `file.<ext>` по
+  `content-type` (для неизвестного типа `file.bin`); `content-type` по
+  умолчанию для документа — пустая строка, для фото — `image/jpeg`;
+- при сбое скачивания вернуть блок
+  `[Пользователь прислал файл; загрузка не удалась]`;
+- проверить тип по `content-type` (PDF/DOC/DOCX/PPT/PPTX и
+  JPEG/PNG/GIF/WebP/BMP/TIFF) или по расширению имени; неподдерживаемый тип
+  MUST давать блок
+  `[Пользователь прислал файл «<имя>»; формат не поддерживается для OCR]`
+  без вызова OCR;
+- вызвать OCR с таймаутом `timeout_s + 5` и подсказкой-подписью; при тексте
+  длиной не меньше `min_text_chars` вернуть событие с блоком
+  `[Текст из файла: <текст>]` (подпись пользователя сохраняется через пустую
+  строку), describer для документа MUST NOT вызываться;
+- при пустом/коротком тексте, `None` или ошибке OCR вернуть блок
+  `[Пользователь прислал файл «<имя>»; текст распознать не удалось]`.
+
+Имя файла в заглушках — из вложения/URL, при пустом имени используется
+`«файл»`. Тип события при этом MUST оставаться `DOCUMENT`.
+
+#### Scenario: Документ PDF распознан
+
+- **WHEN** в MAX пришёл `DOCUMENT` с вложением `report.pdf` (`application/pdf`), OCR включён и вернул текст не короче `min_text_chars`
+- **THEN** событие получает текст `[Текст из файла: <текст>]`, тип остаётся `DOCUMENT`, вложение скачано через `fetch_attachment`, OCR вызван с именем `report.pdf` и `application/pdf`, describer не вызывался
+
+#### Scenario: Подпись сохраняется
+
+- **WHEN** документ пришёл с подписью «Распознай реквизиты» и OCR вернул текст
+- **THEN** текст события равен «Распознай реквизиты\n\n[Текст из файла: <текст>]», а подпись передана в OCR как `hint`
+
+#### Scenario: OCR выключен
+
+- **WHEN** `MediaIngest` создан с `ocr=None`
+- **THEN** документ получает заглушку «распознавание документов не настроено» без скачивания вложения и без вызова describer, подпись сохраняется
+
+#### Scenario: Неподдерживаемый формат и сбой
+
+- **WHEN** пришёл `archive.zip`/`notes.txt` или OCR вернул пустой/короткий текст/ошибку, либо скачивание не удалось
+- **THEN** ход получает соответствующую непустую заглушку («формат не поддерживается для OCR», «текст распознать не удалось», «загрузка не удалась»), непустой текст сохраняется; для неподдерживаемого формата OCR не вызывается
+
+### Requirement: Рантайм гейтвея вызывает ingest для документа
+
+`GatewayRuntime._process` SHALL вызывать `media_ingest.ingest` при
+`media_ingest is not None` для событий `PHOTO` и `DOCUMENT` платформы MAX
+(`event.source.platform == "max"`) с непустыми `attachments`; `DOCUMENT`
+других платформ MUST NOT перехватываться этим путём. При пустом тексте
+после ingest (или при исключении ingest, когда событие возвращено к
+исходному) рантайм MUST подставить `[Пользователь прислал изображение]`
+для `PHOTO` и `[Пользователь прислал файл]` для `DOCUMENT`, чтобы ход не
+получал пустой prompt. При `media_ingest=None` поведение MUST оставаться
+прежним (событие идёт в ход без изменений). `MaxAdapter._attachment_filename` SHALL
+возвращать `attachment.<ext>` для PDF/DOC/DOCX/PPT/PPTX и
+JPEG/PNG/GIF/WebP/BMP/TIFF, если в пути URL нет имени файла.
+
+#### Scenario: Документ в личном диалоге MAX
+
+- **WHEN** MAX присылает `message_created` с `file`-вложением (`payload.url` на хост MAX/CDN) в диалоге
+- **THEN** адаптер скачивает файл с `Authorization` только на хост MAX, `MediaIngest` отдаёт `[Текст из файла: …]`, ход получает непустой текст, ответ уходит в `chat_id`
+
+#### Scenario: Группа и отсутствие ingest
+
+- **WHEN** документ пришёл в группу без упоминания бота или `media_ingest=None`
+- **THEN** в группе без упоминания событие игнорируется (нет скачивания/OCR/ответа), а при `media_ingest=None` ход получает прежний текст без скачивания вложения
+
+#### Scenario: Сбой ingest документа
+
+- **WHEN** `media_ingest.ingest` поднял исключение для `DOCUMENT`
+- **THEN** рантайм логирует тип ошибки и подставляет `[Пользователь прислал файл]`, ход завершается и ответ доставляется
+
+### Requirement: Подсказка разметки и повтор rich_layout
+
+Эвристика `rich_layout_recognition` в `MediaIngest` SHALL срабатывать на
+основы «таблиц», «разметк», «структур» и на слово `table` по границе слова
+(без совпадений внутри `portable`, `stable`, `suitable`). Если выбран
+`rich_layout_recognition` и OCR вернул `None` или текст короче
+`min_text_chars`, `MediaIngest` MUST выполнить ровно один повтор с
+`purpose="text_recognition"` с теми же данными, именем и `content-type`.
+Если повтор дал текст не короче `min_text_chars`, MUST использоваться он;
+если и повтор пуст/короток — прежний fallback (`[Изображение: …]` при
+`fallback_vision` для `PHOTO`, заглушка для `DOCUMENT`). В лог MUST NOT
+попадать текст распознавания.
+
+#### Scenario: Слово table по границе
+
+- **WHEN** подпись содержит `portable document`, `stable version` или `suitable option`
+- **THEN** OCR вызывается с `purpose=text_recognition`; при подписи «Распознай таблицу расходов» или `extract table please` — с `rich_layout_recognition`
+
+#### Scenario: Короткий rich_layout и успешный повтор
+
+- **WHEN** OCR на `rich_layout_recognition` вернул текст короче `min_text_chars`, а на повторном `text_recognition` — достаточный текст
+- **THEN** OCR вызывается дважды (сначала `rich_layout_recognition`, затем `text_recognition` с теми же данными), событие получает `[Текст на изображении: …]` для фото или `[Текст из файла: …]` для документа, describer не вызывается
+
+#### Scenario: Оба результата короткие
+
+- **WHEN** и `rich_layout_recognition`, и повторный `text_recognition` вернули пустой/короткий текст
+- **THEN** для фото с `fallback_vision` используется `[Изображение: …]`, для документа — заглушка «текст распознать не удалось», выполнено ровно два вызова OCR
 

@@ -60,13 +60,14 @@
 ### Requirement: Рантайм гейтвея вызывает ingest для документа
 
 `GatewayRuntime._process` SHALL вызывать `media_ingest.ingest` при
-`media_ingest is not None` для событий `PHOTO` и `DOCUMENT` с непустыми
-`attachments`. При пустом тексте после ingest (или при исключении ingest,
-когда событие возвращено к исходному) рантайм MUST подставить
-`[Пользователь прислал изображение]` для `PHOTO` и
-`[Пользователь прислал файл]` для `DOCUMENT`, чтобы ход не получал пустой
-prompt. При `media_ingest=None` поведение MUST оставаться прежним (событие
-идёт в ход без изменений). `MaxAdapter._attachment_filename` SHALL
+`media_ingest is not None` для событий `PHOTO` и `DOCUMENT` платформы MAX
+(`event.source.platform == "max"`) с непустыми `attachments`; `DOCUMENT`
+других платформ MUST NOT перехватываться этим путём. При пустом тексте
+после ingest (или при исключении ingest, когда событие возвращено к
+исходному) рантайм MUST подставить `[Пользователь прислал изображение]`
+для `PHOTO` и `[Пользователь прислал файл]` для `DOCUMENT`, чтобы ход не
+получал пустой prompt. При `media_ingest=None` поведение MUST оставаться
+прежним (событие идёт в ход без изменений). `MaxAdapter._attachment_filename` SHALL
 возвращать `attachment.<ext>` для PDF/DOC/DOCX/PPT/PPTX и
 JPEG/PNG/GIF/WebP/BMP/TIFF, если в пути URL нет имени файла.
 

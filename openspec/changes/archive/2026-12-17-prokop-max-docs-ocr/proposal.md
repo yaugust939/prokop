@@ -52,7 +52,7 @@ origin; IMAP пропускает обратный слэш в значения�
   абсолютным href. IMAP запрещает `\` в значениях поиска, имени папки и
   сырых токенах (`MailUsageError` до обращения к серверу).
 - **OpenSpec change `prokop-max-docs-ocr`.** Capabilities `gateway`, `ocr`,
-  `providers`, `calendar`, `mail` — только `## ADDED Requirements`.
+  `cli`, `providers`, `calendar`, `mail` — только `## ADDED Requirements`.
 
 ## Capabilities
 
@@ -65,8 +65,8 @@ origin; IMAP пропускает обратный слэш в значения�
 - `gateway`: `DOCUMENT` в `MediaIngest`, заглушки и блок `[Текст из файла: …]`,
   вызов ingest для `PHOTO`/`DOCUMENT`, расширение `_attachment_filename`,
   граница слова `table` и повтор `rich_layout_recognition` → `text_recognition`.
-- `ocr`: усечение `pages` по `max_chars` в движке и инструменте, границы CLI
-  `--max-chars` 200..200000.
+- `ocr`: усечение `pages` по `max_chars` в движке и инструменте.
+- `cli`: границы CLI `prokop ocr --max-chars` 200..200000.
 - `providers`: встроенный профиль `gigachat` (алиасы, `base_url`,
   `GIGACHAT_PROXY_KEY`, `supports_vision`).
 - `calendar`: origin-check абсолютных href и отклонение чужих href в
