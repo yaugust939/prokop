@@ -442,6 +442,29 @@ def build_parser() -> argparse.ArgumentParser:
     gateway_status_p = gateway_sub.add_parser("status", help="состояние гейтвея")
     _add_json_flag(gateway_status_p)
 
+    # ocr
+    ocr_p = sub.add_parser("ocr", help="OCR: распознать текст с изображения/документа")
+    ocr_p.add_argument("file", help="путь к файлу изображения или документа")
+    ocr_p.add_argument(
+        "--layout",
+        action="store_true",
+        help="режим разметки (синоним --purpose rich_layout_recognition)",
+    )
+    ocr_p.add_argument(
+        "--purpose",
+        choices=["text_recognition", "rich_layout_recognition"],
+        default=None,
+        help="режим распознавания (по умолчанию из ocr.purpose)",
+    )
+    ocr_p.add_argument(
+        "--max-chars",
+        type=int,
+        default=None,
+        dest="max_chars",
+        help="максимум символов текста в результате",
+    )
+    _add_json_flag(ocr_p)
+
     # voice
     voice_p = sub.add_parser("voice", help="голос: распознавание и синтез речи (STT/TTS)")
     voice_sub = voice_p.add_subparsers(dest="voice_command", metavar="<подкоманда>")
@@ -918,6 +941,15 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "status":
             return commands.gateway_status(ctx)
         raise CliError(f"неизвестная подкоманда gateway {sub!r}", EXIT_USAGE)
+
+    if command == "ocr":
+        return commands.ocr_recognize(
+            ctx,
+            args.file,
+            purpose=args.purpose,
+            layout=bool(args.layout),
+            max_chars=args.max_chars,
+        )
 
     if command == "voice":
         sub = _require_subcommand(

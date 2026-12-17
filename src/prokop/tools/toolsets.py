@@ -32,6 +32,7 @@ TOOL_REGISTRARS = (
     ("prokop.web.tools", "register_tools"),
     ("prokop.documents.tool", "register_tools"),
     ("prokop.tools.chat_file", "register_tools"),
+    ("prokop.tools.ocr_tool", "register_tools"),
     ("prokop.subagents.tool", "register_tools"),
 )
 
@@ -120,6 +121,16 @@ DEFAULT_TOOLSETS: dict[str, Toolset] = {
         description="Отправка файлов в чат (send_file).",
         includes=["core"],
         tools=["send_file"],
+    ),
+    #: OCR (DeepSeek OCR API): распознавание текста с изображений/документов.
+    #: Обычный opt-in набор (не входит в умолчание), включается через
+    #: ``toolsets.enabled`` (``ocr``); флаг ``ocr.enabled`` проверяет сам
+    #: инструмент.
+    "ocr": Toolset(
+        name="ocr",
+        description="Распознавание текста с изображений и документов (ocr_recognize).",
+        includes=["core"],
+        tools=["ocr_recognize"],
     ),
     #: Делегирование подзадач субагентам. Набор включается только при
     #: ``subagents.enabled: true``; capability нужна обвязке доступа, чтобы
