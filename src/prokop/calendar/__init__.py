@@ -1,0 +1,71 @@
+"""Календарный контур PROKOP: конфигурация, креды, ICS, CalDAV, сервис, инструменты."""
+
+from prokop.calendar.caldav import (
+    CAL,
+    CAL_NS,
+    CS,
+    CS_NS,
+    DAV,
+    DAV_NS,
+    ICAL,
+    ICAL_NS,
+    USER_AGENT,
+    CalDavClient,
+)
+from prokop.calendar.config import (
+    CALENDAR_KEYS,
+    CalendarConfig,
+    CalendarError,
+    CalendarRuntimeError,
+    CalendarUsageError,
+    calendar_config_from_dict,
+    calendar_creds_path,
+)
+from prokop.calendar.creds import CredentialsStore
+from prokop.calendar.ics import (
+    MSK,
+    PRODID,
+    TZID_OFFSETS,
+    build_event_ics,
+    escape_text,
+    fmt_local,
+    fold_line,
+    next_uid,
+    parse_dt,
+    parse_ics_events,
+    unescape_text,
+)
+from prokop.calendar.service import CalendarService
+
+__all__ = [
+    "CALENDAR_KEYS",
+    "CAL",
+    "CAL_NS",
+    "CS",
+    "CS_NS",
+    "CalDavClient",
+    "CalendarConfig",
+    "CalendarError",
+    "CalendarRuntimeError",
+    "CalendarService",
+    "CalendarUsageError",
+    "CredentialsStore",
+    "DAV",
+    "DAV_NS",
+    "ICAL",
+    "ICAL_NS",
+    "MSK",
+    "PRODID",
+    "TZID_OFFSETS",
+    "USER_AGENT",
+    "build_event_ics",
+    "calendar_config_from_dict",
+    "calendar_creds_path",
+    "escape_text",
+    "fmt_local",
+    "fold_line",
+    "next_uid",
+    "parse_dt",
+    "parse_ics_events",
+    "unescape_text",
+]
