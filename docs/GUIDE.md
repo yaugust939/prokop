@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.21.0
+python -c "import prokop; print(prokop.__version__)"   # 0.22.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -1187,6 +1187,275 @@ HTTP-ошибка/пустой ответ/превышен лимит (в лог
 OCR для вложений голоса/видео/документов в MAX нет (только `PHOTO`);
 MAX-медиа по-прежнему только `PHOTO`; `auxiliary.vision` не менялся.
 
+### Почта (набор `mail`, opt-in; 0.22.0)
+
+**Как работает.** Почта выключена по умолчанию (`mail.enabled: false`) — без
+секции `mail` поведение 0.21.0 сохраняется байт-в-байт. Набор `mail` даёт
+9 инструментов (`mail_accounts`, `mail_folders`, `mail_list`, `mail_search`,
+`mail_read`, `mail_attachments`, `mail_flag`, `mail_move`, `mail_send`) и
+включается только при `mail.enabled: true` (флаг авторитетен: без него даже
+`toolsets.enabled: [all]`/`["*"]` инструменты не появятся; `disabled`
+сильнее). Почта работает через stdlib `imaplib`/`smtplib`/`email`/`ssl` —
+новых зависимостей нет. Чтение не ставит `\Seen` (`SELECT readonly` +
+`BODY.PEEK[]`/`BODY.PEEK[HEADER…]`), папки декодируются из MUTF-7, поиск
+поддерживает `FROM`/`TO`/`SUBJECT`/`TEXT`, `SINCE`/`BEFORE` (ISO→
+`DD-Mon-YYYY`), `UNSEEN`, `FLAGGED`; отправка — `SMTP_SSL` или `STARTTLS`
+(`smtp_starttls: true`), ответ на письмо (`reply_to_uid`) ставит
+`In-Reply-To`/`References`. Вложения: сохранение — только в каталог внутри
+workspace (безопасные имена, при совпадении `имя_2.ext`, лимиты, лишние — в
+`skipped`); отправка — только файлы внутри workspace (не секретные имена,
+лимиты).
+
+**Конфиг `mail` (полный, с дефолтами).**
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+mail:
+  enabled: false                  # авторитетный флаг; по умолчанию false
+  credentials_path: null          # null | путь к mail.json (относительный — от профиля)
+  allow_write: false              # send/flag/move только при true
+  timeout_s: 20.0                 # 1..120 секунд
+  max_list: 20                    # 1..100 — писем в списке
+  max_chars: 20000                # 500..100000 — символов тела в mail_read
+  max_search_results: 50          # 1..200
+  max_attachments: 10             # 1..50 — вложений за операцию
+  max_attachment_bytes: 10485760  # 1 KiB..50 MiB (10 MiB по умолчанию)
+  max_message_bytes: 5242880      # 64 KiB..50 MiB (5 MiB по умолчанию)
+```
+
+Разбор секции строгий: неизвестный ключ (включая `login`/`password`/
+`token`), не-словарь, неверный тип или значение вне диапазона →
+`ConfigError`. Секретов в секции `mail` нет.
+
+**Креды (`mail.json`).** Формат совместим с
+`~/.config/opencode/secrets/mail.json`:
+
+```json
+{
+  "default": "work",
+  "accounts": {
+    "work": {
+      "login": "user@example.ru",
+      "password": "пароль-или-пароль-приложения",
+      "from_name": "Иван Петров",
+      "password_kind": "app_password",
+      "imap_host": "imap.example.ru",
+      "imap_port": 993,
+      "smtp_host": "smtp.example.ru",
+      "smtp_port": 465,
+      "smtp_starttls": false
+    }
+  }
+}
+```
+
+Обязательны `login` и `password`; опциональны `from_name`, `password_kind`,
+`imap_host`/`imap_port`, `smtp_host`/`smtp_port`, `smtp_starttls`.
+Дефолты: `imap_host=mail.<домен>`, `imap_port=993`, `smtp_host=imap_host`,
+`smtp_port=465`, `smtp_starttls=false`. Путь к файлу кредов:
+`mail.credentials_path` (относительный — от профиля) → env `MAIL_CREDS` →
+`<профиль>/secrets/mail.json`. Файл читается как `utf-8-sig`; на POSIX
+держите права `chmod 600` (каталог `secrets/` — `chmod 700`). Пароли и
+токены не попадают в `Config`, логи, тексты ошибок и `--json`.
+
+**CLI `prokop mail`.**
+
+```bash
+prokop mail accounts --json
+prokop mail folders [--account work] --json
+prokop mail list [--account work] [--folder INBOX] [--limit 20] [--unread] --json
+prokop mail search [--folder INBOX] [--text "счёт"] [--from a@b.ru] [--subject "акт"] \
+    [--since 2026-12-01] [--before 2026-12-17] [--unread] [--flagged] [--limit 50] --json
+prokop mail read 12345 [--folder INBOX] [--max-chars 4000] --json
+prokop mail flag 12345 seen [--folder INBOX] --json          # seen|unseen|flagged|unflagged
+prokop mail send --to a@b.ru --subject "Отчёт" --text "Текст письма" \
+    [--cc ...] [--bcc ...] [--attach reports/out.pdf] [--reply-to-uid 12345] --json
+prokop mail send --to a@b.ru --subject "Отчёт" --text-file note.txt
+```
+
+Коды: `0` — успех; `1` — выключено/аргументы/`ConfigError`/креды/неизвестный
+аккаунт/read-only отказ/не найдено; `2` — сеть/IMAP/SMTP/таймаут/логин.
+`--json` печатает результат целиком; ошибки — в stderr (`ошибка: …`) без
+секретов. `--attach` — только файл внутри workspace; `--text-file` — файл
+внутри workspace с проверкой политики чтения.
+
+**Инструменты (тулсет `mail`).** Включите явно:
+
+```yaml
+toolsets:
+  enabled: [core, mail]
+```
+
+`mail_accounts` (список аккаунтов без сети и пароля), `mail_folders`,
+`mail_list` (новые первыми), `mail_search`, `mail_read` (тело, вложения в
+метаданных, без `\Seen`), `mail_attachments` (сохранить в `dest` внутри
+workspace), `mail_flag`, `mail_move`, `mail_send`. Все схемы без
+`"type": [...]` (GigaChat-совместимость), ошибки — JSON `{"error": "…"}`,
+исключения наружу не выходят; блокирующая работа уходит в
+`asyncio.to_thread`. При `allow_write: false` инструменты записи
+(`mail_flag`, `mail_move`, `mail_send`) возвращают ошибку «почта: запись
+выключена (mail.allow_write: true)». При `mail.enabled: false` инструменты
+не включаются даже при `toolsets.enabled: [all]`.
+
+**Диагностика.** `prokop doctor` показывает чек «почта»: выключено/включено,
+путь и наличие `mail.json`, число аккаунтов и `default` (только имена, без
+секретов), `allow_write`; сеть не используется. «почта выключена
+(mail.enabled: true)» — включите секцию; «не удалось войти в аккаунт» —
+проверьте логин/пароль приложения и хосты; для Яндекс.Почты и подобных
+нужен пароль приложения, а не основной пароль.
+
+**Ограничения 0.22.0.** Без OAuth/XOAUTH2 для ящиков (логин/пароль или
+пароль приложения), без IDLE/push, черновиков и правил; CLI `prokop mail
+move` и `prokop mail attachments` нет (только инструменты `mail_move`,
+`mail_attachments`); TLS-проверка не отключается.
+
+**Предупреждение про MAX-бота.** Если у MAX-платформы стоит
+`allow_all: true` (бот отвечает любому отправителю), включать
+`mail.allow_write: true` без ограничения `allowed`/`allowed_chats` нельзя:
+любой отправитель сможет отправлять письма от вашего имени. Оставляйте
+`allow_write: false` или задайте белый список `allowed: ["<user_id>"]` /
+`allowed_chats: [...]`.
+
+### Яндекс.Календарь (набор `calendar`, opt-in; 0.22.0)
+
+**Как работает.** Календарь выключен по умолчанию (`calendar.enabled:
+false`) и включается только при `calendar.enabled: true`. Набор `calendar`
+даёт 8 инструментов (`cal_calendars`, `cal_events`, `cal_event_get`,
+`cal_today`, `cal_week`, `cal_create`, `cal_update`, `cal_delete`);
+флаг авторитетен, явный `disabled` сильнее, `build_toolbelt(Config())` не
+изменился. Провайдер — Яндекс.Календарь (CalDAV `caldav.yandex.ru`,
+OAuth refresh `oauth.yandex.ru/token`) на `httpx` и stdlib XML — новых
+зависимостей нет. Discover home (`current-user-principal` →
+`calendar-home-set`), список календарей (PROPFIND), события (REPORT
+`calendar-query`), создание (`PUT` с `If-None-Match: *`), правка (`PUT` с
+`If-Match: <etag>`), удаление (`DELETE`); на 401 — один refresh и один
+повтор. ICS строится/разбирается вручную: timed — в UTC, all-day —
+`VALUE=DATE`, карта TZID 11 зон + MSK, `RRULE`, `VALARM`, складки;
+битый ICS не роняет запрос. Неизвестный/просроченный токен обновляется
+через `refresh_token`; 400/401 от OAuth → «нужна повторная авторизация».
+
+**Конфиг `calendar` (полный, с дефолтами).**
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+calendar:
+  enabled: false                            # авторитетный флаг; по умолчанию false
+  provider: yandex                          # yandex | yandex_calendar (→ yandex)
+  credentials_path: null                    # null | путь к yandex_calendar.json
+  allow_write: false                        # create/update/delete только при true
+  base_url: https://caldav.yandex.ru        # http/https, без userinfo
+  token_url: https://oauth.yandex.ru/token  # http/https, без userinfo
+  timeout_s: 20.0                           # 1..120 секунд
+  default_days: 7                           # 1..60 — окно по умолчанию
+  max_events: 100                           # 1..500 — событий за запрос
+  max_description_chars: 4000               # 200..20000 — описание при full
+```
+
+Разбор строгий: неизвестный ключ (включая `token`), не-словарь, неверный
+тип/диапазон, URL не http/https или с userinfo → `ConfigError`.
+
+**Креды (`yandex_calendar.json`).**
+
+```json
+{
+  "refresh_token": "***",
+  "client_id": "***",
+  "client_secret": "***",
+  "access_token": "***",
+  "expires_at": 1797500000,
+  "home": "https://caldav.yandex.ru/calendars/user%40example.ru/",
+  "redirect_uri": "https://oauth.yandex.ru/verification_code"
+}
+```
+
+Обязательны `refresh_token` (непустая строка), `client_id`,
+`client_secret`, `access_token` (может быть пустым), `expires_at` (unix-сек,
+допустим 0); `home`, `redirect_uri` и прочие ключи сохраняются при
+перезаписи. Refresh-токен и `client_secret` берутся из кабинета
+Яндекс.OAuth (приложение с доступом к CalDAV); первичная авторизация —
+вручную вне prokop. Путь: `calendar.credentials_path` (относительный — от
+профиля) → env `YANDEX_CALENDAR_CREDS` → `<профиль>/secrets/
+yandex_calendar.json`. Запись кредов (после refresh или discovery `home`)
+атомарная (`mkstemp` + `os.replace`) под `FileLock` на `<creds>.lock`,
+`chmod 600` best-effort на POSIX. Токены не логируются и не попадают в
+ошибки/`--json`.
+
+**CLI `prokop calendar`.**
+
+```bash
+prokop calendar list --json
+prokop calendar events [--calendar "Рабочий"] [--from 2026-12-15] [--to 2026-12-22] \
+    [--query "встреча"] [--limit 100] [--full] --json
+prokop calendar today --json
+prokop calendar week [--days 7] --json
+prokop calendar create --calendar "Рабочий" --summary "Созвон" \
+    --start "2026-12-17 15:00" [--end "2026-12-17 16:00"] [--description D] \
+    [--location L] [--url U] [--rrule "FREQ=WEEKLY;COUNT=4"] [--remind 15] [--json]
+prokop calendar update 550e8400-e29b-41d4-a716-446655440000@prokop.local \
+    --summary "Созвон (перенос)" --start "2026-12-17 16:00" --json
+prokop calendar delete 550e8400-e29b-41d4-a716-446655440000@prokop.local --confirm --json
+```
+
+Даты — `YYYY-MM-DD`, `YYYY-MM-DD HH:MM` или ISO (naive трактуется как
+MSK). Коды: `0` — успех; `1` — выключено/даты/аргументы/креды/календарь
+или событие не найдены/read-only/нет `confirm`/OAuth требует повторной
+авторизации; `2` — сеть/HTTP/DAV/некорректный XML/412-конфликт.
+
+**Инструменты (тулсет `calendar`).**
+
+```yaml
+toolsets:
+  enabled: [core, calendar]
+```
+
+`cal_calendars`, `cal_events(calendar?, date_from?, date_to?, query?,
+limit?, full?)`, `cal_event_get(uid)`, `cal_today()`, `cal_week(days?)`,
+`cal_create(calendar, summary, start, end?, all_day?, description?,
+location?, url?, rrule?, reminders?)`, `cal_update(uid, …)`,
+`cal_delete(uid, confirm?)`. `cal_create`/`cal_update` требуют
+`calendar.allow_write: true`; `cal_delete` — ещё и `confirm: true`
+(удаление необратимо). Ответы — JSON, ошибки — `{"error": "…"}`, без
+исключений; логи только действие/число/время, без токенов и описаний
+событий. `reminders` — минуты до начала (0..43200, до 5 штук).
+
+**Диагностика.** `prokop doctor` показывает чек «календарь»: выключено/
+включено, путь и наличие `yandex_calendar.json`, наличие `refresh_token`,
+состояние `access_token` по `expires_at`, `allow_write`, `base_url`; сеть
+не используется. «нужна повторная авторизация» — `refresh_token`
+отклонён OAuth, получите новую пару токенов; «событие изменено другим
+клиентом (HTTP 412)» — перечитайте событие и повторите правку.
+
+**Ограничения 0.22.0.** Только `provider: yandex`; без Яндекс.Диска и
+материалов, `cal_from_agenda`/`cal_import_ics`, MKCALENDAR,
+`ATTENDEE`/приглашений, воркера напоминаний и развёртывания RRULE-серий;
+произвольные TZ не поддерживаются (MSK + карта 11 зон при чтении);
+повторяющиеся события показываются мастер-событием. `rich_layout_recognition`
+и пр. — вне 0.22.0.
+
+**Предупреждение про MAX-бота.** При `gateway.platforms.max.allow_all:
+true` не включайте `calendar.allow_write: true` без `allowed`/
+`allowed_chats`: иначе любой отправитель сможет создавать и удалять
+события в вашем календаре. Держите `allow_write: false` или ограничьте
+отправителей.
+
+**Чек-лист LXC-деплоя (почта и календарь).**
+
+1. Скопируйте креды в профиль на LXC: `mail.json` и/или
+   `yandex_calendar.json` → `/root/prokop-home/max-test/secrets/`
+   (`chmod 700` на каталог, `chmod 600` на файлы).
+2. В `/root/prokop-home/max-test/config.yaml` добавьте секции `mail` и/или
+   `calendar` с `enabled: true` и **`allow_write: false`** (запись
+   включайте только после проверки и вместе с белым списком отправителей).
+3. В `toolsets.enabled` добавьте `mail` и/или `calendar`
+   (`enabled: [core, ..., mail, calendar]`).
+4. Перезапустите сервис гейтвея.
+5. Read-only проверки: `prokop doctor` (чеки «почта»/«календарь»),
+   `prokop mail accounts`, `prokop mail folders`, `prokop mail list
+   --limit 5`, `prokop calendar list`, `prokop calendar today` — без
+   отправки писем и без создания/удаления событий.
+6. Убедитесь, что при `gateway.platforms.max.allow_all: true` заданы
+   `allowed`/`allowed_chats` либо `allow_write: false`.
+
 ### Голос (STT/TTS, opt-in)
 
 Голосовой контур выключен по умолчанию (`voice.enabled: false`). Включается
@@ -2045,7 +2314,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 4306 passed, 3 skipped (собрано 4309)
+python -m pytest tests -q        # 4898 passed, 3 skipped (собрано 4901)
 ```
 
 ## 7. Устранение неполадок

@@ -210,6 +210,38 @@
 > (Tesseract/веса DeepSeek-OCR); один движок, без кэша/дедупликации; OCR
 > только для `PHOTO` MAX; `auxiliary.vision` не менялся. **4306 passed,
 > 3 skipped** (собрано 4309; +142 к 0.20.0).
+>
+> **Примечание (2026-12-17, релиз 0.22.0):** **почта и Яндекс.Календарь**
+> сделаны (`prokop-mail-calendar`, opt-in `mail.enabled: false` /
+> `calendar.enabled: false`): секция `mail` (`credentials_path`,
+> `allow_write`, `timeout_s`, `max_list`, `max_chars`, `max_search_results`,
+> `max_attachments`, `max_attachment_bytes`, `max_message_bytes`),
+> `mail.json`-совместимые креды, stdlib IMAP/SMTP (MUTF-7, `SELECT readonly`
+> + `BODY.PEEK[]` — чтение не ставит `\Seen`, поиск ISO→`DD-Mon-YYYY`,
+> `In-Reply-To`/`References`, `SMTP_SSL`/`STARTTLS`), вложения только внутри
+> workspace/из workspace (безопасные имена, `_2`, лимиты, `skipped`),
+> 9 инструментов `mail_*`, CLI `prokop mail
+> accounts|folders|list|search|read|flag|send`, `doctor` чек «почта»;
+> секция `calendar` (`provider: yandex|yandex_calendar`, `credentials_path`,
+> `allow_write`, `base_url`, `token_url`, `timeout_s`, `default_days`,
+> `max_events`, `max_description_chars`), `yandex_calendar.json` + OAuth
+> refresh (атомарная запись под `FileLock`, `chmod 600`, 400/401 → нужна
+> повторная авторизация), CalDAV на `httpx` + stdlib XML, ручной ICS
+> (UTC/all-day, TZID-карта 11 зон + MSK, RRULE, VALARM, складки), 8
+> инструментов `cal_*`, CLI `prokop calendar
+> list|events|today|week|create|update|delete`, `doctor` чек «календарь»;
+> навыки `docs/skills/mail/SKILL.md` и `docs/skills/calendar/SKILL.md`;
+> opt-in авторитетен, порядок `web → ocr → mail → calendar → subagents`,
+> `delegate` последний, `build_toolbelt(Config())` не изменился;
+> `allow_write: false` по умолчанию, удаление события — `confirm=true`,
+> секреты только в JSON/env и не логируются; **MAX:** при `allow_all: true`
+> включать `allow_write: true` нельзя без `allowed`/`allowed_chats`. Вне
+> 0.22.0: почта без OAuth/XOAUTH2, IDLE/push, черновиков, правил, CLI
+> `mail move`/`mail attachments` нет; календарь только `provider: yandex`,
+> без Я.Диска/материалов, `cal_from_agenda`/`cal_import_ics`, MKCALENDAR,
+> `ATTENDEE`/приглашений, воркера напоминаний, развёртывания RRULE-серий,
+> произвольных TZ; повторяющиеся показываются мастером. **4898 passed,
+> 3 skipped** (собрано 4901; +592 к 0.21.0).
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

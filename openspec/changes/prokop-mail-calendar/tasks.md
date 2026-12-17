@@ -26,7 +26,7 @@
   сети, фейковые фабрики). Не трогать `config.py`, `toolsets.py`,
   `cli/**`, `calendar/**`.
 
-- [ ] T03. **Пакет `src/prokop/calendar/` (L).** `__init__.py`,
+- [x] T03. **Пакет `src/prokop/calendar/` (L).** `__init__.py`,
   `config.py` (`CALENDAR_KEYS`, `CalendarConfig`,
   `calendar_config_from_dict`, `calendar_creds_path`), `creds.py`
   (`CredentialsStore`: `load`, `validate`, `token`, `update_home`,
@@ -43,14 +43,14 @@
   `test_calendar_service.py`, `test_calendar_tools.py`. Не трогать
   `config.py`, `toolsets.py`, `cli/**`, `mail/**`.
 
-- [ ] T04. **Навыки (S).** `docs/skills/mail/SKILL.md`,
+- [x] T04. **Навыки (S).** `docs/skills/mail/SKILL.md`,
   `docs/skills/calendar/SKILL.md` (frontmatter как
   `docs/skills/documents/SKILL.md`: `name`, `description`,
   `metadata.prokop.origin: template`; разделы «Когда вызывать», «Как
   вызывать», «Безопасность», примеры JSON);
   `src/tests/test_skill_templates_mail_calendar.py`.
 
-- [ ] T05. **Конфиг и тулсеты (M).** `src/prokop/config.py`:
+- [x] T05. **Конфиг и тулсеты (M).** `src/prokop/config.py`:
   `_parse_mail`, `_parse_calendar` после `_parse_ocr`, поля `Config.mail` и
   `Config.calendar`, проброс `ConfigError` на не-словарь, отсутствие
   секций → `{}`. `src/prokop/tools/toolsets.py`: регистраторы
@@ -60,19 +60,19 @@
   `web → ocr → mail → calendar → subagents`.
   `src/tests/test_toolsets_mail_calendar.py`. Не трогать пакеты/CLI.
 
-- [ ] T06. **`doctor` (M).** `src/prokop/cli/commands.py`: `_mail_check(ctx,
+- [x] T06. **`doctor` (M).** `src/prokop/cli/commands.py`: `_mail_check(ctx,
   config)`, `_calendar_check(ctx, config)` по образцу `_web_check`;
   `add("почта", ...)`, `add("календарь", ...)` после `add("документы",
   ...)`; без сети и значений секретов; `src/tests/test_cli_doctor_mail_calendar.py`.
 
-- [ ] T07. **CLI (M).** `src/prokop/cli/mail_cmd.py`,
+- [x] T07. **CLI (M).** `src/prokop/cli/mail_cmd.py`,
   `src/prokop/cli/calendar_cmd.py`, точечно `src/prokop/cli/main.py`
   (парсер/диспетчер после блока `ocr`), фабрики `build_mail_service`/
   `build_calendar_service`; команды `prokop mail …` и `prokop calendar …`
   (коды 0/1/2, `--json`, stderr без секретов);
   `src/tests/test_cli_mail.py`, `test_cli_calendar.py`.
 
-- [ ] T08. **Версия и доки 0.22.0 (S, позже отдельная волна).**
+- [x] T08. **Версия и доки 0.22.0 (S, позже отдельная волна).**
   `src/prokop/__init__.py` и `src/pyproject.toml` → `0.22.0`; раздел
   `CHANGELOG.md` (`[0.22.0]`, включая предупреждение MAX-бота про
   `allow_all` + `allow_write`); `docs/GUIDE.md`, `README.md`,

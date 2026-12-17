@@ -10,7 +10,7 @@
 терминальные бэкенды, гейтвей). Реализовано по поведенческой спецификации
 (OpenSpec) — интерфейс и контракты зафиксированы в [`openspec/`](openspec).
 
-**Версия:** 0.21.0 — OCR через DeepSeek OCR API (`ocr`, opt-in).
+**Версия:** 0.22.0 — почта (`mail`, opt-in) и Яндекс.Календарь (`calendar`, opt-in).
 
 > **Паспорт проекта, ветки, дорожная карта и правила работы:** [`ПРОЕКТ.md`](ПРОЕКТ.md).
 > Две дорожки параллельно: движок (`docs/ROADMAP.md`, вехи M1–M4) и проверка
@@ -76,7 +76,14 @@
 - `documents` — документы из Markdown (0.16.0, набор `documents`): парсер,
   нумерация и оглавление, шаблоны `report`/`spec`/`guide` (RU/EN), рендер
   HTML/PDF/DOCX (extra `docs`), инструмент `document_create` и CLI
-  `prokop docs`.
+  `prokop docs`;
+- `mail` — почта (0.22.0, **opt-in** `mail.enabled: false`): stdlib IMAP/SMTP,
+  `mail.json`-совместимые креды, 9 инструментов `mail_*`, CLI `prokop mail`,
+  `allow_write: false` по умолчанию, чтение не ставит `\Seen`;
+- `calendar` — Яндекс.Календарь (0.22.0, **opt-in** `calendar.enabled: false`):
+  CalDAV (httpx + stdlib XML), OAuth refresh `yandex_calendar.json`, ручной
+  ICS, 8 инструментов `cal_*`, CLI `prokop calendar`, `allow_write: false` и
+  `confirm=true` на удаление.
 
 ## Установка
 
@@ -150,6 +157,8 @@ prokop graph validate|run|resume|show   # граф шагов: проверка,
 prokop tasks add|list|show|run|resume|pause|cancel|retry|recover   # очередь задач (opt-in)
 prokop docs build --input file.md --out report.pdf --format pdf --title "Отчёт"
 prokop docs templates [--json]       # шаблоны документов: report/spec/guide
+prokop mail accounts|folders|list|search|read|flag|send   # почта (0.22.0, opt-in)
+prokop calendar list|events|today|week|create|update|delete # Яндекс.Календарь (0.22.0, opt-in)
 ```
 
 Локальные команды (`doctor`, `config`, `sessions`, `skills`, `providers`,
@@ -769,6 +778,65 @@ prokop gateway status --json
   (`deepseek`), без кэша/дедупликации; OCR только для `PHOTO` MAX;
   `auxiliary.vision` не менялся. Подробнее — `docs/GUIDE.md`.
 
+### Почта и Яндекс.Календарь (0.22.0, opt-in)
+
+- **Почта (`mail`).** Выключена по умолчанию (`mail.enabled: false`):
+  ```yaml
+  mail:
+    enabled: true
+    credentials_path: null        # или secrets/mail.json; env MAIL_CREDS
+    allow_write: false            # send/flag/move только при true
+    timeout_s: 20.0
+  toolsets:
+    enabled: [core, mail]
+  ```
+  Креды — `mail.json` (`default` + `accounts`: `login`, `password`,
+  опционально `from_name`, `password_kind`, `imap_host`/`imap_port`,
+  `smtp_host`/`smtp_port`, `smtp_starttls`; `<профиль>/secrets/mail.json`,
+  `chmod 600`). 9 инструментов `mail_*` (без `"type": [...]` в схемах,
+  ошибки — JSON), CLI:
+  ```bash
+  prokop mail list --unread --limit 10 --json
+  prokop mail read 12345 --json
+  prokop mail send --to a@b.ru --subject "Отчёт" --text-file note.txt --json
+  ```
+  Чтение не ставит `\Seen`; вложения только внутри workspace; без
+  OAuth/XOAUTH2, IDLE/push, черновиков и правил; CLI `mail move`/
+  `mail attachments` нет (только инструменты). Подробнее — `docs/GUIDE.md`.
+- **Яндекс.Календарь (`calendar`).** Выключен по умолчанию
+  (`calendar.enabled: false`):
+  ```yaml
+  calendar:
+    enabled: true
+    provider: yandex
+    credentials_path: null        # или secrets/yandex_calendar.json; env YANDEX_CALENDAR_CREDS
+    allow_write: false            # create/update/delete только при true
+    default_days: 7
+  toolsets:
+    enabled: [core, calendar]
+  ```
+  Креды — `yandex_calendar.json` (`refresh_token`, `client_id`,
+  `client_secret`, `access_token`, `expires_at`; `home`/`redirect_uri`
+  сохраняются, атомарная запись под `FileLock`, `chmod 600`). 8 инструментов
+  `cal_*`; CLI:
+  ```bash
+  prokop calendar list --json
+  prokop calendar today --json
+  prokop calendar create --calendar "Рабочий" --summary "Созвон" --start "2026-12-17 15:00" --json
+  prokop calendar delete <uid> --confirm --json
+  ```
+  CalDAV на `httpx` + stdlib XML, ручной ICS (UTC/all-day, TZID-карта 11 зон
+  + MSK, RRULE, VALARM), 401 → один refresh+повтор. Удаление — только с
+  `confirm: true`; повторяющиеся показываются мастером; только
+  `provider: yandex`.
+- **Безопасность.** Секреты только в файлах кредов/env (в `Config` их нет),
+  не логируются; `allow_write: false` по умолчанию; пути/вложения только
+  внутри workspace; TLS-проверка не отключается. **MAX-бот:** при
+  `gateway.platforms.max.allow_all: true` не включайте `allow_write: true`
+  без `allowed`/`allowed_chats` — иначе любой отправитель сможет слать
+  письма и создавать события. `doctor` показывает чеки «почта» и
+  «календарь». Подробнее — `docs/GUIDE.md`.
+
 ## Политики безопасности
 
 Правила задаются в профиле, решения принимаются в одной точке, каждое решение
@@ -881,7 +949,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **4306 passed**, 3 skipped (собрано 4309; на Linux/macOS — 2 skipped).
+На момент публикации — **4898 passed**, 3 skipped (собрано 4901; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

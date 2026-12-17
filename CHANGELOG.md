@@ -7,6 +7,122 @@
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-17
+
+### Добавлено
+
+- **Почта (`mail`, opt-in; `prokop-mail-calendar`).** Новый пакет
+  `src/prokop/mail/` и секция `mail` (`enabled: false` по умолчанию —
+  без неё поведение 0.21.0 байт-в-байт): `credentials_path` (`null` или
+  непустая строка без NUL; относительный путь — от профиля),
+  `allow_write: false`, `timeout_s: 20.0` (1..120), `max_list: 20` (1..100),
+  `max_chars: 20000` (500..100000), `max_search_results: 50` (1..200),
+  `max_attachments: 10` (1..50), `max_attachment_bytes: 10485760`
+  (1 KiB..50 MiB), `max_message_bytes: 5242880` (64 KiB..50 MiB); строгий
+  разбор (`MailConfig` frozen, `mail_config_from_dict`): неизвестный ключ
+  (включая `login`/`password`/`token`) → `ConfigError`, секретов в секции
+  нет. `mail.json`-совместимость (`~/.config/opencode/secrets/mail.json`):
+  `default` (str|null) и `accounts` (непустой словарь), у аккаунта
+  обязательны `login`/`password`, опционально `from_name`, `password_kind`,
+  `imap_host`/`imap_port`, `smtp_host`/`smtp_port`, `smtp_starttls`;
+  дефолты `imap_host=mail.<домен>`, `993`, `smtp_host=imap_host`, `465`,
+  `smtp_starttls=false`. Путь кредов: `credentials_path` → env
+  `MAIL_CREDS` → `<профиль>/secrets/mail.json`. Stdlib IMAP (`imaplib`):
+  MUTF-7 имена папок, `SELECT readonly` + `BODY.PEEK[]`/`BODY.PEEK[HEADER…]`
+  — чтение не ставит `\Seen`, поиск `ALL`/`UNSEEN`/`FLAGGED`, `FROM`/`TO`/
+  `SUBJECT`/`TEXT`, `SINCE`/`BEFORE` с ISO→`DD-Mon-YYYY` (месяцы без
+  локали), `UID FETCH` порциями по 25, вложения `list_attachments`;
+  stdlib SMTP (`smtplib`): `SMTP_SSL` или `STARTTLS` (`smtp_starttls:
+  true`), `In-Reply-To`/`References` при ответе на письмо, MIME-вложения с
+  `mimetypes`. Вложения — только внутри workspace/из workspace: безопасные
+  имена (`safe_attachment_name`), при совпадении `имя_2.ext`, лимиты
+  `max_attachments`/`max_attachment_bytes`, лишние/слишком большие — в
+  `skipped` с причиной, перезапись запрещена. Инструменты `mail_*` (9):
+  `mail_accounts`, `mail_folders`, `mail_list`, `mail_search`, `mail_read`,
+  `mail_attachments`, `mail_flag`, `mail_move`, `mail_send` — async через
+  `asyncio.to_thread`, ошибки JSON `{"error": ...}` без исключений, схемы
+  без `"type": [...]` (GigaChat-совместимость). CLI `prokop mail accounts|
+  folders|list|search|read|flag|send` (`--json`, коды 0/1/2), чек `doctor`
+  «почта» (без сети и значений секретов).
+- **Яндекс.Календарь (`calendar`, opt-in; `prokop-mail-calendar`).** Новый
+  пакет `src/prokop/calendar/` и секция `calendar` (`enabled: false`):
+  `provider: yandex|yandex_calendar` (канонизируется в `yandex`),
+  `credentials_path`, `allow_write: false`, `base_url:
+  https://caldav.yandex.ru`, `token_url: https://oauth.yandex.ru/token`,
+  `timeout_s: 20.0` (1..120), `default_days: 7` (1..60), `max_events: 100`
+  (1..500), `max_description_chars: 4000` (200..20000); строгий разбор
+  (`CalendarConfig` frozen, `calendar_config_from_dict`, URL http/https без
+  userinfo). `yandex_calendar.json` (`refresh_token`, `client_id`,
+  `client_secret`, `access_token`, `expires_at`; `home`/`redirect_uri` и
+  прочие ключи сохраняются): OAuth refresh `POST token_url`
+  (`grant_type=refresh_token`), атомарная запись под `FileLock` на
+  `<creds>.lock`, `chmod 600` best-effort, 400/401 → «нужна повторная
+  авторизация», без тела/токенов в ошибках. CalDAV на `httpx` + stdlib XML
+  (`xml.etree.ElementTree`): discover home (`current-user-principal` →
+  `calendar-home-set`), PROPFIND календарей, REPORT `calendar-query`, PUT с
+  `If-None-Match: *`/`If-Match: <etag>`, DELETE; 401 → один refresh и один
+  повтор. Ручной ICS без внешних библиотек: timed в UTC, all-day
+  `VALUE=DATE`, TZID-карта 11 зон + MSK, `RRULE`, `VALARM`, складки не
+  длиннее 75 октетов UTF-8, битый ICS не падает. Инструменты `cal_*` (8):
+  `cal_calendars`, `cal_events`, `cal_event_get`, `cal_today`, `cal_week`,
+  `cal_create`, `cal_update`, `cal_delete` (async, JSON-ошибки, схемы без
+  `"type": [...]`). CLI `prokop calendar list|events|today|week|create|
+  update|delete` (`--json`, коды 0/1/2), чек `doctor` «календарь».
+- **Общее (тулсеты, opt-in, доки).** `mail.enabled`/`calendar.enabled`
+  авторитетны: без флагов даже `toolsets.enabled: [all]`/`["*"]`
+  инструменты не включаются; явный `disabled` сильнее; порядок включения
+  `web → ocr → mail → calendar → subagents`, `delegate` последний;
+  `build_toolbelt(Config())` не изменился. Навыки
+  `docs/skills/mail/SKILL.md` и `docs/skills/calendar/SKILL.md`.
+  `doctor` показывает чеки «почта» и «календарь» без сети.
+
+### Безопасность
+
+- Секреты (пароли, токены) — только в JSON-файлах кредов/env; в `Config`
+  их нет; пароли/токены не попадают в логи, тексты ошибок и `--json`
+  (`mask_text` + `make_scrubber`).
+- `allow_write: false` по умолчанию: `mail_flag`/`mail_move`/`mail_send`,
+  `cal_create`/`cal_update`/`cal_delete` работают только при
+  `allow_write: true`; удаление события (`cal_delete`) — ещё и при
+  `confirm=true` (без него — отказ).
+- Вложения и пути — только внутри workspace; TLS-проверка не отключается
+  (`ssl.create_default_context` для IMAP/SMTP, httpx с проверкой).
+- **Предупреждение про MAX-бота:** при `gateway.platforms.max.allow_all:
+  true` включать `mail.allow_write: true` (или `calendar.allow_write: true`)
+  нельзя без ограничения `allowed`/`allowed_chats` — иначе любой
+  отправитель сможет отправлять письма и создавать события от вашего имени.
+  Включайте `allow_write` только вместе с белым списком или держите
+  `allow_write: false`.
+
+### Тесты
+
+- `test_mail_config.py`, `test_mail_accounts.py`, `test_mail_message.py`,
+  `test_mail_imap.py`, `test_mail_service.py`, `test_mail_tools.py`,
+  `test_calendar_config.py`, `test_calendar_creds.py`,
+  `test_calendar_ics.py`, `test_calendar_caldav.py`,
+  `test_calendar_service.py`, `test_calendar_tools.py`,
+  `test_toolsets_mail_calendar.py`, `test_cli_doctor_mail_calendar.py`,
+  `test_cli_mail.py`, `test_cli_calendar.py`,
+  `test_skill_templates_mail_calendar.py`. Полный прогон — **4898 passed,
+  3 skipped, 0 failed** (собрано 4901; +592 к 0.21.0), без сети. OpenSpec:
+  36/0 valid.
+
+### Ограничения (0.22.0)
+
+- Почта: без OAuth/XOAUTH2 для ящиков (логин/пароль или пароль
+  приложения), без IDLE/push, черновиков и правил; CLI `prokop mail move`
+  и `prokop mail attachments` нет (только инструменты `mail_move`/
+  `mail_attachments`).
+- Календарь: только `provider: yandex`; без Яндекс.Диска/материалов,
+  `cal_from_agenda`/`cal_import_ics`, MKCALENDAR, `ATTENDEE`/приглашений,
+  воркера напоминаний и развёртывания RRULE-серий; произвольные TZ не
+  поддерживаются (MSK + карта 11 зон при чтении); повторяющиеся события
+  показываются мастер-событием; `rich_layout_recognition`-расширения, капчи
+  и пр. — вне 0.22.0.
+- Оба набора выключены по умолчанию (`mail.enabled: false`,
+  `calendar.enabled: false`) и не входят в `DEFAULT_ENABLED`; тесты не
+  ходят в сеть.
+
 ## [0.21.0] - 2026-12-17
 
 ### Добавлено

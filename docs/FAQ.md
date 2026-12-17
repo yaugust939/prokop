@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-4306 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+4898 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 4306 passed, 3 skipped
+cd src && python -m pytest tests -q      # 4898 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -130,6 +130,49 @@ $0.225/1000 страниц. **Файлы уходят в DeepSeek (вне РФ)*
 Ограничения: один движок, без кэша; `rich_layout_recognition` на
 скриншотах может вернуть только image-бокс; OCR только для `PHOTO` MAX;
 `auxiliary.vision` не менялся.
+
+**Как попросить Прокопия проверить почту / отправить письмо?**
+С 0.22.0 есть опция **`mail`** (по умолчанию выключена:
+`mail.enabled: false`). Включите секцию `mail` в профиле
+(`enabled: true`, `allow_write` — только если нужно отправлять/менять
+флаги, по умолчанию `false`), положите `mail.json` (`default` + `accounts`
+с `login`, `password`, опционально `imap_host`/`imap_port`,
+`smtp_host`/`smtp_port`, `smtp_starttls`, `from_name`) в
+`<профиль>/secrets/mail.json` (`chmod 600`) или укажите путь/`MAIL_CREDS`,
+и добавьте `mail` в `toolsets.enabled` (`[core, mail]`). Агенту доступны
+9 инструментов `mail_*` (`mail_accounts`, `mail_folders`, `mail_list`,
+`mail_search`, `mail_read`, `mail_attachments`, `mail_flag`, `mail_move`,
+`mail_send`); вручную — `prokop mail accounts|folders|list|search|read|flag|send`
+(`--json`), `prokop doctor` (чек «почта»). Чтение не ставит `\Seen`,
+вложения — только внутри рабочей области. Ограничения: без OAuth/XOAUTH2
+(логин/пароль или пароль приложения), без IDLE/push, черновиков и правил;
+CLI `mail move`/`mail attachments` нет (только инструменты). Пароли не
+логируются. **MAX-бот:** при `gateway.platforms.max.allow_all: true` не
+включайте `allow_write: true` без `allowed`/`allowed_chats` — иначе любой
+отправитель сможет слать письма.
+
+**Что с Яндекс.Календарём?**
+С 0.22.0 есть опция **`calendar`** (по умолчанию `calendar.enabled: false`):
+работает с Яндекс.Календарём по CalDAV. Включите секцию `calendar`
+(`enabled: true`, `provider: yandex`, `allow_write: false` по умолчанию,
+опционально `credentials_path`), положите `yandex_calendar.json`
+(`refresh_token`, `client_id`, `client_secret`, `access_token`,
+`expires_at`; `home`/`redirect_uri` сохраняются) в
+`<профиль>/secrets/yandex_calendar.json` (`chmod 600`) или укажите env
+`YANDEX_CALENDAR_CREDS`, добавьте `calendar` в `toolsets.enabled`.
+Агенту доступны 8 инструментов `cal_*` (`cal_calendars`, `cal_events`,
+`cal_event_get`, `cal_today`, `cal_week`, `cal_create`, `cal_update`,
+`cal_delete`); вручную — `prokop calendar list|events|today|week|create|update|delete`
+(`--json`), `prokop doctor` (чек «календарь»). Запись — только при
+`allow_write: true`, удаление — ещё и `--confirm`/`confirm: true`.
+Токены обновляются автоматически (OAuth refresh, атомарная запись под
+блокировкой); при отказе refresh_token — «нужна повторная авторизация».
+Ограничения: только `provider: yandex`, без Я.Диска/материалов, импорта
+ICS, MKCALENDAR, приглашений (`ATTENDEE`), воркера напоминаний и
+развёртывания RRULE-серий; произвольные TZ не поддерживаются (MSK + карта
+11 зон при чтении); повторяющиеся события показываются мастером. **MAX:**
+при `allow_all: true` не включайте `allow_write: true` без
+`allowed`/`allowed_chats`.
 
 **Почему бот не помнит прошлые сессии / что делал 3 дня назад?**
 Память 3.0 в 0.19.0 по умолчанию **выключена** (opt-in): включите

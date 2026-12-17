@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 
 from prokop.home import home_dir, resolve, profile_name
 

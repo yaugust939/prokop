@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.21.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.22.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 4306 юнит-тестами (3 skipped, собрано 4309) и проверкой установки в контейнере.
+(`openspec/`), покрыто 4898 юнит-тестами (3 skipped, собрано 4901) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -324,6 +324,41 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   max_chars?)`, не в `DEFAULT_ENABLED`, путь только в workspace + denylist
   секретов + лимит, при `ocr.enabled=false` — JSON error, ошибки — JSON без
   исключений; `build_toolbelt(Config())` не изменился).
+- **Почта (`mail`, 0.22.0, opt-in)** (`prokop-mail-calendar`): секция `mail`
+  (`enabled: false` авторитетен, `credentials_path`, `allow_write: false`,
+  `timeout_s: 20.0`, `max_list: 20`, `max_chars: 20000`,
+  `max_search_results: 50`, `max_attachments: 10`,
+  `max_attachment_bytes: 10485760`, `max_message_bytes: 5242880`; строгий
+  `MailConfig`/`mail_config_from_dict`, секретов в секции нет);
+  `mail.json`-совместимые креды (`default`, `accounts`: `login`, `password`,
+  `from_name`, `password_kind`, `imap_host`/`imap_port`,
+  `smtp_host`/`smtp_port`, `smtp_starttls`), путь `credentials_path` →
+  `MAIL_CREDS` → `<профиль>/secrets/mail.json`; stdlib IMAP/SMTP (MUTF-7
+  папки, `SELECT readonly` + `BODY.PEEK[]` — чтение не ставит `\Seen`,
+  поиск ISO→`DD-Mon-YYYY`, `In-Reply-To`/`References`, `SMTP_SSL`/
+  `STARTTLS`); вложения только внутри workspace/из workspace (безопасные
+  имена, `_2`, лимиты, `skipped`); 9 инструментов `mail_*` (async через
+  `to_thread`, JSON-ошибки, схемы без `"type": [...]`); CLI `prokop mail
+  accounts|folders|list|search|read|flag|send`; `doctor` чек «почта»;
+  навык `docs/skills/mail/SKILL.md`.
+- **Яндекс.Календарь (`calendar`, 0.22.0, opt-in)** (`prokop-mail-calendar`):
+  секция `calendar` (`enabled: false`, `provider: yandex|yandex_calendar` →
+  `yandex`, `credentials_path`, `allow_write: false`, `base_url:
+  https://caldav.yandex.ru`, `token_url: https://oauth.yandex.ru/token`,
+  `timeout_s: 20.0`, `default_days: 7`, `max_events: 100`,
+  `max_description_chars: 4000`; строгий `CalendarConfig`, URL без
+  userinfo); `yandex_calendar.json` + OAuth refresh (атомарная запись под
+  `FileLock`, `chmod 600`, сохранение `redirect_uri`/прочих ключей,
+  400/401 → «нужна повторная авторизация»); CalDAV на `httpx` + stdlib XML
+  (discover home, PROPFIND календарей, REPORT `calendar-query`, PUT
+  `If-None-Match`/`If-Match`, DELETE, 401 → один refresh+повтор); ручной
+  ICS (timed в UTC, all-day `VALUE=DATE`, TZID-карта 11 зон + MSK, RRULE,
+  VALARM, складки, битый ICS не падает); 8 инструментов `cal_*`; CLI
+  `prokop calendar list|events|today|week|create|update|delete`; `doctor`
+  чек «календарь»; навык `docs/skills/calendar/SKILL.md`. Общее: opt-in
+  авторитетен (без флагов не помогают `toolsets.enabled: [all]`/`["*"]`,
+  `disabled` сильнее), порядок `web → ocr → mail → calendar → subagents`,
+  `delegate` последний, `build_toolbelt(Config())` не изменился.
 
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
@@ -362,7 +397,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 4306 юнит-теста passed (3 skipped, собрано 4309; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 4898 юнит-тестов passed (3 skipped, собрано 4901; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -491,6 +526,24 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   OCR-движок (`deepseek`), без кэша/дедупликации файлов; без OCR для
   вложений голоса/видео/документов в MAX (только `PHOTO`); MAX-медиа
   по-прежнему только `PHOTO`; `auxiliary.vision` не менялся.
+- Почта и Яндекс.Календарь (0.22.0, `prokop-mail-calendar`, **opt-in**
+  `mail.enabled: false` / `calendar.enabled: false`): почта — без
+  OAuth/XOAUTH2 для ящиков (логин/пароль или пароль приложения), без
+  IDLE/push, черновиков и правил; CLI `prokop mail move` и `prokop mail
+  attachments` нет (только инструменты `mail_move`/`mail_attachments`).
+  Календарь — только `provider: yandex`, без Яндекс.Диска/материалов,
+  `cal_from_agenda`/`cal_import_ics`, MKCALENDAR, `ATTENDEE`/приглашений,
+  воркера напоминаний и развёртывания RRULE-серий; произвольные TZ не
+  поддерживаются (MSK + карта 11 зон при чтении); повторяющиеся
+  показываются мастером; `rich_layout_recognition`-капчи и пр. — вне
+  0.22.0. Безопасность: секреты только в JSON-файлах/env (в `Config` их
+  нет), пароли/токены не в логах/ошибках/`--json`, `allow_write: false` по
+  умолчанию (запись только при `true`; удаление события — ещё и
+  `confirm=true`), вложения/пути только внутри workspace, TLS-проверка не
+  отключается. **Предупреждение про MAX-бота:** при
+  `gateway.platforms.max.allow_all: true` включать `allow_write: true`
+  нельзя без ограничения `allowed`/`allowed_chats` — иначе любой
+  отправитель сможет отправлять письма и создавать события.
 
 ## 8. Роадмап
 
@@ -690,6 +743,38 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   (Tesseract/DeepSeek-OCR веса) вне 0.21.0; один движок, без кэша; OCR
   только для `PHOTO` MAX; `auxiliary.vision` не менялся. 4306 passed,
   3 skipped (собрано 4309).
+- **0.22** — Почта и Яндекс.Календарь (`prokop-mail-calendar`, **opt-in**
+  `mail.enabled: false` / `calendar.enabled: false`): секция `mail`
+  (`credentials_path`, `allow_write`, `timeout_s`, `max_list`, `max_chars`,
+  `max_search_results`, `max_attachments`, `max_attachment_bytes`,
+  `max_message_bytes`), `mail.json`-совместимые креды, stdlib IMAP/SMTP
+  (MUTF-7, `SELECT readonly` + `BODY.PEEK[]` без `\Seen`, поиск ISO→
+  `DD-Mon-YYYY`, `In-Reply-To`/`References`, `SMTP_SSL`/`STARTTLS`),
+  вложения только внутри workspace/из workspace (безопасные имена, `_2`,
+  лимиты, `skipped`), 9 инструментов `mail_*`, CLI `prokop mail
+  accounts|folders|list|search|read|flag|send`, `doctor` чек «почта»;
+  секция `calendar` (`provider: yandex|yandex_calendar`, `credentials_path`,
+  `allow_write`, `base_url`, `token_url`, `timeout_s`, `default_days`,
+  `max_events`, `max_description_chars`), `yandex_calendar.json` + OAuth
+  refresh (атомарная запись под `FileLock`, `chmod 600`, 400/401 → нужна
+  повторная авторизация), CalDAV на `httpx` + stdlib XML (discover,
+  PROPFIND, REPORT `calendar-query`, PUT `If-None-Match`/`If-Match`,
+  DELETE, 401 → один refresh+повтор), ручной ICS (UTC/all-day, TZID-карта
+  11 зон + MSK, RRULE, VALARM, складки, битый ICS не падает), 8
+  инструментов `cal_*`, CLI `prokop calendar
+  list|events|today|week|create|update|delete`, `doctor` чек «календарь»;
+  навыки `docs/skills/mail/SKILL.md` и `docs/skills/calendar/SKILL.md`;
+  opt-in авторитетен, порядок `web → ocr → mail → calendar → subagents`,
+  `delegate` последний, `build_toolbelt(Config())` не изменился.
+  Ограничения: почта без OAuth/XOAUTH2, IDLE/push, черновиков, правил, CLI
+  `mail move`/`mail attachments` нет; календарь только `provider: yandex`,
+  без Я.Диска/материалов, `cal_from_agenda`/`cal_import_ics`, MKCALENDAR,
+  `ATTENDEE`/приглашений, воркера напоминаний, развёртывания RRULE-серий,
+  произвольных TZ; повторяющиеся показываются мастером;
+  `rich_layout_recognition`-капчи и пр. вне. Предупреждение MAX:
+  `allow_all: true` + `allow_write: true` без `allowed`/`allowed_chats`
+  недопустимы. 4898 passed, 3 skipped, 0 failed (собрано 4901; +592 к
+  0.21.0).
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.
