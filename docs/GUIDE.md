@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.23.0
+python -c "import prokop; print(prokop.__version__)"   # 0.24.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -448,8 +448,8 @@ subagents:
 | `prokop voice transcribe <audio> [--json]` | распознать аудиофайл в текст (нужен `voice.enabled: true` и `voice.stt`) |
 | `prokop voice say <текст> --out <файл> [--json]` | синтезировать текст в файл (нужен `voice.enabled: true` и `voice.tts`) |
 | `prokop cron list` | задания планировщика |
-| `prokop cron add --name N --schedule S [--prompt P \| --script X] [--no-agent]` | создать задание |
-| `prokop cron tick` | исполнить наступившие задания (один тик) |
+| `prokop cron add --name N --schedule S [--prompt P \| --script X] [--no-agent] [--target локально\|opencode[:проект]]` | создать задание (prompt-only — только с `opencode…`; 0.24.0) |
+| `prokop cron tick` | исполнить наступившие задания (один тик; `--json`: `store_error`, `delivery_errors`, `delivery_pending`, `interrupted`, `warnings`) |
 | `prokop mcp list` | настроенные MCP-серверы с признаком включённости |
 | `prokop mcp tools <сервер>` | инструменты сервера (исходное имя → имя в реестре) |
 | `prokop mcp call <сервер> <инструмент> --args '<json>'` | вызвать инструмент сервера |
@@ -1240,6 +1240,36 @@ HTTP-ошибка/пустой ответ/превышен лимит (в лог
 вызов. Встроенный профиль провайдера `gigachat` (`gigachat-proxy`, `giga`;
 `http://127.0.0.1:8787/v1`, ключ из `GIGACHAT_PROXY_KEY`) заменяет ручной
 entry-point плагин; сам `gigachat-proxy` по-прежнему должен быть запущен.
+
+### Надёжность 0.24.0: почта, календарь, cron, CI
+
+- **Почта (`mail move`).** Вместо папочного `EXPUNGE` используется `UID MOVE`
+  (RFC 6851) при поддержке сервера, иначе `UID COPY` → `UID STORE +FLAGS
+  (\Deleted)` → `UID EXPUNGE <uid>` (RFC 4315, UIDPLUS) строго по одному UID;
+  без `MOVE`/`UIDPLUS` — ошибка до `SELECT` без мутаций. Частичные отказы не
+  вызывают папочный expunge; соседние `\Deleted`-письма не затрагиваются.
+- **Календарь (`update`/`find_event`).** Обновление патчит исходный `raw_ics`
+  (или GET по href) и меняет только запрошенные свойства, сохраняя
+  `ATTENDEE`/`EXDATE`/`RECURRENCE-ID` (включая `VALUE=DATE`)/`CATEGORIES`/
+  `X-*`/VALARM/другие VEVENT; неподдерживаемые поля — `CalendarUsageError`.
+  Поиск по UID идёт через CalDAV `REPORT` с фильтром UID и берёт фактический
+  `href`/`etag`/`raw_ics`; origin-check абсолютных href сохранён.
+- **Cron.** Повреждённый/недоступный `jobs.json` не перезаписывается
+  (`JobStoreError`, старый файл остаётся, есть `jobs.json.bak`); `cron tick
+  --json` показывает `store_error`, `delivery_errors`, `delivery_pending`,
+  `interrupted`, `warnings`. Запуск помечается `running` до выполнения,
+  выполнение/доставка идут вне блокировки, результат доставки — в
+  `cron/outbox/<job>/<run_id>.json` с повтором. Prompt-only без скрипта
+  разрешён только с целью `opencode…`; `cron add --target` добавлен; legacy
+  prompt-задания не теряют `next_run` (предупреждение).
+- **Журнал задач и TZ.** `TaskJournal.read()` при `OSError` возвращает `[]`
+  с warning; в зависимостях `tzdata>=2024.1`, неизвестная зона recall даёт
+  warning и UTC.
+- **CI/Docker.** `tests.yml`: `smoke` (базовый пакет) + `test` с
+  `src[dev,docs]`; `tests-full.yml` — `[dev,docs]`; `hygiene` только
+  production-код. Dockerfile: стадия `test` с `[dev,docs]` и pytest, финальная
+  `runtime` — базовый пакет без dev/docs и исходников. Локальный `docker build`
+  не запускался — проверка на CI/стенде.
 
 ### Почта (набор `mail`, opt-in; 0.22.0)
 
@@ -2368,7 +2398,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 4961 passed, 3 skipped (собрано 4964)
+python -m pytest tests -q        # 5019 passed, 3 skipped (собрано 5022)
 ```
 
 ## 7. Устранение неполадок

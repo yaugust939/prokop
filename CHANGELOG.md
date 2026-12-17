@@ -7,6 +7,72 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-18
+
+### Исправлено (по независимому аудиту 0.22.0)
+
+- **Почта: безопасный перенос (`mail/imap.py`, `prokop-audit-0240`).** `move`
+  больше не вызывает папочный `EXPUNGE`: при capability `MOVE` (RFC 6851)
+  выполняется `UID MOVE`; иначе при `UIDPLUS` (RFC 4315) — `UID COPY` →
+  `UID STORE +FLAGS (\Deleted)` → `UID EXPUNGE <uid>` строго для указанного
+  UID; без `MOVE`/`UIDPLUS` — явный отказ до `SELECT` без мутаций.
+  Частичные отказы поднимают `MailRuntimeError` без fallback на небезопасный
+  expunge; классификация «папка не найдена» сужена (`Mailbox is busy`/`Unknown
+  error` больше не маскируются).
+- **Календарь: сохранение полей и фактический href (`calendar/ics.py`,
+  `calendar/caldav.py`).** `update_event` патчит исходный `raw_ics` (или
+  получает его GET по href), сохраняя `ATTENDEE`, `EXDATE`,
+  `RECURRENCE-ID` (date-only и timed, `VALUE=DATE`), `CATEGORIES`, `X-*`,
+  `VTIMEZONE`, VALARM и другие VEVENT; меняются только поля белого списка,
+  неизвестные ключи отклоняются `CalendarUsageError`. `find_event` ищет
+  через CalDAV REPORT `calendar-query` с фильтром `UID` и берёт фактический
+  `href`/`etag`/`raw_ics` из multistatus (origin-check сохранён); BOM
+  игнорируется, «не найден» и ошибка разбора различаются.
+- **Cron: сохранность реестра и состояние запуска (`cron/store.py`,
+  `ticker.py`, `model.py`, `delivery.py`, CLI).** `JobStore.load()` различает
+  отсутствие файла (`[]`) и повреждение/недоступность (`JobStoreError`); при
+  ошибке чтения `tick()` не сохраняет и возвращает `store_error`, исходный
+  `jobs.json` не меняется; `save()` хранит предыдущий валидный реестр в
+  `jobs.json.bak`. Добавлены обратно совместимые поля `run_id`/`run_state`/
+  `run_started_at`/`run_error`, claim до эффекта, выполнение и доставка вне
+  блокировки, outbox `<home>/cron/outbox/<job_id>/<run_id>.json` с
+  идемпотентным повтором и полями `TickResult` `delivery_errors`/
+  `delivery_pending`/`interrupted`/`warnings`. `validate_job` отклоняет
+  prompt-only без скрипта при цели не `opencode…` и неподдерживаемые цели
+  (`локально`/`local`, `opencode…`); legacy prompt-only в тикере не теряют
+  `next_run` (попадают в `deferred_agent`/`warnings`). CLI `cron add
+  --target`, `cron tick` отдаёт новую диагностику.
+- **Журнал задач и часовые пояса (`tasks/journal.py`, `memory/recall.py`,
+  `pyproject.toml`).** `TaskJournal.read()` ловит `OSError`
+  (`NotADirectoryError`/`PermissionError`) и возвращает `[]` с warning без
+  секретов. В базовые зависимости добавлен `tzdata>=2024.1`; неизвестная зона
+  в recall логирует warning с именем зоны и даёт UTC.
+- **CI и Docker (`.github/workflows/tests.yml`, `tests-full.yml`,
+  `Dockerfile`, `requirements.txt`).** В `tests.yml` добавлен job `smoke` на
+  базовом пакете, `test` ставит `src[dev,docs]`; `tests-full.yml` — тоже
+  `[dev,docs]`; `hygiene` сканирует только production-код (`src/prokop`,
+  `src/prokop_access`), фикстуры тестов не дают ложных срабатываний.
+  Dockerfile multi-stage: `test` ставит `[dev,docs]` + pytest и гоняет тесты,
+  финальная `runtime` — только базовый пакет без dev/docs и исходников. В
+  `dev` добавлен `pypdf`, `requirements.txt` синхронизирован.
+
+### Тесты
+
+- **5019 passed, 3 skipped, 0 failed** (собрано 5022;
+  +58 к 0.23.0). OpenSpec: change `prokop-audit-0240` валиден;
+  после архивации 37/0.
+
+### Ограничения (0.24.0)
+
+- Cron остаётся at-least-once: падение между эффектом и фиксацией помечает
+  запуск `interrupted` и не повторяет его молча, но внешний эффект не
+  откатывается.
+- Outbox пока без TTL/prune и лимита попыток/backoff; legacy prompt-only
+  задания остаются в очереди с предупреждением (команда миграции — 0.25).
+- `mail move` на серверах без `MOVE`/`UIDPLUS` всегда отказывает (fail-closed).
+- Живые IMAP/CalDAV не тестировались (mock-тесты); Docker build проверяется на
+  CI/стенде.
+
 ## [0.23.0] - 2026-12-18
 
 ### Добавлено

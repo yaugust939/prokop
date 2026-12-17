@@ -1,6 +1,6 @@
 [project]
 name = "prokop"
-version = "0.23.0"
+version = "0.24.0"
 description = "prokop — ядро универсального агента (реализация по поведенческой спецификации OpenSpec)"
 authors = [
     { name = "Вишняков Андрей Владимирович (Andrey Vishniakov, yaugust939)" },

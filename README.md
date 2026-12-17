@@ -10,7 +10,7 @@
 терминальные бэкенды, гейтвей). Реализовано по поведенческой спецификации
 (OpenSpec) — интерфейс и контракты зафиксированы в [`openspec/`](openspec).
 
-**Версия:** 0.23.0 — MAX документы → OCR, встроенный провайдер GigaChat и хардненинг 0.22.0.
+**Версия:** 0.24.0 — надёжность по независимому аудиту: безопасные mail move и calendar update, устойчивый cron, зелёные CI/Docker.
 
 > **Паспорт проекта, ветки, дорожная карта и правила работы:** [`ПРОЕКТ.md`](ПРОЕКТ.md).
 > Две дорожки параллельно: движок (`docs/ROADMAP.md`, вехи M1–M4) и проверка
@@ -86,11 +86,15 @@
   `prokop docs`;
 - `mail` — почта (0.22.0, **opt-in** `mail.enabled: false`): stdlib IMAP/SMTP,
   `mail.json`-совместимые креды, 9 инструментов `mail_*`, CLI `prokop mail`,
-  `allow_write: false` по умолчанию, чтение не ставит `\Seen`;
+  `allow_write: false` по умолчанию, чтение не ставит `\Seen`; в 0.24.0 —
+  безопасный перенос (`UID MOVE`/`UIDPLUS` + `UID EXPUNGE`, без папочного
+  `EXPUNGE`);
 - `calendar` — Яндекс.Календарь (0.22.0, **opt-in** `calendar.enabled: false`):
   CalDAV (httpx + stdlib XML), OAuth refresh `yandex_calendar.json`, ручной
   ICS, 8 инструментов `cal_*`, CLI `prokop calendar`, `allow_write: false` и
-  `confirm=true` на удаление.
+  `confirm=true` на удаление; в 0.24.0 — обновление патчит исходный ICS
+  (сохраняет `ATTENDEE`/`EXDATE`/`RECURRENCE-ID`/`X-*`), поиск по фактическому
+  href через REPORT UID.
 
 ## Установка
 
@@ -153,7 +157,7 @@ prokop skills list                   # навыки
 prokop providers list                # провайдеры моделей
 prokop providers health              # кулдауны и нерабочие ключи (без сети)
 prokop trace show|export <сессия>    # просмотр и экспорт трассы хода (opt-in)
-prokop cron list|add|tick            # планировщик
+prokop cron list|add [--target T]|tick   # планировщик (цель: локально | opencode[:проект])
 prokop mcp list|tools|call           # внешние MCP-серверы
 prokop checkpoints list|create|restore|prune   # снимки состояния и откат
 prokop security show|check|audit     # политики безопасности и журнал решений
@@ -859,6 +863,25 @@ prokop gateway status --json
   письма и создавать события. `doctor` показывает чеки «почта» и
   «календарь». Подробнее — `docs/GUIDE.md`.
 
+### Надёжность 0.24.0 (по независимому аудиту)
+
+- **Почта.** `mail_move` не удаляет чужие письма: `UID MOVE` (RFC 6851) или
+  `COPY` + `STORE \Deleted` + `UID EXPUNGE <uid>` (RFC 4315), иначе отказ;
+  папочный `EXPUNGE` не используется.
+- **Календарь.** `cal_update` меняет только запрошенные свойства исходного
+  ICS, сохраняя участников, исключения, recurrence-id, вложения и X-поля;
+  поиск события идёт по фактическому `href` через REPORT UID.
+- **Планировщик.** Повреждённый/недоступный `jobs.json` не перезаписывается
+  (ошибка видна в `cron tick --json` → `store_error`, есть `jobs.json.bak`);
+  выполнение и доставка разнесены, результат доставки — в outbox с повтором;
+  native prompt-only без `opencode…` отклоняются, legacy не теряют расписание.
+- **Журнал задач и TZ.** `TaskJournal.read()` переживает `OSError`; в
+  зависимостях `tzdata`, неизвестная зона recall пишет warning и использует
+  UTC.
+- **CI/Docker.** `smoke` без extra, `test`/`tests-full` с `src[dev,docs]`,
+  hygiene только production; Dockerfile — отдельные test/runtime стадии,
+  runtime без dev/docs и исходников.
+
 ## Политики безопасности
 
 Правила задаются в профиле, решения принимаются в одной точке, каждое решение
@@ -971,7 +994,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **4961 passed**, 3 skipped (собрано 4964; на Linux/macOS — 2 skipped).
+На момент публикации — **5019 passed**, 3 skipped (собрано 5022; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

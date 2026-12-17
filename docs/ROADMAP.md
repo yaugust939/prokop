@@ -260,6 +260,19 @@
 > OAuth/IDLE и новых CLI-команд. **4961 passed, 3 skipped** (собрано 4964;
 > +63 к 0.22.0).
 
+> **Примечание (2026-12-18, релиз 0.24.0):** **надёжность по независимому
+> аудиту** сделана (`prokop-audit-0240`): безопасный `mail move`
+> (`UID MOVE`/`UIDPLUS`, без папочного `EXPUNGE`), `calendar update_event`
+> сохраняет поля исходного ICS, `find_event` — REPORT UID с фактическим
+> href; cron: `JobStoreError`/`.bak` без перезаписи при ошибке чтения,
+> claim/outbox/`interrupted`, отказ native prompt-only и неподдерживаемых
+> целей, `cron add --target`; `TaskJournal.read` ловит `OSError`;
+> `tzdata>=2024.1` + warning зоны; CI `smoke` + `[dev,docs]`, hygiene только
+> production; Dockerfile multi-stage test/runtime. Вне 0.24.0: at-least-once
+> cron, outbox без TTL/лимита попыток, legacy prompt-задания, живые
+> IMAP/CalDAV и Docker build. **5019 passed, 3 skipped** (собрано
+> 5022; +58 к 0.23.0).
+
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
 

@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.23.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.24.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 4961 юнит-тестами (3 skipped, собрано 4964) и проверкой установки в контейнере.
+(`openspec/`), покрыто 5019 юнит-тестами (3 skipped, собрано 5022) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -378,6 +378,23 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `disabled` сильнее), порядок `web → ocr → mail → calendar → subagents`,
   `delegate` последний, `build_toolbelt(Config())` не изменился.
 
+  В 0.24.0 (**надёжность по аудиту**, `prokop-audit-0240`): `mail move` —
+  `UID MOVE` или `UIDPLUS` (`COPY`+`STORE \Deleted`+`UID EXPUNGE <uid>`),
+  иначе отказ без мутаций, папочный `EXPUNGE` не используется; `calendar
+  update_event` патчит исходный `raw_ics`/GET, сохраняя неизвестные поля
+  (`ATTENDEE`/`EXDATE`/`RECURRENCE-ID`/`CATEGORIES`/`X-*`/VALARM/другие
+  VEVENT), неизвестные ключи отклоняются, `find_event` — REPORT UID с
+  фактическим href/etag/raw_ics; `cron`: `JobStoreError` без перезаписи
+  реестра, `.bak`, `run_id`/`run_state`, claim до эффекта, выполнение и
+  доставка вне блокировки, outbox с повтором, `store_error`/
+  `delivery_errors`/`delivery_pending`/`interrupted`/`warnings`, отказ
+  prompt-only без `opencode…` и неподдерживаемых целей, `cron add --target`;
+  `TaskJournal.read` ловит `OSError`; `tzdata>=2024.1` и warning неизвестной
+  зоны; CI `smoke` + `src[dev,docs]`, hygiene только production, Dockerfile
+  multi-stage test/runtime. Ограничения: cron at-least-once, outbox без
+  TTL/лимита попыток, legacy prompt-задания с предупреждением; живые
+  IMAP/CalDAV и Docker build не тестировались локально.
+
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
 |---|---|
@@ -415,7 +432,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 4961 юнит-тестов passed (3 skipped, собрано 4964; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 5019 юнит-тестов passed (3 skipped, собрано 5022; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -564,6 +581,19 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `gateway.platforms.max.allow_all: true` включать `allow_write: true`
   нельзя без ограничения `allowed`/`allowed_chats` — иначе любой
   отправитель сможет отправлять письма и создавать события.
+
+- Надёжность по независимому аудиту (0.24.0, `prokop-audit-0240`,
+  **исправления**): безопасный `mail move` (`MOVE`/`UIDPLUS` + `UID EXPUNGE`,
+  без папочного `EXPUNGE`), сохранение полей ICS и фактический href/REPORT UID
+  в календаре, fail-closed `JobStore` и состояние запуска/outbox в cron,
+  отказ native prompt-only и неподдерживаемых целей доставки,
+  `TaskJournal.read` при `OSError`, `tzdata` и диагностика зоны, CI
+  `smoke`/`[dev,docs]`/hygiene production, Docker multi-stage test/runtime.
+  Ограничения: at-least-once cron с видимым `interrupted`; outbox без
+  TTL/лимита попыток; legacy prompt-задания остаются с предупреждением;
+  живые IMAP/CalDAV и Docker build не тестировались локально. 5019
+  passed, 3 skipped, 0 failed (собрано 5022; +58 к
+  0.23.0).
 
 ## 8. Роадмап
 
@@ -809,6 +839,15 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   DeepSeek OCR API; голос MAX — `unsupported`; `gigachat` требует прокси;
   почта/календарь без OAuth/IDLE и новых CLI-команд. 4961 passed, 3 skipped,
   0 failed (собрано 4964; +63 к 0.22.0).
+- **0.24** — Надёжность по независимому аудиту (`prokop-audit-0240`):
+  безопасный `mail move`, сохранение полей `calendar update`/REPORT UID,
+  fail-closed cron store + claim/outbox/`interrupted` + валидация заданий,
+  `TaskJournal.read` при `OSError`, `tzdata` + warning зоны, CI
+  `smoke`/`[dev,docs]`/hygiene production, Dockerfile multi-stage test/runtime.
+  Ограничения: at-least-once cron; outbox без TTL/лимита попыток; legacy
+  prompt-задания с предупреждением; живые IMAP/CalDAV и Docker build — на
+  стенде/CI. 5019 passed, 3 skipped, 0 failed (собрано
+  5022; +58 к 0.23.0).
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-4961 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+5019 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 4961 passed, 3 skipped
+cd src && python -m pytest tests -q      # 5019 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -193,6 +193,22 @@ LLM), а recall понимает «сегодня/вчера/3 дня назад
 summary <id>`, `prokop memory sources list`, `prokop doctor` (чек «память
 3.0»). Выключено — поведение 0.18.1 байт-в-байт. Без LLM-саммаризации,
 embeddings и web-UI; `graph`-ходы через `GraphRunner` журнал не пишут.
+
+**Что исправлено в 0.24.0 по независимому аудиту?**
+Шесть групп: (1) `mail move` больше не удаляет чужие письма — `UID MOVE`
+или `UIDPLUS` + `UID EXPUNGE <uid>`, иначе отказ без мутаций; (2) `calendar
+update` патчит исходный ICS и сохраняет `ATTENDEE`/`EXDATE`/`RECURRENCE-ID`/
+`X-*`/VALARM, поиск идёт через REPORT UID по фактическому href; (3) cron не
+перезаписывает повреждённый/недоступный `jobs.json` (есть `jobs.json.bak` и
+`store_error`), хранит состояние запуска и outbox доставки, отклоняет
+prompt-only без `opencode…` и неподдерживаемые цели; (4) журнал задач читает
+`OSError` без падения; (5) в зависимостях `tzdata`, неизвестная зона recall
+логирует warning; (6) CI ставит `src[dev,docs]`, hygiene не ловит тесты,
+Dockerfile разделён на test/runtime. Ограничения: cron остаётся at-least-once
+(при падении виден `interrupted`), outbox без TTL/лимита попыток, legacy
+prompt-задания остаются в очереди с предупреждением. Проверка: `prokop cron
+tick --json`, `prokop doctor`, `python -m pytest tests -q` (5019
+passed, 3 skipped).
 
 ## Модели и провайдеры
 
