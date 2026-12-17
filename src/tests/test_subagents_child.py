@@ -117,6 +117,16 @@ def test_build_child_turn_is_isolated_and_fresh():
     assert other.transport is not turn.transport
 
 
+def test_build_child_turn_passes_reasoning_effort():
+    spec = ChildSpec(goal="g", config=make_config())
+    with_effort = build_child_turn(
+        spec, profile=PROFILE, reasoning_effort="high"
+    )
+    assert with_effort.reasoning_effort == "high"
+    default = build_child_turn(spec, profile=PROFILE)
+    assert default.reasoning_effort is None
+
+
 def test_child_system_prompt_from_goal_and_context():
     spec = ChildSpec(
         goal="найди ошибку", context="модуль X", role="leaf", config=make_config()

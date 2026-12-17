@@ -6,7 +6,7 @@
 
 ### Requirement: reasoning_effort из конфигурации модели в CLI-ход
 
-`Config.from_dict` SHALL строго валидировать `model.reasoning_effort` и `auxiliary.<slot>.reasoning_effort`: допустимые уровни `low`, `medium`, `high` (trim/lower), `null`/пустая строка → `None`, прочее → `ConfigError` с путём `model.reasoning_effort:` или `auxiliary.<slot>.reasoning_effort:`. `Config.from_dict` SHALL также валидировать `router.models.<name>.reasoning_effort` (путь `router.models.<name>.reasoning_effort:`). `run_turn_once` SHALL передавать `config.model.reasoning_effort` в `turn_kwargs` только если значение не `None`, сохраняя обратную совместимость с фабриками хода без этого аргумента.
+`Config.from_dict` SHALL строго валидировать `model.reasoning_effort` и `auxiliary.<slot>.reasoning_effort`: допустимые уровни `low`, `medium`, `high` (trim/lower), `null`/пустая строка → `None`, прочее → `ConfigError` с путём `model.reasoning_effort:` или `auxiliary.<slot>.reasoning_effort:`. Строгий разбор секции `router` (`router_config_from_dict`) SHALL валидировать `router.models.<name>.reasoning_effort` тем же правилом (путь `router.models.<name>.reasoning_effort:`); `Config.from_dict` хранит секцию `router` как сырой словарь и лениво разбирает её при построении роутера. `run_turn_once` SHALL передавать `config.model.reasoning_effort` в `turn_kwargs` только если значение не `None`, сохраняя обратную совместимость с фабриками хода без этого аргумента.
 
 #### Scenario: Валидный и невалидный уровень
 - **WHEN** в профиле задано `model.reasoning_effort: " High "`, а затем `"ultra"`

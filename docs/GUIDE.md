@@ -2450,7 +2450,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 5051 passed, 3 skipped (собрано 5054)
+python -m pytest tests -q        # 5053 passed, 3 skipped (собрано 5056)
 ```
 
 ## 7. Устранение неполадок

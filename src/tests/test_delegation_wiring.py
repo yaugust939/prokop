@@ -151,6 +151,47 @@ def test_handler_uses_engine_from_context():
 # --- 3. runtime: квитанция, ребёнок, usage ---------------------------------
 
 
+def test_runtime_passes_model_reasoning_effort_to_child():
+    seen: list[TransportConfig] = []
+
+    class CapturingTransport(ScriptedTransport):
+        async def call(self, config: TransportConfig) -> ModelResponse:
+            seen.append(config)
+            return await super().call(config)
+
+    async def scenario():
+        config = Config.from_dict(
+            {
+                "model": {
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "reasoning_effort": "high",
+                },
+                "subagents": {
+                    "enabled": True,
+                    "max_depth": 2,
+                    "child_iteration_budget": 3,
+                },
+            }
+        )
+        runtime = SessionRuntime(
+            config,
+            profile=PROFILE,
+            api_key="k",
+            parent_model="fake-1",
+            transport_factory=lambda profile, api_key=None: CapturingTransport(profile),
+        )
+        token = bind_engine(runtime.engine)
+        try:
+            await make_delegation_tool().handler(action="spawn", goal="g")
+            await runtime.wait_completion(timeout=5)
+        finally:
+            reset_engine(token)
+
+    asyncio.run(scenario())
+    assert seen and seen[0].reasoning_effort == "high"
+
+
 def test_runtime_spawns_child_and_records_usage():
     async def scenario():
         config = enabled_config()

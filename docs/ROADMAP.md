@@ -284,8 +284,8 @@
 > флага поле не получают); reasoning не в journal/API, trace full маскирует,
 > metadata вырезает, redacted усекает. Вне 0.25.0: уровни только
 > low|medium|high, провайдерские форматы Anthropic thinking, UI/стриминг
-> reasoning, live-оценка качества/стоимости. **5051 passed,
-> 3 skipped** (собрано 5054; +32 к 0.24.0).
+> reasoning, live-оценка качества/стоимости. **5053 passed,
+> 3 skipped** (собрано 5056; +34 к 0.24.0).
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

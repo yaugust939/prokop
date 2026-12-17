@@ -42,8 +42,8 @@
 
 ### Тесты
 
-- **5051 passed, 3 skipped, 0 failed** (собрано
-  5054; +32 к 0.24.0). OpenSpec: change
+- **5053 passed, 3 skipped, 0 failed** (собрано
+  5056; +34 к 0.24.0). OpenSpec: change
   `prokop-reasoning-0250` валиден; после архивации 37/0.
 
 ### Ограничения (0.25.0)
