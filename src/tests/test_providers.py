@@ -106,6 +106,17 @@ def test_profile_reasoning_validation_and_list_normalization():
         ProviderProfile(name="p", reasoning_effort_values=("low", ""))  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         ProviderProfile(name="p", reasoning_effort_values="low")  # type: ignore[arg-type]
+    trimmed = ProviderProfile(
+        name="p",
+        supports_reasoning=True,
+        reasoning_effort_field=" thinking_effort ",
+        reasoning_effort_values=[" HIGH ", "Low"],
+    )
+    assert trimmed.reasoning_effort_field == "thinking_effort"
+    assert trimmed.reasoning_effort_values == ("high", "low")
+    for reserved in ("model", "messages", "tools", "max_tokens", "temperature"):
+        with pytest.raises(ValueError):
+            ProviderProfile(name="p", reasoning_effort_field=reserved)
 
 
 def test_builtin_reasoning_support_flags():

@@ -6,7 +6,7 @@
 ## Метод
 
 - **prokop**: исходники `src/prokop` (~7.7 тыс. строк) и пакета доступа
-  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 5019 passed (3 skipped),
+  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 5051 passed (3 skipped),
   поведенческие спеки в `openspec/specs`.
 - **Аналог**: публичная документация и агентский гайд зрелого
   аналогичного ядра (разделы возможностей и платформы обмена сообщениями).
@@ -25,7 +25,7 @@
 | Навыки (процедурная память) | `skills/*` | структура, доступ, самоулучшение, куратор жизненного цикла |
 | Память | `memory/*` | контракт провайдеров, менеджер, впрыск контекста; **0.19.0, opt-in** — память 3.0: журнал сообщений (`TurnJournal`), саммари сессий без LLM, recall прошлых сессий, память источников (`sources.db`), scope/приватность и редакция |
 | Сессии и поиск | `store/*` | SQLite + FTS5, переносимость |
-| Провайдеры моделей | `providers/*`, `transport/*` | профили, реестр, смена модели без правки кода; **0.23.0** — встроенный профиль `gigachat` (алиасы `gigachat-proxy`/`giga`, OpenAI-совместимый `http://127.0.0.1:8787/v1`, `GIGACHAT_PROXY_KEY`, `supports_vision`, `supports_health_check`); **устойчивость (0.14.0, opt-in)**: `ProviderError` (`rate_limit`/`auth`/`transient`/`network`/`invalid`/`context`), единый владелец ретраев `ResilientTransport` (jitter, `Retry-After`, `max_wait_s`), пул ключей, фолбэк-цепочка, `state/health.json`; при `router.enabled` без явных флагов переключением владеет `RoutedTransport` |
+| Провайдеры моделей | `providers/*`, `transport/*` | профили, реестр, смена модели без правки кода; **0.23.0** — встроенный профиль `gigachat` (алиасы `gigachat-proxy`/`giga`, OpenAI-совместимый `http://127.0.0.1:8787/v1`, `GIGACHAT_PROXY_KEY`, `supports_vision`, `supports_health_check`); **0.25.0** — сквозной `reasoning_effort` (`low|medium|high`, валидация `model`/`auxiliary`/`router.models`, приоритет маршрута, `ProviderProfile.supports_reasoning`/поле/значения, fail-safe warning для неподдерживающих, `auxiliary.vision.reasoning_effort`); **устойчивость (0.14.0, opt-in)**: `ProviderError` (`rate_limit`/`auth`/`transient`/`network`/`invalid`/`context`), единый владелец ретраев `ResilientTransport` (jitter, `Retry-After`, `max_wait_s`), пул ключей, фолбэк-цепочка, `state/health.json`; при `router.enabled` без явных флагов переключением владеет `RoutedTransport` |
 | Сжатие контекста | `loop/compressor.py` | есть; у аналога — с кэшированием промпта |
 | Планировщик | `cron/*` | разбор расписаний, тикер, «без агента», доставка, переживание перезапуска; **0.24.0** — `JobStoreError` без перезаписи реестра, `.bak`, `run_id`/`run_state`, claim до эффекта, выполнение/доставка вне блокировки, outbox с повтором, `interrupted`, валидация prompt-only/целей (`локально`/`opencode…`), `cron add --target`; границы: at-least-once, outbox без TTL/лимита попыток, legacy prompt-задания с предупреждением |
 | Делегирование | `subagents/*` | W10 (0.4.0): инструмент `delegate` (набор `subagents`, по умолчанию выключен), изоляция, роли лист/оркестратор, глубина 1..5, бюджеты ребёнка/дерева в исполнении, сессионная доставка сводки, read-only `inherit` |

@@ -7,6 +7,58 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-18
+
+### Добавлено / исправлено (модуль размышления, `prokop-reasoning-0250`)
+
+- **Сквозная передача `reasoning_effort`.** `model.reasoning_effort` теперь
+  доходит до вызова: `run_turn_once` передаёт его в `AgentTurn`, `AgentTurn`
+  — в `TransportConfig`, транспорт — в тело запроса; суб-агенты получили
+  опциональный pass-through. При включённом роутере
+  `router.models.<name>.reasoning_effort` перекрывает глобальное значение,
+  при `null` сохраняется глобальное. `auxiliary.vision.reasoning_effort`
+  передаётся в `OpenAIVisionDescriber` и добавляется в payload только при
+  непустом значении. При `reasoning_effort=None` payload байт-в-байт прежний.
+- **Валидация уровней.** `REASONING_EFFORTS = ("low", "medium", "high")`,
+  публичный `normalize_reasoning_effort` (trim/lower, None/пусто → None,
+  иное → `ConfigError`); строгая проверка `model.reasoning_effort`,
+  `auxiliary.<slot>.reasoning_effort` и `router.models.<name>.reasoning_effort`
+  с путями ошибок.
+- **Провайдерский контракт reasoning.** `ProviderProfile`:
+  `supports_reasoning=False`, `reasoning_effort_field="reasoning_effort"`,
+  `reasoning_effort_values=("low","medium","high")` (валидация, trim поля,
+  lower-нормализация значений, запрет reserved-полей
+  `model/messages/tools/max_tokens/temperature`). Встроенные
+  `openai-compatible`/`openrouter`/`deepseek`/`gigachat` —
+  `supports_reasoning=True`; `anthropic-messages`/`ollama` — False.
+  `ModelTransport.prepare_request` пишет поле под именем профиля только при
+  поддержке и допустимом уровне, иначе warning без секретов/тела и поле не
+  отправляется.
+- **Наблюдаемость и редакция reasoning.** Зафиксировано тестами: reasoning
+  хранится в истории/`runs`/SQLite, но не пишется в `store/journal` и не
+  сериализуется в API-сообщения; trace `capture=full` маскирует секреты в
+  `response.reasoning`, `metadata` вырезает `response`/`reasoning`,
+  `redacted` усекает длинный reasoning (`truncated/len/bytes/sha256/preview`).
+
+### Тесты
+
+- **5051 passed, 3 skipped, 0 failed** (собрано
+  5054; +32 к 0.24.0). OpenSpec: change
+  `prokop-reasoning-0250` валиден; после архивации 37/0.
+
+### Ограничения (0.25.0)
+
+- Уровни только `low|medium|high` (прежние нестандартные значения
+  `router.models.*.reasoning_effort`, например `minimal`, теперь дают
+  `ConfigError`).
+- Провайдеры без `supports_reasoning=True` (включая `anthropic-messages`,
+  `ollama` и пользовательские плагины без флага) поле не получают — warning
+  на каждый такой вызов; провайдерские форматы вроде Anthropic `thinking` не
+  реализованы.
+- Прямые конструкторы `ModelConfig(reasoning_effort=...)`/`AgentTurn(...)`
+  нормализацию парсера конфигурации не выполняют; UI/стриминг reasoning и
+  оценка качества/стоимости на живых моделях — вне релиза.
+
 ## [0.24.0] - 2026-12-18
 
 ### Исправлено (по независимому аудиту 0.22.0)

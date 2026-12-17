@@ -273,6 +273,20 @@
 > IMAP/CalDAV и Docker build. **5019 passed, 3 skipped** (собрано
 > 5022; +58 к 0.23.0).
 
+> **Примечание (2026-12-18, релиз 0.25.0):** **модуль размышления —
+> сквозной `reasoning_effort`** (`prokop-reasoning-0250`): уровни
+> `low|medium|high` и `ConfigError` на прочее в `model`/`auxiliary`/
+> `router.models`; `run_turn_once` → `AgentTurn` → `TransportConfig` → тело
+> запроса; приоритет `router.models` над глобальным значением; суб-агенты
+> pass-through; `auxiliary.vision.reasoning_effort` → payload зрения;
+> контракт `ProviderProfile` (`supports_reasoning`/поле/значения) и fail-safe
+> warning для неподдерживающих провайдеров (Anthropic/ollama/плагины без
+> флага поле не получают); reasoning не в journal/API, trace full маскирует,
+> metadata вырезает, redacted усекает. Вне 0.25.0: уровни только
+> low|medium|high, провайдерские форматы Anthropic thinking, UI/стриминг
+> reasoning, live-оценка качества/стоимости. **5051 passed,
+> 3 skipped** (собрано 5054; +32 к 0.24.0).
+
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
 

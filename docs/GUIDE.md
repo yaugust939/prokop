@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.24.0
+python -c "import prokop; print(prokop.__version__)"   # 0.25.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -1241,6 +1241,58 @@ HTTP-ошибка/пустой ответ/превышен лимит (в лог
 `http://127.0.0.1:8787/v1`, ключ из `GIGACHAT_PROXY_KEY`) заменяет ручной
 entry-point плагин; сам `gigachat-proxy` по-прежнему должен быть запущен.
 
+### Reasoning / размышления (0.25.0)
+
+**Конфигурация.** Уровни — `low`, `medium`, `high` (`REASONING_EFFORTS`);
+`null`/пустая строка означают «не отправлять». Строгий разбор даёт
+`ConfigError` на прочее значение:
+
+```yaml
+model:
+  provider: deepseek
+  model: deepseek-chat
+  reasoning_effort: high          # low | medium | high | null
+auxiliary:
+  vision:
+    provider: gigachat
+    model: GigaChat-2-Max
+    reasoning_effort: medium      # опционально; уходит в payload vision-запроса
+router:
+  enabled: true
+  models:
+    reasoner:
+      provider: deepseek
+      reasoning_effort: high      # перекрывает model.reasoning_effort на этом маршруте
+```
+
+**Как это работает.** `run_turn_once` передаёт `model.reasoning_effort` в
+`AgentTurn`, тот — в `TransportConfig`, транспорт — в тело запроса. При
+включённом роутере `router.models.<name>.reasoning_effort` имеет приоритет; при
+`null` в спеке остаётся глобальное значение. Суб-агенты получают
+`reasoning_effort` pass-through. `auxiliary.vision.reasoning_effort`
+добавляется в JSON-тело `/chat/completions` описателя только если задан;
+при `None` payload прежний.
+
+**Провайдеры.** `ProviderProfile` объявляет `supports_reasoning` (по
+умолчанию `false`), `reasoning_effort_field` (`reasoning_effort`) и
+`reasoning_effort_values`. Встроенные `openai-compatible`, `openrouter`,
+`deepseek`, `gigachat` поддерживают поле; `anthropic-messages` (другой
+формат) и `ollama` — нет. Если профиль не поддерживает параметр или уровень
+вне его списка, поле не отправляется, в лог пишется warning (без секретов и
+тела запроса). Пользовательский плагин может включить
+`supports_reasoning=True` и свой `reasoning_effort_field`.
+
+**Хранение и приватность.** Reasoning из ответа хранится в истории/`runs`/
+SQLite, не сериализуется в API-сообщения и не пишется в
+`store/journal`. В трассе `capture: full` значения `response.reasoning`
+маскируются от известных секретов; `metadata` вырезает `response` и
+`reasoning`; `redacted` усекает длинный текст с `truncated/len/bytes/sha256/
+preview`. **Ограничения 0.25.0:** только уровни `low|medium|high` (иные
+строки в `router.models` теперь дают `ConfigError`), форматы Anthropic
+`thinking`/иные не реализованы, прямые конструкторы `ModelConfig(...)`
+обходят нормализацию парсера, UI/стриминг reasoning и оценка качества/
+стоимости на живых моделях вне релиза.
+
 ### Надёжность 0.24.0: почта, календарь, cron, CI
 
 - **Почта (`mail move`).** Вместо папочного `EXPUNGE` используется `UID MOVE`
@@ -2398,7 +2450,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 5019 passed, 3 skipped (собрано 5022)
+python -m pytest tests -q        # 5051 passed, 3 skipped (собрано 5054)
 ```
 
 ## 7. Устранение неполадок

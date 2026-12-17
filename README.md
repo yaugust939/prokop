@@ -10,7 +10,7 @@
 терминальные бэкенды, гейтвей). Реализовано по поведенческой спецификации
 (OpenSpec) — интерфейс и контракты зафиксированы в [`openspec/`](openspec).
 
-**Версия:** 0.24.0 — надёжность по независимому аудиту: безопасные mail move и calendar update, устойчивый cron, зелёные CI/Docker.
+**Версия:** 0.25.0 — сквозной `reasoning_effort`: конфиг → ход → транспорт/провайдер, aux.vision, валидация уровней и контракт редакции reasoning.
 
 > **Паспорт проекта, ветки, дорожная карта и правила работы:** [`ПРОЕКТ.md`](ПРОЕКТ.md).
 > Две дорожки параллельно: движок (`docs/ROADMAP.md`, вехи M1–M4) и проверка
@@ -38,6 +38,9 @@
   в 0.23.0 — встроенный профиль `gigachat` (алиасы `gigachat-proxy`/`giga`,
   `base_url: http://127.0.0.1:8787/v1`, ключ `GIGACHAT_PROXY_KEY`,
   `supports_vision: true`) — ручной entry-point плагин не нужен;
+  в 0.25.0 — контракт reasoning (`supports_reasoning`,
+  `reasoning_effort_field`, `reasoning_effort_values`) и сквозная передача
+  `model.reasoning_effort`/`auxiliary.vision.reasoning_effort`;
 - `transport` — транспорт вызовов модели (режим `chat_completions`);
 - `graph` — граф шагов: Python-DSL плана (`step`, `fan_out`, `when`, `wait`,
   `loop`), валидатор с фиксированными кодами, раннер с топологическим порядком
@@ -882,6 +885,24 @@ prokop gateway status --json
   hygiene только production; Dockerfile — отдельные test/runtime стадии,
   runtime без dev/docs и исходников.
 
+### Reasoning / размышления (0.25.0)
+
+- **Уровни.** `low`, `medium`, `high` (`REASONING_EFFORTS`); `null`/пусто —
+  не отправлять. Строгая валидация в `model.reasoning_effort`,
+  `auxiliary.<slot>.reasoning_effort` и `router.models.<name>.reasoning_effort`
+  (`ConfigError` на иное значение).
+- **Приоритет.** При включённом роутере `router.models.<name>.reasoning_effort`
+  перекрывает `model.reasoning_effort`; при `null` остаётся глобальное
+  значение. `auxiliary.vision.reasoning_effort` уходит в vision-payload.
+- **Провайдеры.** `openai-compatible`, `openrouter`, `deepseek`, `gigachat`
+  поддерживают OpenAI-совместимое поле; `anthropic-messages`, `ollama` и
+  плагины без `supports_reasoning: true` поле не получают (warning в лог,
+  запрос без поля). Кастомный профиль может задать `reasoning_effort_field` и
+  `reasoning_effort_values`.
+- **Наблюдаемость.** Reasoning хранится в истории/`runs`, не попадает в
+  `store/journal` и API-сообщения; trace `full` маскирует секреты,
+  `metadata` вырезает reasoning, `redacted` усекает с sha256/preview.
+
 ## Политики безопасности
 
 Правила задаются в профиле, решения принимаются в одной точке, каждое решение
@@ -994,7 +1015,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **5019 passed**, 3 skipped (собрано 5022; на Linux/macOS — 2 skipped).
+На момент публикации — **5051 passed**, 3 skipped (собрано 5054; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 

@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-5019 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+5051 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 5019 passed, 3 skipped
+cd src && python -m pytest tests -q      # 5051 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -209,6 +209,22 @@ Dockerfile разделён на test/runtime. Ограничения: cron ос
 prompt-задания остаются в очереди с предупреждением. Проверка: `prokop cron
 tick --json`, `prokop doctor`, `python -m pytest tests -q` (5019
 passed, 3 skipped).
+
+**Как включить режим размышления (reasoning_effort)?**
+С 0.25.0 задайте `model.reasoning_effort: low|medium|high` в профиле (или
+`router.models.<name>.reasoning_effort` — он перекрывает глобальное значение
+на маршруте; при `null` остаётся глобальное). Для вспомогательной модели
+зрения есть `auxiliary.vision.reasoning_effort`. Допустимы только `low`,
+`medium`, `high` (иное значение — `ConfigError`); `null`/пусто — поле не
+отправляется. Поддерживают OpenAI-совместимое поле `openai-compatible`,
+`openrouter`, `deepseek`, `gigachat`; `anthropic-messages`, `ollama` и
+плагины без `supports_reasoning: true` поле не получают (warning в лог).
+Reasoning из ответа не уходит в журнал/API; в трассе `full` маскируются
+секреты, `metadata` вырезает reasoning, `redacted` усекает текст. Проверка:
+`prokop --json turn "..."` (параметр уходит в запрос), `python -m pytest
+tests/test_loop.py tests/test_providers.py tests/test_gateway_vision.py -q`.
+Ограничения: форматы Anthropic `thinking` не реализованы, показ/стриминг
+мыслей оператору и оценка стоимости reasoning — вне 0.25.0.
 
 ## Модели и провайдеры
 

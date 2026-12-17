@@ -85,19 +85,28 @@ class ProviderProfile:
             raise ValueError(
                 f"Имя поля reasoning должно быть непустой строкой: {self.reasoning_effort_field!r}"
             )
+        field_name = self.reasoning_effort_field.strip()
+        if field_name in {"model", "messages", "tools", "max_tokens", "temperature"}:
+            raise ValueError(
+                f"Имя поля reasoning не может перезаписывать базовое поле {field_name!r}"
+            )
+        self.reasoning_effort_field = field_name
         values = self.reasoning_effort_values
         if isinstance(values, list):
             values = tuple(values)
-            self.reasoning_effort_values = values
         if not isinstance(values, (tuple, list)):
             raise ValueError(
                 f"reasoning_effort_values должно быть последовательностью строк: {values!r}"
             )
+        normalized_values: list[str] = []
         for value in values:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(
                     f"reasoning_effort_values: ожидается непустая строка, получено {value!r}"
                 )
+            normalized_values.append(value.strip().lower())
+        values = tuple(normalized_values)
+        self.reasoning_effort_values = values
         if self.supports_reasoning and not values:
             raise ValueError(
                 "reasoning_effort_values не может быть пустым при supports_reasoning=True"

@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.24.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.25.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 5019 юнит-тестами (3 skipped, собрано 5022) и проверкой установки в контейнере.
+(`openspec/`), покрыто 5051 юнит-тестами (3 skipped, собрано 5054) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -395,6 +395,23 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   TTL/лимита попыток, legacy prompt-задания с предупреждением; живые
   IMAP/CalDAV и Docker build не тестировались локально.
 
+  В 0.25.0 (**модуль размышления**, `prokop-reasoning-0250`):
+  `REASONING_EFFORTS = ("low","medium","high")`, `normalize_reasoning_effort`
+  и строгая валидация `model.reasoning_effort`,
+  `auxiliary.<slot>.reasoning_effort`, `router.models.<name>.reasoning_effort`;
+  `run_turn_once` → `AgentTurn(..., reasoning_effort)` → `TransportConfig` →
+  `prepare_request`; `RoutedTransport` отдаёт приоритет
+  `spec.reasoning_effort` над глобальным значением; суб-агенты pass-through;
+  `ProviderProfile`: `supports_reasoning`, `reasoning_effort_field`,
+  `reasoning_effort_values` (builtin openai-compatible/openrouter/deepseek/
+  gigachat True; anthropic/ollama False), неподдерживающим поле не
+  отправляется с warning; `OpenAIVisionDescriber(..., reasoning_effort)` +
+  `auxiliary.vision.reasoning_effort`; reasoning не пишется в journal/API,
+  trace full маскирует секреты, metadata вырезает, redacted усекает.
+  Ограничения: уровни только low|medium|high, провайдерские форматы Anthropic
+  thinking не реализованы, плагины без `supports_reasoning` поле не получают,
+  UI/стриминг reasoning и live-оценка вне релиза.
+
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
 |---|---|
@@ -432,7 +449,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 5019 юнит-тестов passed (3 skipped, собрано 5022; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 5051 юнит-тестов passed (3 skipped, собрано 5054; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -594,6 +611,18 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   живые IMAP/CalDAV и Docker build не тестировались локально. 5019
   passed, 3 skipped, 0 failed (собрано 5022; +58 к
   0.23.0).
+
+- Модуль размышления: сквозной `reasoning_effort` (0.25.0,
+  `prokop-reasoning-0250`): валидация уровней `low|medium|high` в
+  `model`/`auxiliary`/`router.models`, проводка `run_turn_once` → `AgentTurn`
+  → `TransportConfig` → тело запроса, приоритет `router.models` над
+  глобальным значением, суб-агенты pass-through, `auxiliary.vision` payload,
+  контракт `ProviderProfile` (`supports_reasoning`/поле/значения) с fail-safe
+  warning для неподдерживающих, редакция reasoning в trace/journal
+  закреплена тестами. Ограничения: уровни только low|medium|high,
+  Anthropic/ollama/плагины без флага поле не получают, UI/стриминг и
+  live-оценка качества/стоимости вне релиза. 5051 passed, 3 skipped,
+  0 failed (собрано 5054; +32 к 0.24.0).
 
 ## 8. Роадмап
 
@@ -848,6 +877,17 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   prompt-задания с предупреждением; живые IMAP/CalDAV и Docker build — на
   стенде/CI. 5019 passed, 3 skipped, 0 failed (собрано
   5022; +58 к 0.23.0).
+- **0.25** — Модуль размышления: сквозной `reasoning_effort`
+  (`prokop-reasoning-0250`): уровни `low|medium|high` и `ConfigError` на
+  прочее в `model`/`auxiliary`/`router.models`; `run_turn_once` → `AgentTurn`
+  → `TransportConfig`; приоритет `router.models`; суб-агенты pass-through;
+  `auxiliary.vision.reasoning_effort`; `ProviderProfile`
+  (`supports_reasoning`/поле/значения, fail-safe warning); reasoning не в
+  journal/API, trace full маскирует/metadata вырезает/redacted усекает.
+  Ограничения: уровни только low|medium|high, Anthropic/ollama/плагины без
+  флага поле не получают, UI/стриминг и live-оценка вне релиза.
+  5051 passed, 3 skipped, 0 failed (собрано 5054;
+  +32 к 0.24.0).
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.
