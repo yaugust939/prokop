@@ -118,6 +118,30 @@ def test_parse_uses_timezone_for_local_day():
     assert window.end == "2026-12-11T21:00:00+00:00"
 
 
+def test_parse_unknown_timezone_logs_warning_and_falls_back_to_utc(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        window = parse_time_window("сегодня", NOW, "Europe/Atlantis")
+    assert window is not None
+    assert window.start == "2026-12-10T00:00:00+00:00"
+    assert window.end == "2026-12-11T00:00:00+00:00"
+    assert any(
+        "Europe/Atlantis" in record.getMessage() and "UTC" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_parse_valid_timezone_no_warning(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        window = parse_time_window("сегодня", NOW, "Europe/Moscow")
+    assert window is not None
+    assert window.start == "2026-12-09T21:00:00+00:00"
+    assert not any("часовой пояс" in record.getMessage() for record in caplog.records)
+
+
 def test_parse_without_time_returns_none():
     assert parse_time_window("расскажи про договор", NOW, "UTC") is None
     assert parse_time_window("", NOW, "UTC") is None
