@@ -679,13 +679,31 @@ def test_journal_failure_does_not_lose_task_data(tmp_path, caplog, monkeypatch):
     assert all(canary not in record.getMessage() for record in caplog.records)
 
 
-def test_journal_append_returns_none_on_failure(tmp_path):
+def test_journal_append_returns_none_on_failure(tmp_path, caplog):
     journal = TaskJournal(tmp_path / "tasks")
     root = tmp_path / "tasks"
     root.mkdir(parents=True, exist_ok=True)
     (root / "journal").write_text("file", encoding="utf-8")
-    assert journal.append("t1", "task_added", seq=1, ts="2026-12-15T00:00:00+00:00") is None
-    assert journal.read("t1") == []
+    with caplog.at_level(logging.WARNING):
+        assert journal.append("t1", "task_added", seq=1, ts="2026-12-15T00:00:00+00:00") is None
+        assert journal.read("t1") == []
+    assert any("не записан" in record.getMessage() for record in caplog.records)
+
+
+def test_journal_read_returns_empty_on_oserror(tmp_path, caplog, monkeypatch):
+    journal = TaskJournal(tmp_path / "tasks")
+
+    def raise_permission_error(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("builtins.open", raise_permission_error)
+    with caplog.at_level(logging.WARNING):
+        assert journal.read("t1") == []
+    assert any(
+        "не прочитан" in record.getMessage() and "PermissionError" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any("denied" in record.getMessage() for record in caplog.records)
 
 
 # --- recover_stale и prune -------------------------------------------------

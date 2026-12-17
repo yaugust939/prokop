@@ -10,6 +10,30 @@ on:
   pull_request:
 
 jobs:
+  # Базовый пакет без extra: проверяем, что `pip install -e src` и CLI
+  # работают на чистой установке (без dev/docs-зависимостей).
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install base package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e src
+
+      - name: Import check
+        run: python -c "import prokop; print(prokop.__version__)"
+
+      - name: CLI help
+        run: prokop --help
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -28,8 +52,7 @@ jobs:
       - name: Install package and test deps
         run: |
           python -m pip install --upgrade pip
-          pip install -e src
-          pip install pytest
+          pip install -e "src[dev,docs]"
 
       - name: Run tests
         run: python -m pytest src/tests -q
@@ -65,7 +88,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -rInE 'C:\\\\Users\\\\[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/' src/prokop src/tests; then
+          # Сканируем только production-код: в тестах есть синтетические
+          # фикстуры с путями вида C:\Users\evil\..., это не утечка.
+          if grep -rInE 'C:\\Users\\[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/' src/prokop src/prokop_access; then
             echo "::error::найден личный абсолютный путь в коде ядра"
             exit 1
           fi

@@ -22,6 +22,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
+from prokop.log import get_logger
 from prokop.memory.redact import redact_for_storage
 from prokop.memory.session_summary import update_session_summary
 from prokop.store.search import (
@@ -101,11 +102,15 @@ def _parse_number(token: Optional[str]) -> Optional[int]:
     return _NUMBER_WORDS.get(value)
 
 
+log = get_logger("memory.recall")
+
+
 def _resolve_tz(tz_name: Optional[str]) -> Any:
     name = str(tz_name or "UTC")
     try:
         return ZoneInfo(name)
     except (KeyError, ValueError):
+        log.warning("memory recall: неизвестный часовой пояс %s — используется UTC", name)
         return timezone.utc
 
 

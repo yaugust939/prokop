@@ -90,6 +90,11 @@ class TaskJournal:
                 lines = handle.readlines()
         except FileNotFoundError:
             return []
+        except OSError as exc:
+            logger.warning(
+                "tasks: журнал %s не прочитан (%s)", path.name, exc.__class__.__name__
+            )
+            return []
         events: list[dict[str, Any]] = []
         for line in lines:
             text = line.strip()
