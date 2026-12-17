@@ -233,6 +233,25 @@ def _parse_documents(data: Any) -> dict[str, Any]:
     return dict(data)
 
 
+def _parse_ocr(data: Any) -> dict[str, Any]:
+    """Разобрать секцию OCR (``ocr``).
+
+    Отсутствие секции — OCR выключен (пустой словарь): распознавание
+    отправляет файл во внешний API и включается человеком явно
+    (``ocr.enabled: true``). Любая другая форма, кроме словаря, — ошибка
+    конфигурации. Строгий разбор ключей и диапазонов — в
+    :mod:`prokop.ocr.config`.
+    """
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            "секция ocr должна быть словарём, получено "
+            f"{type(data).__name__}: задайте ocr: {{enabled: false, provider: deepseek}}"
+        )
+    return dict(data)
+
+
 def _parse_hooks(data: Any) -> dict[str, Any]:
     """Разобрать секцию hooks (``hooks``).
 
@@ -640,6 +659,10 @@ class Config:
     #: Секция документов (``documents``): ``font_path`` для PDF. Хранится
     #: сырым словарём из YAML; автопоиск шрифта — :mod:`prokop.documents.fonts`.
     documents: dict[str, Any] = field(default_factory=dict)
+    #: Секция OCR (``ocr``): DeepSeek OCR API, opt-in. Хранится сырым
+    #: словарём из YAML; строгий разбор — в :mod:`prokop.ocr.config`
+    #: (по умолчанию OCR выключен, поведение 0.20.0 сохраняется).
+    ocr: dict[str, Any] = field(default_factory=dict)
     #: Секция субагентов (``subagents``): делегирование выключено по умолчанию.
     subagents: "SubagentsConfig" = field(default_factory=_default_subagents)
 
@@ -676,6 +699,7 @@ class Config:
         tasks = _parse_tasks(data.get("tasks"))
         web = _parse_web(data.get("web"))
         documents = _parse_documents(data.get("documents"))
+        ocr = _parse_ocr(data.get("ocr"))
         return cls(
             model=model,
             memory=memory,
@@ -700,6 +724,7 @@ class Config:
             tasks=tasks,
             web=web,
             documents=documents,
+            ocr=ocr,
         )
 
 
