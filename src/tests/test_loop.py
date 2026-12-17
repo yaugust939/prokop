@@ -26,9 +26,11 @@ class FakeTransport(ModelTransport):
         super().__init__(ProviderProfile(name="fake"))
         self.responses = list(responses)
         self.calls = 0
+        self.configs: list[TransportConfig] = []
 
     async def call(self, config: TransportConfig) -> ModelResponse:
         self.calls += 1
+        self.configs.append(config)
         if not self.responses:
             return ModelResponse(content="пусто")
         return self.responses.pop(0)
@@ -50,6 +52,55 @@ def test_reasoning_not_serialized_into_api():
     api = to_api_messages(messages)
     assert api[0]["content"] == "ответ"
     assert "reasoning" not in api[0]
+
+
+def test_turn_passes_reasoning_effort_to_transport_config():
+    transport = FakeTransport([ModelResponse(content="ответ")])
+    turn = AgentTurn(
+        transport=transport,
+        model="m1",
+        provider="fake",
+        reasoning_effort="high",
+    )
+    result = asyncio.run(turn.run("вопрос"))
+
+    assert result.completed
+    assert turn.reasoning_effort == "high"
+    assert transport.configs[0].reasoning_effort == "high"
+
+
+def test_turn_reasoning_effort_defaults_to_none():
+    transport = FakeTransport([ModelResponse(content="ответ")])
+    turn = AgentTurn(transport=transport, model="m1", provider="fake")
+    result = asyncio.run(turn.run("вопрос"))
+
+    assert result.completed
+    assert turn.reasoning_effort is None
+    assert transport.configs[0].reasoning_effort is None
+
+
+def test_turn_does_not_send_reasoning_to_api():
+    history = [
+        Message(role="user", content="раньше"),
+        Message(role="assistant", content="ответ", reasoning="секретные мысли"),
+    ]
+    transport = FakeTransport(
+        [ModelResponse(content="новый ответ", reasoning="новые мысли")]
+    )
+    turn = AgentTurn(
+        transport=transport,
+        history=history,
+        model="m1",
+        provider="fake",
+        reasoning_effort="medium",
+    )
+    asyncio.run(turn.run("вопрос"))
+
+    api = transport.configs[0].messages
+    assert all("reasoning" not in item for item in api)
+    assert "секретные мысли" not in str(api)
+    assert "новые мысли" not in str(api)
+    assert api[-1] == {"role": "user", "content": "вопрос"}
 
 
 def test_tool_calls_serialized_in_openai_format():

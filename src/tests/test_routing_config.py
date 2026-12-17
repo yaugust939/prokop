@@ -131,6 +131,28 @@ def test_valid_section_parses_full_contract():
     assert cfg.budget.active is False
 
 
+def test_model_reasoning_effort_is_normalized_and_nullable():
+    section = _valid_section()
+    section["models"]["deepseek-chat"]["reasoning_effort"] = "  HIGH "
+    section["models"]["deepseek-vl"]["reasoning_effort"] = ""
+    section["models"]["deepseek-reasoner"]["reasoning_effort"] = None
+    cfg = router_config_from_dict(section)
+    assert cfg.models["deepseek-chat"].reasoning_effort == "high"
+    assert cfg.models["deepseek-vl"].reasoning_effort is None
+    assert cfg.models["deepseek-reasoner"].reasoning_effort is None
+
+
+def test_model_reasoning_effort_rejects_unknown_value():
+    for bad in ("ultra", 5, ["high"]):
+        section = _valid_section()
+        section["models"]["deepseek-chat"]["reasoning_effort"] = bad
+        with pytest.raises(ConfigError) as exc:
+            router_config_from_dict(section)
+        assert str(exc.value).startswith(
+            "router.models.deepseek-chat.reasoning_effort:"
+        )
+
+
 def test_unknown_top_level_key_raises():
     with pytest.raises(ConfigError):
         router_config_from_dict(_valid_section(routez={}))

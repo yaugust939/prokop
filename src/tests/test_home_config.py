@@ -5,11 +5,17 @@ from __future__ import annotations
 from datetime import datetime
 
 from prokop import home as home_mod
+import pytest
+
 from prokop.config import (
+    REASONING_EFFORTS,
+    AuxiliaryModelConfig,
     Config,
+    ConfigError,
     GatesConfig,
     RunsConfig,
     load_config,
+    normalize_reasoning_effort,
     save_config,
     config_path,
 )
@@ -149,3 +155,72 @@ def test_config_gates_runs_roundtrip_through_yaml(home):
     assert loaded.gates == config.gates
     assert loaded.runs == config.runs
     assert config_path(home).exists()
+
+
+# --- reasoning_effort: уровни размышления ----------------------------------
+
+
+def test_reasoning_effort_levels_and_normalization():
+    assert REASONING_EFFORTS == ("low", "medium", "high")
+    assert normalize_reasoning_effort(None, label="model.reasoning_effort") is None
+    assert normalize_reasoning_effort("", label="model.reasoning_effort") is None
+    assert normalize_reasoning_effort("  ", label="model.reasoning_effort") is None
+    for level in REASONING_EFFORTS:
+        assert (
+            normalize_reasoning_effort(
+                f"  {level.upper()} ", label="model.reasoning_effort"
+            )
+            == level
+        )
+
+
+def test_reasoning_effort_rejects_unknown_value():
+    with pytest.raises(ConfigError) as exc:
+        normalize_reasoning_effort("extreme", label="model.reasoning_effort")
+    assert str(exc.value).startswith("model.reasoning_effort:")
+    with pytest.raises(ConfigError) as exc:
+        normalize_reasoning_effort(3, label="model.reasoning_effort")
+    assert str(exc.value).startswith("model.reasoning_effort:")
+
+
+def test_config_model_reasoning_effort_validates_and_normalizes():
+    config = Config.from_dict({"model": {"reasoning_effort": " High "}})
+    assert config.model.reasoning_effort == "high"
+
+    assert Config.from_dict({"model": {"reasoning_effort": None}}).model.reasoning_effort is None
+    assert Config.from_dict({"model": {"reasoning_effort": ""}}).model.reasoning_effort is None
+
+    with pytest.raises(ConfigError) as exc:
+        Config.from_dict({"model": {"reasoning_effort": "ultra"}})
+    assert str(exc.value).startswith("model.reasoning_effort:")
+
+    with pytest.raises(ConfigError) as exc:
+        Config.from_dict({"model": {"reasoning_effort": 1}})
+    assert str(exc.value).startswith("model.reasoning_effort:")
+
+
+def test_config_auxiliary_reasoning_effort_validates_and_normalizes():
+    config = Config.from_dict(
+        {
+            "auxiliary": {
+                "vision": {"model": "v", "reasoning_effort": "MEDIUM "},
+                "titles": {"reasoning_effort": None},
+                "compression": {"reasoning_effort": ""},
+            }
+        }
+    )
+    assert config.auxiliary["vision"] == AuxiliaryModelConfig(
+        model="v", reasoning_effort="medium"
+    )
+    assert config.auxiliary["titles"].reasoning_effort is None
+    assert config.auxiliary["compression"].reasoning_effort is None
+
+    with pytest.raises(ConfigError) as exc:
+        Config.from_dict(
+            {"auxiliary": {"vision": {"reasoning_effort": "максимум"}}}
+        )
+    assert str(exc.value).startswith("auxiliary.vision.reasoning_effort:")
+
+    with pytest.raises(ConfigError) as exc:
+        Config.from_dict({"auxiliary": {"vision": {"reasoning_effort": 5}}})
+    assert str(exc.value).startswith("auxiliary.vision.reasoning_effort:")

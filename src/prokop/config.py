@@ -51,8 +51,36 @@ AUXILIARY_TASKS = (
     "embeddings",
 )
 
+#: Канонические уровни размышления модели (``reasoning_effort``).
+REASONING_EFFORTS = ("low", "medium", "high")
+
 #: Значения, которые считаются «истиной» при разборе строковых флагов.
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y", "да", "вкл"})
+
+
+def normalize_reasoning_effort(value: Any, *, label: str) -> Optional[str]:
+    """Нормализовать уровень размышления; мусор — :class:`ConfigError`.
+
+    ``None`` и пустая строка (в том числе из пробелов) означают «не задан» —
+    ``None``. Строка приводится к ``strip().lower()``; допустимы только
+    :data:`REASONING_EFFORTS`. Ошибка называет путь настройки ``label``.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(
+            f"{label}: ожидается строка ({', '.join(REASONING_EFFORTS)}) "
+            f"или null, получено {type(value).__name__}"
+        )
+    text = value.strip().lower()
+    if not text:
+        return None
+    if text not in REASONING_EFFORTS:
+        raise ConfigError(
+            f"{label}: неизвестный уровень размышления {value!r}; "
+            f"допустимы {', '.join(REASONING_EFFORTS)}"
+        )
+    return text
 
 
 def _default_subagents() -> "SubagentsConfig":
@@ -483,6 +511,10 @@ def _parse_auxiliary(data: Any) -> dict[str, AuxiliaryModelConfig]:
                     f"auxiliary.{name}.timeout: должно быть больше нуля"
                 )
             values["timeout"] = timeout_value
+        values["reasoning_effort"] = normalize_reasoning_effort(
+            values.get("reasoning_effort"),
+            label=f"auxiliary.{name}.reasoning_effort",
+        )
         result[name] = AuxiliaryModelConfig(**values)
     return result
 
@@ -722,7 +754,14 @@ class Config:
     def from_dict(cls, data: dict[str, Any]) -> "Config":
         if not isinstance(data, dict):
             return cls()
-        model = ModelConfig(**(data.get("model") or {}))
+        model_data = data.get("model") or {}
+        if isinstance(model_data, dict) and "reasoning_effort" in model_data:
+            model_data = dict(model_data)
+            model_data["reasoning_effort"] = normalize_reasoning_effort(
+                model_data.get("reasoning_effort"),
+                label="model.reasoning_effort",
+            )
+        model = ModelConfig(**model_data)
         memory = MemoryConfig.from_dict(data.get("memory"))
         toolsets = ToolsetsConfig(**(data.get("toolsets") or {}))
         auxiliary = _parse_auxiliary(data.get("auxiliary"))

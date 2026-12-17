@@ -434,6 +434,46 @@ def test_spec_params_applied_when_not_set_in_call_config(tmp_path):
     assert seen[1].temperature == 1.0
 
 
+def test_route_spec_reasoning_effort_overrides_call_config(tmp_path):
+    session, log, seen, _ = make_session(
+        tmp_path,
+        models={"primary-model": _spec(reasoning_effort="low")},
+        routes={"text": ["primary-model"]},
+        outcomes={"primary-model": [ModelResponse(content="ок")]},
+    )
+    decision = session.decide(TaskRequest("привет"))
+    transport = RoutedTransport(decision, session=session)
+    sent = TransportConfig(
+        model="primary-model",
+        messages=[{"role": "user", "content": "x"}],
+        reasoning_effort="high",
+    )
+    asyncio.run(transport.call(sent))
+
+    assert log == ["primary-model"]
+    assert seen[0].reasoning_effort == "low"
+
+
+def test_route_spec_none_keeps_call_config_reasoning_effort(tmp_path):
+    session, log, seen, _ = make_session(
+        tmp_path,
+        models={"primary-model": _spec()},
+        routes={"text": ["primary-model"]},
+        outcomes={"primary-model": [ModelResponse(content="ок")]},
+    )
+    decision = session.decide(TaskRequest("привет"))
+    transport = RoutedTransport(decision, session=session)
+    sent = TransportConfig(
+        model="primary-model",
+        messages=[{"role": "user", "content": "x"}],
+        reasoning_effort="high",
+    )
+    asyncio.run(transport.call(sent))
+
+    assert log == ["primary-model"]
+    assert seen[0].reasoning_effort == "high"
+
+
 def test_transport_factory_receives_timeout_180(tmp_path):
     session, log, _, _ = make_session(
         tmp_path,

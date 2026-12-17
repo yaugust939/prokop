@@ -334,10 +334,10 @@ class RoutedTransport(ModelTransport):
                     call_config.max_tokens = spec.max_tokens
                 if call_config.temperature is None and spec.temperature is not None:
                     call_config.temperature = spec.temperature
-                if (
-                    call_config.reasoning_effort is None
-                    and spec.reasoning_effort is not None
-                ):
+                # Явный уровень размышления из спецификации маршрута важнее
+                # общего значения вызова; если у модели он не задан — остаётся
+                # значение вызова (глобальный конфиг ``model.reasoning_effort``).
+                if spec.reasoning_effort is not None:
                     call_config.reasoning_effort = spec.reasoning_effort
 
             wait_restore = self._apply_wait_cap(transport)

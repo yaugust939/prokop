@@ -64,10 +64,12 @@ class FakeTurn:
     """Цикл хода-заглушка: эхо запроса."""
 
     last_history: Any = None
+    last_kwargs: Any = None
     fail_with: Optional[str] = None
 
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
+        FakeTurn.last_kwargs = kwargs
 
     async def run(self, prompt: str) -> FakeTurnResult:
         FakeTurn.last_history = self.kwargs.get("history")
@@ -126,9 +128,11 @@ def err(ctx: Context) -> str:
 def _reset_fakes():
     FakeTurn.fail_with = None
     FakeTurn.last_history = None
+    FakeTurn.last_kwargs = None
     yield
     FakeTurn.fail_with = None
     FakeTurn.last_history = None
+    FakeTurn.last_kwargs = None
 
 
 # --- каркас: версия, справка, разбор аргументов ---------------------------
@@ -574,6 +578,31 @@ def test_turn_success(tmp_path):
     ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"})
     assert main(["turn", "привет"], context=ctx) == EXIT_OK
     assert "эхо: привет" in out(ctx)
+
+
+def test_turn_passes_reasoning_effort_from_config_to_turn(tmp_path):
+    def loader(home: Path) -> Config:
+        return Config.from_dict(
+            {
+                "model": {
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "reasoning_effort": " HIGH ",
+                }
+            }
+        )
+
+    ctx = make_ctx(
+        tmp_path, env={"DEEPSEEK_API_KEY": "k"}, config_loader=loader
+    )
+    assert main(["turn", "привет"], context=ctx) == EXIT_OK
+    assert FakeTurn.last_kwargs.get("reasoning_effort") == "high"
+
+
+def test_turn_omits_reasoning_effort_when_not_configured(tmp_path):
+    ctx = make_ctx(tmp_path, env={"DEEPSEEK_API_KEY": "k"})
+    assert main(["turn", "привет"], context=ctx) == EXIT_OK
+    assert "reasoning_effort" not in (FakeTurn.last_kwargs or {})
 
 
 def test_turn_json_payload(tmp_path):

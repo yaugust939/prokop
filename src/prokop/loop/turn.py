@@ -160,6 +160,7 @@ class AgentTurn:
         control: Optional[TurnControl] = None,
         callbacks: Optional[StreamCallbacks] = None,
         max_tokens: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
         history: Optional[list[Message]] = None,
         cost_per_1k_in: float = 0.0,
         cost_per_1k_out: float = 0.0,
@@ -199,6 +200,9 @@ class AgentTurn:
         self.control = control or TurnControl()
         self.callbacks = callbacks or StreamCallbacks()
         self.max_tokens = max_tokens
+        #: Уровень размышления модели (``low``/``medium``/``high`` или None):
+        #: уходит в каждый вызов через :class:`TransportConfig`.
+        self.reasoning_effort = reasoning_effort
         #: Тарифы токенов (за 1 000): ими пополняется бюджет себестоимости
         #: хода, чтобы потолок ``Budgets.cost_budget`` работал по факту.
         self.cost_per_1k_in = max(0.0, float(cost_per_1k_in))
@@ -1205,6 +1209,7 @@ class AgentTurn:
             messages=self._api_messages(),
             tools=self.tool_schemas,
             max_tokens=self.max_tokens,
+            reasoning_effort=self.reasoning_effort,
         )
         before = self._transport_snapshot()
         started = time.monotonic()
