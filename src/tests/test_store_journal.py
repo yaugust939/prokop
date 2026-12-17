@@ -113,6 +113,35 @@ def test_system_and_reasoning_not_written(store, journal):
     assert all(r["reasoning"] is None for r in rows)
 
 
+def test_reasoning_absent_from_journal_payload_and_warning_logs(
+    store, journal, monkeypatch, caplog
+):
+    reasoning = "скрытые рассуждения с token=secret"
+    user = Message(role="user", content="вопрос")
+    assistant = Message(role="assistant", content="ответ", reasoning=reasoning)
+    journal.record_turn("s1", prompt="вопрос", result=make_result([user, assistant], "ответ"))
+    rows = store.get_messages("s1")
+    assert [r["role"] for r in rows] == ["user", "assistant"]
+    assert all("рассуждения" not in (r["content"] or "") for r in rows)
+    assert all(r["reasoning"] is None for r in rows)
+    assert all("рассуждения" not in str(m) for m in store.get_session_meta("s1"))
+
+    # Сбой записи не выводит reasoning в warning (только тип ошибки).
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"сбой записи: {reasoning}")
+
+    monkeypatch.setattr(store, "add_message", boom)
+    with caplog.at_level(logging.WARNING, logger="prokop.store.journal"):
+        journal.record_turn(
+            "s2", prompt="вопрос", result=make_result([user, assistant], "ответ")
+        )
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings
+    for line in warnings:
+        assert "рассуждения" not in line
+        assert "token=secret" not in line
+
+
 def test_meta_fields_on_gateway_turn(store, journal):
     user = Message(role="user", content="в группе")
     assistant = Message(role="assistant", content="ответ")

@@ -175,6 +175,10 @@ class OpenAIVisionDescriber:
     ``Authorization: Bearer <api_key>`` добавляется только если ключ задан.
     Ответ берётся из ``choices[0].message.content``; любой сбой — ``None`` и
     предупреждение без ключа, base64 и содержимого.
+
+    ``reasoning_effort`` (``auxiliary.vision.reasoning_effort``) при непустом
+    значении добавляется в тело запроса полем ``"reasoning_effort"``; при
+    ``None`` тело запроса остаётся прежним (без этого поля).
     """
 
     def __init__(
@@ -186,6 +190,7 @@ class OpenAIVisionDescriber:
         timeout: float = 90.0,
         client: Optional[httpx.AsyncClient] = None,
         max_tokens: int = 400,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         self.base_url = str(base_url or "").rstrip("/")
         self.model = str(model or "")
@@ -194,6 +199,8 @@ class OpenAIVisionDescriber:
         self._client = client
         self._owns_client = client is None
         self.max_tokens = int(max_tokens)
+        effort = str(reasoning_effort).strip() if reasoning_effort is not None else ""
+        self.reasoning_effort: Optional[str] = effort or None
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -249,6 +256,8 @@ class OpenAIVisionDescriber:
             "max_tokens": self.max_tokens,
             "temperature": 0.2,
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         headers: dict[str, str] = {}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
