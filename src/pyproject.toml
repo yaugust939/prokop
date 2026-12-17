@@ -25,7 +25,7 @@ Repository = "https://gitverse.ru/rightdigits/prokop"
 prokop = "prokop.cli.main:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pypdf>=4.0"]
 # Локальный десктоп-бэкенд GUI (mss + Pillow — кросс-платформенные;
 # pyautogui/pywinauto подключаются только на Windows, где реализован
 # prokop.computer.windows). На прочих платформах используйте cua-driver.
