@@ -44,10 +44,17 @@ class LocalDelivery(DeliveryStrategy):
 
     def deliver(self, job: Job, payload: str, *, home: Path) -> Optional[str]:
         output_dir = home / "cron" / "outputs" / job.id
-        output_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        # Повтор доставки того же запуска (outbox) идемпотентен: имя файла
+        # привязано к run_id и перезаписывается, а не плодит копии.
+        stamp = job.run_id or datetime.now().strftime("%Y%m%d-%H%M%S")
         path = output_dir / f"{stamp}.txt"
-        path.write_text(payload, encoding="utf-8")
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(payload, encoding="utf-8")
+        except OSError as exc:
+            raise DeliveryError(
+                f"Не удалось записать файл выхода: {exc.__class__.__name__}"
+            ) from exc
         return str(path)
 
 

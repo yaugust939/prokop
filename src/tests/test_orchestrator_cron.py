@@ -116,13 +116,57 @@ def test_opencode_target_not_deferred_to_agent(store, home) -> None:
 
 
 def test_local_target_still_defers(store, home) -> None:
-    """Промпт с обычной целью по-прежнему откладывается агенту (прежнее поведение)."""
+    """Legacy prompt-only с обычной целью откладывается и НЕ теряет расписание."""
     job = _job(store, target="локально")
+    original_next = job.next_run
 
     result = _tick(store, home, orchestrate=lambda _job: pytest.fail("не должно вызываться"))
 
     assert result.deferred_agent == [job.id]
     assert result.queued_orchestrate == []
+    assert result.warnings, "предупреждение о legacy-задании должно быть видно"
+    refreshed = store.get(job.id)
+    assert refreshed.next_run == original_next
+    assert refreshed.run_state == "idle"
+
+
+def test_opencode_delivery_failure_retries_from_outbox(store, home, monkeypatch) -> None:
+    """Сбой доставки квитанции не отменяет постановку и повторяется из outbox."""
+    from prokop.cron import delivery as delivery_module
+    from prokop.cron.delivery import DeliveryError
+
+    job = _job(store)
+    real_deliver = delivery_module.deliver_result
+
+    def failing(job_arg, payload, *, home):
+        raise DeliveryError("диск занят")
+
+    monkeypatch.setattr(delivery_module, "deliver_result", failing)
+    result = _tick(
+        store,
+        home,
+        orchestrate=lambda _job: _receipt(),
+        launch=lambda task_id: 1,
+        report=lambda **kwargs: None,
+    )
+    assert result.queued_orchestrate == [job.id]
+    assert result.orchestrated == {job.id: "t-1"}
+    assert job.id in result.delivery_errors
+    assert job.id in result.delivery_pending
+    assert not _outputs(home, job)
+    assert store.get(job.id).run_state == "done"
+
+    monkeypatch.setattr(delivery_module, "deliver_result", real_deliver)
+    result2 = Ticker(
+        store, home, now_fn=lambda: datetime.now() + timedelta(hours=2),
+        orchestrate=lambda _job: pytest.fail("повторной постановки быть не должно"),
+        report=lambda **kwargs: None,
+    ).tick()
+    assert result2.delivery_errors == []
+    assert result2.delivery_pending == []
+    outputs = _outputs(home, job)
+    assert len(outputs) == 1
+    assert "t-1" in outputs[0].read_text(encoding="utf-8")
 
 
 # --- постановка настоящей задачи ------------------------------------------

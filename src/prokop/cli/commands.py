@@ -3107,6 +3107,7 @@ def cron_add(
     prompt: Optional[str] = None,
     script: Optional[str] = None,
     no_agent: bool = False,
+    target: str = "локально",
 ) -> Result:
     """Создать задание планировщика."""
     try:
@@ -3121,6 +3122,7 @@ def cron_add(
         script=script,
         no_agent=no_agent,
         schedule=spec,
+        delivery_target=target,
     )
     try:
         validate_job(job)
@@ -3128,13 +3130,17 @@ def cron_add(
         raise CliError(str(exc)) from exc
 
     store = ctx.job_store_factory(ctx.home)
-    add_job(store, job)
+    try:
+        add_job(store, job)
+    except Exception as exc:  # noqa: BLE001 — ошибка магазина заданий
+        raise CliError(str(exc)) from exc
 
     data = {
         "id": job.id,
         "name": job.name,
         "schedule": spec.display,
         "next_run": job.next_run,
+        "target": job.delivery_target,
     }
     text = f"Задание создано: {job.id} ({spec.display}), следующий запуск {job.next_run}"
     return Result(data=data, text=text)
@@ -3151,12 +3157,23 @@ def cron_tick(ctx: Context) -> Result:
         "errors": list(result.errors),
         "expired": list(result.expired),
         "deferred_agent": list(result.deferred_agent),
+        "queued_orchestrate": list(result.queued_orchestrate),
+        "orchestrated": dict(result.orchestrated),
+        "store_error": result.store_error,
+        "delivery_errors": list(result.delivery_errors),
+        "delivery_pending": list(result.delivery_pending),
+        "interrupted": list(result.interrupted),
+        "warnings": list(result.warnings),
     }
     text = (
         f"исполнено: {len(data['executed'])}, тихо: {len(data['quiet'])}, "
         f"ошибок: {len(data['errors'])}, просрочено: {len(data['expired'])}, "
         f"отложено агенту: {len(data['deferred_agent'])}"
     )
+    if result.store_error:
+        text += f", ошибка магазина: {result.store_error}"
+    if result.delivery_pending:
+        text += f", доставка ожидает: {len(result.delivery_pending)}"
     return Result(data=data, text=text)
 
 

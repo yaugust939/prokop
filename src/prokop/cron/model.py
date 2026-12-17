@@ -13,6 +13,24 @@ class JobError(Exception):
     """Ошибка задания планировщика."""
 
 
+#: Допустимые локальные имена цели доставки.
+LOCAL_DELIVERY_TARGETS = frozenset({"локально", "local"})
+
+#: Префикс цели доставки «поставить задачу оркестратору».
+OPENCODE_TARGET_PREFIX = "opencode"
+
+
+def is_opencode_target(target: Optional[str]) -> bool:
+    """Цель доставки означает постановку задачи в оркестратор."""
+    return (target or "").strip().lower().startswith(OPENCODE_TARGET_PREFIX)
+
+
+def is_supported_delivery_target(target: Optional[str]) -> bool:
+    """Поддерживаемая цель доставки: локальная или ``opencode…``."""
+    normalized = (target or "").strip().lower()
+    return normalized in LOCAL_DELIVERY_TARGETS or is_opencode_target(normalized)
+
+
 @dataclass
 class Job:
     """Задание планировщика."""
@@ -31,6 +49,11 @@ class Job:
     error_count: int = 0
     created_at: Optional[str] = None
     last_run_at: Optional[str] = None
+    # Состояние запуска (обратно совместимо: старые jobs.json читаются как idle).
+    run_id: Optional[str] = None
+    run_state: str = "idle"                  # idle | running | done | failed
+    run_started_at: Optional[str] = None
+    run_error: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -56,11 +79,22 @@ def validate_job(job: Job) -> None:
     """Валидация при создании.
 
     Пустой полезный груз запрещён; «без агента» требует скрипт; задание
-    должно иметь расписание.
+    должно иметь расписание; цель доставки должна быть исполнимой (локально
+    или ``opencode…``), а промпт без скрипта — ставиться в оркестратор.
     """
     if not job.prompt and not job.script:
         raise JobError("Пустой полезный груз: нужен промпт или скрипт")
     if job.no_agent and not job.script:
         raise JobError("Режим «без агента» требует скрипт")
+    if not is_supported_delivery_target(job.delivery_target):
+        raise JobError(
+            f"Неподдерживаемая цель доставки: {job.delivery_target!r}. "
+            "Разрешены «локально» (local) и «opencode…»"
+        )
+    if job.prompt and not job.script and not is_opencode_target(job.delivery_target):
+        raise JobError(
+            "Задание с промптом без скрипта требует цели доставки «opencode…»: "
+            "иначе результат некому выполнить и доставить"
+        )
     if job.schedule is None:
         raise JobError("Задание должно иметь расписание")

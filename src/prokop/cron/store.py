@@ -19,6 +19,7 @@ from prokop.cron.model import Job
 
 JOBS_FILENAME = "jobs.json"
 LOCK_FILENAME = "jobs.lock"
+BACKUP_FILENAME = "jobs.json.bak"
 
 #: Таймаут ожидания блокировки, секунд.
 LOCK_TIMEOUT_SECONDS = 10.0
@@ -32,6 +33,16 @@ class LockError(RuntimeError):
     """
 
 
+class JobStoreError(RuntimeError):
+    """Не удалось прочитать или сохранить ``jobs.json``.
+
+    Поднимается при повреждённом/недоступном файле. Сообщение содержит
+    только класс ошибки (без содержимого файла и полезного груза заданий).
+    Вызывающий НЕ должен сохранять поверх такого файла: иначе старые
+    задания были бы молча потеряны.
+    """
+
+
 class JobStore:
     """Магазин заданий в каталоге планировщика профиля."""
 
@@ -39,6 +50,7 @@ class JobStore:
         self.dir = Path(home) / "cron"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.dir / JOBS_FILENAME
+        self.backup_path = self.dir / BACKUP_FILENAME
         self.lock_path = self.dir / LOCK_FILENAME
 
     # --- блокировка -----------------------------------------------------
@@ -63,26 +75,95 @@ class JobStore:
     # --- чтение/запись ----------------------------------------------------
 
     def load(self) -> list[Job]:
-        """Загрузить все задания."""
-        if not self.path.exists():
+        """Загрузить все задания.
+
+        Отсутствие файла — это пустой список. Повреждённый или недоступный
+        файл — ``JobStoreError``: поднимать пустой список было бы опасно,
+        потому что следующий ``save`` затёр бы задания.
+        """
+        try:
+            exists = self.path.exists()
+        except OSError as exc:
+            raise JobStoreError(
+                f"Не удалось проверить {JOBS_FILENAME}: {exc.__class__.__name__}"
+            ) from exc
+        if not exists:
             return []
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        return [Job.from_dict(item) for item in data.get("jobs", [])]
+            raw = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise JobStoreError(
+                f"Не удалось прочитать {JOBS_FILENAME}: {exc.__class__.__name__}"
+            ) from exc
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            raise JobStoreError(
+                f"Повреждён формат {JOBS_FILENAME}: ожидается объект с массивом jobs"
+            )
+        try:
+            return [Job.from_dict(item) for item in data["jobs"]]
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            raise JobStoreError(
+                f"Повреждён формат {JOBS_FILENAME}: {exc.__class__.__name__}"
+            ) from exc
+
+    def _backup_current(self) -> None:
+        """Атомарно сохранить копию предыдущего валидного ``jobs.json``."""
+        try:
+            if not self.path.exists():
+                return
+            content = self.path.read_bytes()
+        except OSError as exc:
+            raise JobStoreError(
+                f"Не удалось прочитать {JOBS_FILENAME} для резервной копии: "
+                f"{exc.__class__.__name__}"
+            ) from exc
+        fd, tmp_name = tempfile.mkstemp(dir=str(self.dir), suffix=".bak.tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+            os.replace(tmp_name, self.backup_path)
+        except OSError as exc:
+            raise JobStoreError(
+                f"Не удалось сохранить резервную копию {BACKUP_FILENAME}: "
+                f"{exc.__class__.__name__}"
+            ) from exc
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     def save(self, jobs: list[Job]) -> None:
-        """Атомарно сохранить все задания."""
+        """Атомарно сохранить все задания.
+
+        Перед заменой ``jobs.json`` предыдущий валидный файл копируется в
+        ``jobs.json.bak``. При ошибке записи ``jobs.json`` не подменяется.
+        """
         payload = {"jobs": [job.to_dict() for job in jobs]}
         fd, tmp_name = tempfile.mkstemp(dir=str(self.dir), suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp_name, self.path)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False, indent=2)
+            except OSError as exc:
+                raise JobStoreError(
+                    f"Не удалось записать {JOBS_FILENAME}: {exc.__class__.__name__}"
+                ) from exc
+            self._backup_current()
+            try:
+                os.replace(tmp_name, self.path)
+            except OSError as exc:
+                raise JobStoreError(
+                    f"Не удалось заменить {JOBS_FILENAME}: {exc.__class__.__name__}"
+                ) from exc
         finally:
             if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     # --- операции -----------------------------------------------------------
 
