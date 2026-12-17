@@ -2164,6 +2164,8 @@ def doctor(ctx: Context, *, live: bool = False) -> Result:
     add("задачи", *_tasks_check(ctx, config))
     add("веб", *_web_check(ctx, config))
     add("документы", *_documents_check(ctx, config))
+    add("почта", *_mail_check(ctx, config))
+    add("календарь", *_calendar_check(ctx, config))
 
     for binary, hint in (("opencode", "оркестратор"), ("cua-driver", "GUI-автоматизация")):
         path_bin = _which(ctx, binary)
@@ -2295,6 +2297,119 @@ def _documents_check(ctx: Context, config: Config) -> tuple[bool, str]:
     if problems:
         return False, "; ".join(problems) + f"; {detail}"
     return True, detail
+
+
+def _mail_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``почта`` для ``doctor``: секция ``mail`` и файл кредов, без сети.
+
+    Выключенная почта — ``OK``; включённая валидируется строгим разбором
+    секции ``mail`` (ошибка — предупреждение). Файл ``mail.json`` только
+    читается: отсутствие или битая форма — ``ok=False`` с предупреждением.
+    В detail попадают путь, число аккаунтов и имя ``default`` — без логинов,
+    паролей и содержимого файла; файлы/каталоги не создаются.
+    """
+    try:
+        from prokop.mail.config import mail_config_from_dict, mail_creds_path
+
+        mail_cfg = mail_config_from_dict(getattr(config, "mail", None))
+    except ConfigError as exc:
+        return False, f"предупреждение: секция mail некорректна: {mask_text(str(exc))}"
+    if not mail_cfg.enabled:
+        return True, "выключен (mail.enabled: false)"
+    allow_write = "разрешена" if mail_cfg.allow_write else "выключена"
+    summary = (
+        f"включён: запись {allow_write}; лимиты: timeout {mail_cfg.timeout_s:g}с, "
+        f"писем {mail_cfg.max_list}, поиск {mail_cfg.max_search_results}, "
+        f"вложений {mail_cfg.max_attachments} / {mail_cfg.max_attachment_bytes} Б, "
+        f"письмо {mail_cfg.max_message_bytes} Б"
+    )
+    creds_path = mail_creds_path(ctx.home, mail_cfg, ctx.env)
+    problems: list[str] = []
+    creds_detail = f"креды: {creds_path}"
+    if not creds_path.exists():
+        problems.append(f"предупреждение: файл кредов почты не найден: {creds_path}")
+    else:
+        try:
+            from prokop.mail.accounts import load_accounts_file
+            from prokop.mail.config import MailUsageError
+
+            accounts_file = load_accounts_file(creds_path)
+        except MailUsageError as exc:
+            problems.append(
+                "предупреждение: файл кредов почты некорректен: "
+                f"{mask_text(str(exc))}"
+            )
+        else:
+            default = accounts_file.default or "не задан"
+            creds_detail += (
+                f" (аккаунтов {len(accounts_file.accounts)}, default: {default})"
+            )
+    if problems:
+        return False, "; ".join(problems) + f"; {summary}"
+    return True, f"{summary}; {creds_detail}"
+
+
+def _calendar_check(ctx: Context, config: Config) -> tuple[bool, str]:
+    """Чек ``календарь`` для ``doctor``: секция ``calendar`` и креды, без сети.
+
+    Выключенный календарь — ``OK``; включённый валидируется строгим разбором
+    секции ``calendar`` (ошибка — предупреждение). Файл
+    ``yandex_calendar.json`` только читается: отсутствие или битая форма —
+    ``ok=False`` с предупреждением; наличие ``refresh_token`` и состояние
+    ``access_token`` по ``expires_at`` сообщаются без значений токенов.
+    Сеть, запись и обновление токена не выполняются.
+    """
+    try:
+        from prokop.calendar.config import calendar_config_from_dict, calendar_creds_path
+
+        cal_cfg = calendar_config_from_dict(getattr(config, "calendar", None))
+    except ConfigError as exc:
+        return (
+            False,
+            f"предупреждение: секция calendar некорректна: {mask_text(str(exc))}",
+        )
+    if not cal_cfg.enabled:
+        return True, "выключен (calendar.enabled: false)"
+    allow_write = "разрешена" if cal_cfg.allow_write else "выключена"
+    summary = (
+        f"включён: провайдер {cal_cfg.provider}, {cal_cfg.base_url}; "
+        f"запись {allow_write}; лимиты: timeout {cal_cfg.timeout_s:g}с, "
+        f"дней {cal_cfg.default_days}, событий {cal_cfg.max_events}"
+    )
+    creds_path = calendar_creds_path(ctx.home, cal_cfg, ctx.env)
+    problems: list[str] = []
+    creds_detail = f"креды: {creds_path}"
+    if not creds_path.exists():
+        problems.append(
+            f"предупреждение: файл кредов календаря не найден: {creds_path}"
+        )
+    else:
+        try:
+            from prokop.calendar.config import CalendarUsageError
+            from prokop.calendar.creds import (
+                TOKEN_EXPIRY_SKEW_SECONDS,
+                CredentialsStore,
+            )
+
+            creds = CredentialsStore(creds_path).load()
+        except CalendarUsageError as exc:
+            problems.append(
+                "предупреждение: файл кредов календаря некорректен: "
+                f"{mask_text(str(exc))}"
+            )
+        else:
+            access = creds.get("access_token") or ""
+            expires_at = int(creds.get("expires_at") or 0)
+            if access and expires_at > time.time() + TOKEN_EXPIRY_SKEW_SECONDS:
+                token_state = "действует"
+            else:
+                token_state = "истёк — будет обновлён"
+            creds_detail += (
+                f" (refresh_token: есть; access_token: {token_state})"
+            )
+    if problems:
+        return False, "; ".join(problems) + f"; {summary}"
+    return True, f"{summary}; {creds_detail}"
 
 
 def _which(ctx: Context, name: str) -> Optional[str]:
