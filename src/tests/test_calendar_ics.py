@@ -18,6 +18,7 @@ from prokop.calendar.ics import (
     parse_dt,
     parse_ics_events,
     unescape_text,
+    update_event_ics,
 )
 
 
@@ -352,3 +353,248 @@ def test_next_uid():
     uid = next_uid()
     assert re.match(r"^[0-9a-f]{32}@prokop\.local$", uid)
     assert uid != next_uid()
+
+
+# ── update_event_ics: сохранение полей ─────────────────────────────────────
+
+
+SAMPLE_ICS = (
+    "BEGIN:VCALENDAR\r\n"
+    "VERSION:2.0\r\n"
+    "BEGIN:VTIMEZONE\r\nTZID:Europe/Moscow\r\n"
+    "BEGIN:STANDARD\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\n"
+    "DTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+    "BEGIN:VEVENT\r\n"
+    "UID:e@x\r\n"
+    "DTSTART:20261217T070000Z\r\n"
+    "DTEND:20261217T080000Z\r\n"
+    "SUMMARY:Старое\r\n"
+    "DESCRIPTION:Описание\r\n"
+    "ATTENDEE;CN=Иван:mailto:ivan@example.com\r\n"
+    "EXDATE:20261224T070000Z\r\n"
+    "RECURRENCE-ID:20261210T070000Z\r\n"
+    "CATEGORIES:Работа,Важное\r\n"
+    "X-CUSTOM-FIELD:keep-me\r\n"
+    "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n"
+    "DESCRIPTION:Старое\r\nEND:VALARM\r\n"
+    "END:VEVENT\r\n"
+    "BEGIN:VEVENT\r\n"
+    "UID:other@x\r\n"
+    "DTSTART:20261218T070000Z\r\n"
+    "DTEND:20261218T080000Z\r\n"
+    "SUMMARY:Другое событие\r\n"
+    "END:VEVENT\r\n"
+    "END:VCALENDAR\r\n"
+)
+
+
+def test_update_ics_preserves_attendee_exdate_custom_and_other_vevent():
+    result = update_event_ics(
+        SAMPLE_ICS,
+        uid="e@x",
+        fields={"summary": "Новое, с запятой"},
+        recurrence_id="2026-12-10 10:00",
+    )
+    assert "SUMMARY:Новое\\, с запятой" in result
+    assert "SUMMARY:Старое" not in result
+    for preserved in (
+        "ATTENDEE;CN=Иван:mailto:ivan@example.com",
+        "EXDATE:20261224T070000Z",
+        "RECURRENCE-ID:20261210T070000Z",
+        "CATEGORIES:Работа,Важное",
+        "X-CUSTOM-FIELD:keep-me",
+        "BEGIN:VTIMEZONE",
+        "UID:other@x",
+        "SUMMARY:Другое событие",
+        "TRIGGER:-PT15M",
+        "DESCRIPTION:Старое",  # VALARM не тронут, т.к. reminders не в fields
+    ):
+        assert preserved in result
+    # даты не менялись — TZID/UTC строки сохранены дословно
+    assert "DTSTART:20261217T070000Z" in result
+    events = parse_ics_events(result)
+    assert [e["uid"] for e in events] == ["e@x", "other@x"]
+    assert events[0]["summary"] == "Новое, с запятой"
+    assert events[1]["summary"] == "Другое событие"
+
+
+def test_update_ics_rejects_unsupported_field():
+    with pytest.raises(CalendarUsageError) as exc_info:
+        update_event_ics(SAMPLE_ICS, uid="e@x", fields={"attendee": "x"})
+    assert "неизвестное поле" in str(exc_info.value)
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(SAMPLE_ICS, uid="e@x", fields={"exdate": "x"})
+
+
+def test_update_ics_supports_optional_fields_and_removal():
+    result = update_event_ics(
+        SAMPLE_ICS,
+        uid="e@x",
+        fields={
+            "description": "",
+            "location": "Офис",
+            "url": "https://example.test/e",
+            "status": "confirmed",
+            "rrule": "FREQ=WEEKLY",
+        },
+        recurrence_id="2026-12-10 10:00",
+    )
+    assert "DESCRIPTION:Описание" not in result.replace("DESCRIPTION:Старое", "")
+    assert "LOCATION:Офис" in result
+    assert "URL:https://example.test/e" in result
+    assert "STATUS:CONFIRMED" in result
+    assert "RRULE:FREQ=WEEKLY" in result
+    # остальные поля и VALARM на месте
+    assert "ATTENDEE;CN=Иван:mailto:ivan@example.com" in result
+
+
+def test_update_ics_dates_all_day_and_timed():
+    ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:d@x\r\nDTSTART:20261217T070000Z\r\nDTEND:20261217T080000Z\r\n"
+        "SUMMARY:День\r\nATTENDEE:mailto:a@example.com\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    all_day = update_event_ics(
+        ics,
+        uid="d@x",
+        fields={"start": "2026-12-20", "all_day": True},
+    )
+    assert "DTSTART;VALUE=DATE:20261220" in all_day
+    assert "DTEND;VALUE=DATE:20261221" in all_day
+    assert "X-MICROSOFT-CDO-ALLDAYEVENT:1" in all_day
+    assert "ATTENDEE:mailto:a@example.com" in all_day
+    event = parse_ics_events(all_day)[0]
+    assert event["all_day"] is True
+    assert event["start"] == "2026-12-20"
+    assert event["end"] == "2026-12-21"
+
+    timed = update_event_ics(
+        all_day,
+        uid="d@x",
+        fields={"start": "2026-12-21 10:00", "end": "2026-12-21 12:30", "all_day": False},
+    )
+    assert "DTSTART:20261221T070000Z" in timed
+    assert "DTEND:20261221T093000Z" in timed
+    assert "X-MICROSOFT-CDO-ALLDAYEVENT" not in timed
+    event2 = parse_ics_events(timed)[0]
+    assert event2["start"] == "2026-12-21 10:00"
+    assert event2["end"] == "2026-12-21 12:30"
+
+
+def test_update_ics_reminders_replace_only_target_event():
+    ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        "BEGIN:VEVENT\r\nUID:a@x\r\nDTSTART:20261217T070000Z\r\n"
+        "SUMMARY:A\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n"
+        "TRIGGER:-PT5M\r\nDESCRIPTION:A\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:b@x\r\nDTSTART:20261218T070000Z\r\n"
+        "SUMMARY:B\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n"
+        "TRIGGER:-PT7M\r\nDESCRIPTION:B\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    result = update_event_ics(
+        ics, uid="a@x", fields={"summary": "A2", "reminders": (0, 30)}
+    )
+    events = parse_ics_events(result)
+    assert events[0]["reminders"] == [30, 0]
+    assert events[1]["reminders"] == [7]
+    assert result.count("BEGIN:VALARM") == 3
+    assert "TRIGGER:-PT5M" not in result
+    # alarms только в целевом VEVENT
+    target_part = result.split("UID:b@x")[0]
+    assert target_part.count("BEGIN:VALARM") == 2
+    assert "TRIGGER:-PT30M" in target_part
+
+
+def test_update_ics_folded_and_errors():
+    folded = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:f@x\r\nDTSTART:20261217T070000Z\r\n"
+        "SUMMARY:Длинное название, которое \r\n продолжается на следующей строке\r\n"
+        "ATTENDEE:mailto:a@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    result = update_event_ics(folded, uid="f@x", fields={"location": "Зал"})
+    assert parse_ics_events(result)[0]["summary"] == (
+        "Длинное название, которое продолжается на следующей строке"
+    )
+    assert "ATTENDEE:mailto:a@example.com" in result
+
+    with pytest.raises(CalendarUsageError):
+        update_event_ics("не ICS", uid="f@x", fields={"summary": "S"})
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(folded, uid="missing@x", fields={"summary": "S"})
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(SAMPLE_ICS, uid="e@x", fields={"rrule": "freq=bad"})
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(SAMPLE_ICS, uid="e@x", fields={"all_day": "yes"})
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(SAMPLE_ICS, uid="e@x", fields={"reminders": (-1,)})
+
+
+def test_update_ics_all_day_override_with_date_only_recurrence_id():
+    ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        "BEGIN:VEVENT\r\nUID:rec@x\r\n"
+        "DTSTART;VALUE=DATE:20261201\r\nDTEND;VALUE=DATE:20261202\r\n"
+        "SUMMARY:Мастер\r\nATTENDEE;CN=Иван:mailto:ivan@example.com\r\n"
+        "RRULE:FREQ=WEEKLY\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n"
+        "TRIGGER:-PT15M\r\nDESCRIPTION:Мастер\r\nEND:VALARM\r\n"
+        "END:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:rec@x\r\n"
+        "RECURRENCE-ID;VALUE=DATE:20261210\r\n"
+        "DTSTART;VALUE=DATE:20261210\r\nDTEND;VALUE=DATE:20261211\r\n"
+        "SUMMARY:Старый override\r\nX-OVERRIDE:CUSTOM\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    events = parse_ics_events(ics)
+    assert events[1]["recurrence_id"] == "2026-12-10"
+    result = update_event_ics(
+        ics,
+        uid="rec@x",
+        recurrence_id="2026-12-10",
+        fields={
+            "summary": "Новый override",
+            "start": "2026-12-12",
+            "end": "2026-12-14",
+            "all_day": True,
+        },
+    )
+    assert "RECURRENCE-ID;VALUE=DATE:20261210" in result
+    assert "SUMMARY:Новый override" in result
+    assert "SUMMARY:Мастер" in result
+    assert "SUMMARY:Старый override" not in result
+    assert "DTSTART;VALUE=DATE:20261212" in result
+    assert "DTEND;VALUE=DATE:20261214" in result
+    assert "ATTENDEE;CN=Иван:mailto:ivan@example.com" in result
+    assert "RRULE:FREQ=WEEKLY" in result
+    assert "X-OVERRIDE:CUSTOM" in result
+    assert "TRIGGER:-PT15M" in result
+    parsed = parse_ics_events(result)
+    assert len(parsed) == 2
+    assert parsed[0]["summary"] == "Мастер"
+    assert parsed[0]["start"] == "2026-12-01"
+    assert parsed[1]["summary"] == "Новый override"
+    assert parsed[1]["start"] == "2026-12-12"
+    assert parsed[1]["end"] == "2026-12-14"
+    # явно указанный отсутствующий экземпляр — ошибка, а не порча мастера
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(
+            ics, uid="rec@x", recurrence_id="2026-12-11", fields={"summary": "X"}
+        )
+
+
+def test_update_ics_strips_utf8_bom():
+    with_bom = "\ufeff" + SAMPLE_ICS
+    result = update_event_ics(
+        with_bom,
+        uid="e@x",
+        recurrence_id="2026-12-10 10:00",
+        fields={"summary": "После BOM"},
+    )
+    assert not result.startswith("\ufeff")
+    assert result.startswith("BEGIN:VCALENDAR")
+    assert "SUMMARY:После BOM" in result
+    assert "ATTENDEE;CN=Иван:mailto:ivan@example.com" in result
+    assert parse_ics_events(result)[0]["summary"] == "После BOM"
