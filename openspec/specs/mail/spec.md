@@ -152,20 +152,24 @@ best-effort `logout`. `list_folders()` SHALL возвращать список
 более `limit` сообщений новыми первыми. Критерии поиска MUST
 поддерживать `FROM/TO/SUBJECT/TEXT "…"`, `SINCE/BEFORE DD-Mon-YYYY`
 (месяцы — английская константа, ISO-дата проверяется), `UNSEEN`,
-`FLAGGED`; кавычки/CR/LF/NUL внутри аргументов MUST отвергаться.
-`fetch_message(folder, uid, max_bytes)` SHALL проверять uid по `^\d+$`,
-выбирать папку `readonly=True`, читать `BODY.PEEK[]` и при размере больше
-лимита MUST давать `MailRuntimeError("письмо больше лимита
-mail.max_message_bytes")`. `fetch_headers(folder, uid)` MUST читать
+`FLAGGED`; кавычки, обратный слэш, CR/LF/NUL внутри аргументов MUST
+отвергаться до запроса. `fetch_message(folder, uid, max_bytes)` SHALL
+проверять uid по `^\d+$`, выбирать папку `readonly=True`, читать
+`BODY.PEEK[]` и при размере больше лимита MUST давать
+`MailRuntimeError("письмо больше лимита mail.max_message_bytes")`.
+`fetch_headers(folder, uid)` MUST читать
 `BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES SUBJECT)]` readonly.
 `set_flag(folder, uid, flag)` SHALL ставить/снимать `\Seen`/`\Flagged`
-через `UID STORE +FLAGS/-FLAGS`, а `move(folder, uid, target)` — `UID
-COPY`, `UID STORE +FLAGS (\Deleted)` и `EXPUNGE`. Имя папки MUST
-кодироваться MUTF-7 в кавычках; `:`, кавычки, переводы строк и NUL в папке
-MUST отвергаться. Ошибки `imaplib.IMAP4.error`/`OSError`/`ssl.SSLError`/
-`TimeoutError`/`socket.timeout` MUST превращаться в `MailRuntimeError` с
-обобщённым текстом (вход — «IMAP: не удалось войти в аккаунт <name>», без
-ответа сервера и пароля).
+через `UID STORE +FLAGS/-FLAGS`. `move(folder, uid, target)` MUST
+переносить только указанный UID и MUST NOT вызывать папочный `EXPUNGE`:
+при capability `MOVE` выполняется `UID MOVE <uid> <папка>`, иначе при
+`UIDPLUS` — `UID COPY`, `UID STORE +FLAGS (\Deleted)` и `UID EXPUNGE <uid>`;
+без `MOVE`/`UIDPLUS` поднимается `MailRuntimeError` до `SELECT` без мутаций.
+Имя папки MUST кодироваться MUTF-7 в кавычках; `:`, кавычки, обратный
+слэш, переводы строк и NUL в папке MUST отвергаться. Ошибки
+`imaplib.IMAP4.error`/`OSError`/`ssl.SSLError`/`TimeoutError`/`socket.timeout`
+MUST превращаться в `MailRuntimeError` с обобщённым текстом (вход — «IMAP:
+не удалось войти в аккаунт <name>», без ответа сервера и пароля).
 
 #### Scenario: Простое чтение не ставит `\Seen`
 
@@ -175,12 +179,12 @@ MUST отвергаться. Ошибки `imaplib.IMAP4.error`/`OSError`/`ssl.S
 #### Scenario: Поиск с русскими месяцами и проверкой дат
 
 - **WHEN** критерии содержат `SINCE 01-Dec-2026`, `FROM "ivan@example.com"`, `UNSEEN`
-- **THEN** `UID SEARCH` получает эти токены; дата `2026-13-01` или кавычка/CR/LF/NUL в аргументе дают `MailUsageError` до запроса
+- **THEN** `UID SEARCH` получает эти токены; дата `2026-13-01` или кавычка/обратный слэш/CR/LF/NUL в аргументе дают `MailUsageError` до запроса
 
 #### Scenario: Явные операции записи
 
-- **WHEN** вызваны `set_flag(folder, uid, "seen")` и `move(folder, uid, "Archive")`
-- **THEN** отправляются `SELECT` с `readonly=False`, `UID STORE +FLAGS (\Seen)` и соответственно `UID COPY`, `UID STORE +FLAGS (\Deleted)`, `EXPUNGE`
+- **WHEN** вызваны `set_flag(folder, uid, "seen")` и `move(folder, uid, "Archive")` на сервере с `UIDPLUS` (или `MOVE`)
+- **THEN** отправляются `SELECT` с `readonly=False`, `UID STORE +FLAGS (\Seen)` и соответственно `UID COPY`, `UID STORE +FLAGS (\Deleted)`, `UID EXPUNGE <uid>` (или `UID MOVE`); папочный `EXPUNGE` не отправляется
 
 #### Scenario: Лимит размера письма
 
@@ -372,4 +376,24 @@ MUST NOT происходить.
 
 - **WHEN** значения не содержат `\` (например, `from_="ivan@example.com"`, папка «Входящие», токен `FROM "a@b.ru"`)
 - **THEN** проверки проходят, критерии и MUTF-7-имя папки формируются как раньше
+
+### Requirement: Безопасный перенос письма (MOVE/UIDPLUS)
+
+`MailImap.move` SHALL переносить только указанный UID и не вызывать папочный `EXPUNGE`. При поддержке сервером `MOVE` (RFC 6851) метод MUST выполнять `UID MOVE <uid> <папка>` без `COPY`/`STORE`/`EXPUNGE`. Иначе при поддержке `UIDPLUS` (RFC 4315) MUST выполняться `UID COPY` → `UID STORE <uid> +FLAGS (\Deleted)` → `UID EXPUNGE <uid>` строго для этого UID. Если сервер не поддерживает ни `MOVE`, ни `UIDPLUS` (или capabilities недоступны), метод MUST поднимать `MailRuntimeError` до `SELECT` без каких-либо мутаций. При частичном отказе (`COPY` успешен, `STORE`/`UID EXPUNGE`/`MOVE` нет) метод MUST поднимать `MailRuntimeError` без fallback на папочный `EXPUNGE`. Ответ `NO`, похожий на отсутствие целевой папки, даёт `MailUsageError`; прочие `NO` (занятость/неизвестная ошибка) — `MailRuntimeError`.
+
+#### Scenario: Сервер поддерживает MOVE
+- **WHEN** capability соединения содержит `MOVE` и выполняется `move("INBOX", "5", "Archive")`
+- **THEN** отправляется только `UID MOVE 5 "Archive"`, `COPY`/`STORE`/папочный `EXPUNGE` не вызываются
+
+#### Scenario: Сервер поддерживает UIDPLUS
+- **WHEN** `MOVE` отсутствует, а `UIDPLUS` есть
+- **THEN** выполняются `UID COPY`, `UID STORE +FLAGS (\Deleted)`, затем `UID EXPUNGE 5`; папочный `EXPUNGE` не вызывается и соседние `\Deleted`-письма не затрагиваются
+
+#### Scenario: Безопасных возможностей нет
+- **WHEN** сервер не поддерживает ни `MOVE`, ни `UIDPLUS`
+- **THEN** `move` поднимает `MailRuntimeError` до `SELECT`, не выполняя ни одной мутации
+
+#### Scenario: Частичный отказ и классификация NO
+- **WHEN** `COPY` успешен, а `STORE`/`UID EXPUNGE` вернул ошибку, либо `MOVE` вернул `NO`
+- **THEN** поднимается `MailRuntimeError` (или `MailUsageError` только при явном отсутствии папки), папочный `EXPUNGE` не вызывается
 

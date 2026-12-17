@@ -24,6 +24,8 @@
 - [x] T5. **Тесты и OpenSpec (M).** Обновлены/добавлены тесты mail, calendar,
   cron, cli, tasks, memory. OpenSpec change `prokop-audit-0240` (delta
   `mail`, `calendar`, `cron`, `tasks`, `memory`, `cli`) валиден.
-- [ ] T6. **Интегратор (M).** Версия/доки/CHANGELOG `0.24.0`, полный прогон,
-  ревью G4, мерж `feat/audit-fixes-0240`, архив change, `bench gate
+- [x] T6. **Интегратор (M).** Версия/доки/CHANGELOG `0.24.0`, полный прогон
+  (`5019 passed, 3 skipped`; известный флейк `test_skills_promote…` проходит
+  изолированно), ревью G4 (accept после приведения MODIFIED-дельт
+  cron/mail/calendar), мерж `feat/audit-fixes-0240`, архив change, `bench gate
   --publish`, тег `v0.24.0`, пуш, синхронизация LXC.
