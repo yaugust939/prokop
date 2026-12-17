@@ -349,6 +349,9 @@ class SessionRuntime:
                 hooks=self.hooks,
                 parent_turn_id=self.parent_turn_id,
                 depth=spec.depth,
+                reasoning_effort=getattr(
+                    getattr(self.config, "model", None), "reasoning_effort", None
+                ),
             )
         finally:
             reset_engine(token)

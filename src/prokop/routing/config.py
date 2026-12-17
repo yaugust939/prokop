@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from prokop.config import ConfigError
+from prokop.config import ConfigError, normalize_reasoning_effort
 from prokop.loop.errors import ErrorKind
 from prokop.routing.classifier import TASK_KINDS
 
@@ -232,14 +232,10 @@ class ModelSpecConfig:
                     f"router.models.{model_name}.temperature: ожидается конечное число"
                 )
 
-        effort_raw = data.get("reasoning_effort")
-        reasoning_effort: Optional[str] = None
-        if effort_raw is not None:
-            if not isinstance(effort_raw, str):
-                raise ConfigError(
-                    f"router.models.{model_name}.reasoning_effort: ожидается строка или null"
-                )
-            reasoning_effort = effort_raw.strip() or None
+        reasoning_effort = normalize_reasoning_effort(
+            data.get("reasoning_effort"),
+            label=f"router.models.{model_name}.reasoning_effort",
+        )
 
         return cls(
             name=model_name,

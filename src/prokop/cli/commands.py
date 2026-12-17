@@ -1356,6 +1356,9 @@ async def run_turn_once(
             turn_kwargs["learning"] = learning_hook
         if budgets is not None:
             turn_kwargs["budgets"] = budgets
+        model_reasoning_effort = getattr(config.model, "reasoning_effort", None)
+        if model_reasoning_effort is not None:
+            turn_kwargs["reasoning_effort"] = model_reasoning_effort
         turn = ctx.turn_factory(**turn_kwargs)
         token = bind_engine(runtime.engine) if runtime is not None else None
         try:

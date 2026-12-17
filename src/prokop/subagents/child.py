@@ -262,6 +262,7 @@ def build_child_turn(
     depth: Optional[int] = None,
     env: Optional[Any] = None,
     transport_factory: Optional[Any] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> AgentTurn:
     """Собрать изолированный ход ребёнка по его описанию.
 
@@ -392,6 +393,7 @@ def build_child_turn(
         source=platform_name,
         parent_turn_id=parent_turn_id,
         depth=child_depth,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -492,6 +494,7 @@ async def run_child(
     depth: Optional[int] = None,
     env: Optional[Any] = None,
     transport_factory: Optional[Any] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> SubagentResult:
     """Выполнить дочерний ход и вернуть самодостаточный результат.
 
@@ -523,6 +526,7 @@ async def run_child(
         depth=depth,
         env=env,
         transport_factory=transport_factory,
+        reasoning_effort=reasoning_effort,
     )
 
     try:
