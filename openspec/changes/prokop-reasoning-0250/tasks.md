@@ -25,6 +25,8 @@
 - [x] T5. **OpenSpec и тесты (M).** Change `prokop-reasoning-0250` (delta
   `providers`, `transport`, `agent-loop`, `cli`, `gateway`), полный прогон,
   `compileall`, `openspec validate --all --strict`.
-- [ ] T6. **Интегратор (M).** Версия/доки/CHANGELOG `0.25.0`, ревью G4,
-  мерж `feat/reasoning-0250`, архив change, `bench gate --publish`, тег
-  `v0.25.0`, пуш, синхронизация LXC.
+- [x] T6. **Интегратор (M).** Версия/доки/CHANGELOG `0.25.0`, ревью G4
+  (accept после исправления cli-дельты `router_config_from_dict` и добавления
+  тестов pass-through суб-агентов), мерж `feat/reasoning-0250`, архив change,
+  `bench gate --publish`, тег `v0.25.0`, пуш, синхронизация LXC; полный прогон
+  `5053 passed, 3 skipped` (`5056` собрано).
