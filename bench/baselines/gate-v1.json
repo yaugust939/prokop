@@ -1,9 +1,9 @@
 {
   "schema": "prokop-bench-gate-baseline/1",
   "label": "gate-v1",
-  "date": "2026-12-17T13:06:11+00:00",
-  "run_id": "20261217-160515",
-  "git_sha": "e28a53e1db33b686a4d5938ebbccca18ff5cdc50",
+  "date": "2026-12-17T14:12:53+00:00",
+  "run_id": "20261217-171205",
+  "git_sha": "6cc954f6b62dbc71a3b8702ab1813043d03e60f5",
   "taskset_sha256": "315cc1cd8a075a10b2f2fba43e7670d6142d9d02d2a99b0fc934927f80fb2224",
   "harness_sha256": "30c9c61ad51cb2d444d7dafae48b68724d228ad3add588c0f989aa0fb511bb3e",
   "agents": [
