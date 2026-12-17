@@ -7,6 +7,76 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-17
+
+### Добавлено
+
+- **OCR через DeepSeek OCR API (`prokop-ocr`, opt-in).** Новый пакет
+  `src/prokop/ocr/` и секция `ocr` (по умолчанию `enabled: false` — поведение
+  0.20.0 байт-в-байт): `OcrConfig` (frozen) и строгий
+  `ocr_config_from_dict` (`ConfigError` на не-словарь, неизвестный ключ,
+  включая `api_key`, неверные типы/диапазоны; ключ API — только имя
+  переменной окружения в `api_key_env`, по умолчанию `DEEPSEEK_API_KEY`).
+  `DeepSeekOcrEngine`: `POST {base_url}/tools/ocr` (multipart `file` +
+  `purpose`, `Authorization: Bearer <ключ из api_key_env>`), `base_url` по
+  умолчанию `https://api.deepseek.com/v1`, `purpose`
+  `text_recognition|rich_layout_recognition`, таймаут 180 с, `max_chars=12000`
+  (обрезка с `…`, флаг `truncated`), `max_file_bytes=100 MiB`,
+  `min_text_chars=20`, `fallback_vision=true`; разбор ответа 200 с ведущими
+  переводами строк: `pages[].text`, `page_count`, `pages`, `id`; error-in-200
+  разбирается безопасно; ретраи (2 повтора, backoff 1/3 с) только для
+  транзиентных 429/500/503/504, сетевых ошибок/таймаута и транзиентных
+  сообщений `error` (`temporarily unavailable`, `Internal Server Error`,
+  `gateway_timeout_error`, `service unavailable`); 400/402/408/413 и
+  «did not finish in time/within …» — без ретраев; `strip_layout_tokens`
+  убирает `<|ref|>…<|/ref|>` (оставляя текст), `<|box|>[[…]]<|/box|>` и
+  остальные `<|…|>`-теги; логи без ключа/байтов/текста, `CancelledError`
+  пробрасывается, `aclose()` закрывает только собственный HTTP-клиент.
+- **Интеграция в `MediaIngest` (`gateway/vision.py`).** Для `PHOTO`:
+  `fetch_attachment` → OCR (таймаут `timeout_s + 5`); если текста не меньше
+  `min_text_chars` — блок `[Текст на изображении: …]` (подпись сохраняется,
+  describer не вызывается); иначе/ошибка/пусто → при `fallback_vision` и
+  describer прежний `[Изображение: …]`, без describer — заглушка; подсказка
+  «таблиц/table/разметк/структур» в подписи переключает на
+  `rich_layout_recognition`; `ocr=None` — поведение 0.20.0 байт-в-байт.
+  Проводка `_build_gateway_runtime`/`gateway_run`: движок создаётся при
+  `ocr.enabled: true`, закрывается best-effort в `finally`.
+- **CLI `prokop ocr`.** `prokop ocr <file> [--layout] [--purpose
+  text_recognition|rich_layout_recognition] [--max-chars N] [--json]`:
+  требует `ocr.enabled: true`, ключ из окружения (`ocr.api_key_env`), проверки
+  файла/лимита/типа по расширению; коды 0/1; `--json` —
+  `{"ok": true, "purpose", "page_count", "text", "pages", "truncated"}` или
+  `{"ok": false, "error"}`.
+- **Тулсет `ocr`.** `includes: ["core"]`, инструмент
+  `ocr_recognize(path, purpose?, max_chars?)` (не в `DEFAULT_ENABLED`; путь
+  только внутри `workspace_root()`, denylist секретов, лимит
+  `max_file_bytes`); при `ocr.enabled=false` — JSON `{"error": ...}`, ошибки —
+  JSON без исключений; `build_toolbelt(Config())` не изменился.
+
+### Тесты
+
+- `test_ocr_config.py`, `test_ocr_engine.py` (MockTransport: multipart,
+  заголовок, error-in-200, ретраи/без ретраев, лимиты, логи без секретов,
+  `aclose`), `test_ocr_cli.py`, `test_ocr_tool.py`, дополнения
+  `test_gateway_vision.py` (OCR/fallback/hint/MAX MockTransport) и
+  `test_gateway_wiring.py`. Полный прогон — **4306 passed, 3 skipped,
+  0 failed** (собрано 4309; +142 к 0.20.0), без сети. OpenSpec: 35/0 valid.
+
+### Ограничения (0.21.0)
+
+- OCR работает только при `ocr.enabled: true`; по умолчанию выключен.
+- PDF/DOCX/PPTX и изображения (PNG/JPEG/WebP/GIF/BMP/TIFF) — по
+  возможностям DeepSeek OCR API (лимиты: файл ≤ 100 MiB, ≤ 1000 страниц,
+  ≤ 180 с, 15 параллельных; цена $0.225 / 1000 страниц — тариф провайдера, не
+  наши расчёты).
+- Данные уходят в DeepSeek (вне РФ): для РФ-контура оставлять vision
+  GigaChat/локальные варианты (Tesseract/веса DeepSeek-OCR) — вне 0.21.0.
+- `rich_layout_recognition` зависит от изображения: на скриншотах может
+  вернуть только image-бокс — проверять на документах/таблицах.
+- Один OCR-движок (`deepseek`), без кэша/дедупликации файлов.
+- Для вложений голоса/видео/документов в MAX OCR нет (только `PHOTO`);
+  MAX-медиа по-прежнему только `PHOTO`; `auxiliary.vision` не менялся.
+
 ## [0.20.0] - 2026-12-17
 
 ### Добавлено

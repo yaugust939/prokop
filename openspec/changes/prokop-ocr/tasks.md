@@ -47,7 +47,7 @@
   `python -m pytest tests -q`, `python -m compileall -q prokop`,
   `openspec validate --all --strict`.
 
-- [ ] T5. **Версия и доки 0.21.0 (M, следующая волна).**
+- [x] T5. **Версия и доки 0.21.0 (M, следующая волна).**
   `src/prokop/__init__.py` и `src/pyproject.toml` → `0.21.0`; раздел
   `CHANGELOG.md` (`[0.21.0]`); описание секции `ocr`, команды `prokop ocr` и
   тулсета `ocr` в `docs/GUIDE.md`, `README.md`, `docs/PRODUCT_SPEC.md`,

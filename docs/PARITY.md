@@ -6,7 +6,7 @@
 ## Метод
 
 - **prokop**: исходники `src/prokop` (~7.7 тыс. строк) и пакета доступа
-  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 4164 passed (3 skipped),
+  `src/prokop_access` (квоты/промо/планы — вне ядра, 0 портов), 4306 passed (3 skipped),
   поведенческие спеки в `openspec/specs`.
 - **Аналог**: публичная документация и агентский гайд зрелого
   аналогичного ядра (разделы возможностей и платформы обмена сообщениями).
@@ -57,6 +57,7 @@
 | Слой безопасности/песочница | `security.md` | **частично закрыт**: слой политик (deny/allow для команд и путей, аудит, инспекция) + контейнерная изоляция исполнения команд (**opt-in**, 0.9.0: уровни `restricted`/`workspace`/`privileged`). Полной песочницы продукта (сеть/ФС/ресурсы для любых инструментов) нет | **P2** |
 | Checkpoints и откат | `checkpoints-and-rollback.md` | **закрыт**: `prokop checkpoints` — снимки путей, откат со страховочным снимком, потолки и игнорирование; инструмент `checkpoint` для агента | — |
 | Web-search / X-search / browser | `web-search.md`, `x-search.md`, `browser.md` | **частично (0.17.0)**: `web_search`/`web_fetch` (opt-in, `ddg`/`searxng`/`mojeek`/`brave`/`serpapi`, `browser` — Bing через Playwright extra `browser`, SSRF/pinned IP + `BrowserGuard`) и JS-рендер `fetch_render: off\|fallback\|always`, сборка документов HTML/PDF/DOCX; нет X-search, обхода капч/авторизации/соцсетей, истории поиска, пула браузерных контекстов и движков кроме Bing | **P2** (частично) |
+| OCR текста/таблиц и документов | `ocr` (DeepSeek OCR API) | **частично закрыт (0.21.0, opt-in `ocr.enabled: false`)**: `DeepSeekOcrEngine` (`POST {base_url}/tools/ocr`, multipart `file` + `purpose`, `purpose` `text_recognition\|rich_layout_recognition`, ретраи только транзиентных, `strip_layout_tokens`, `truncated`), `MediaIngest` для `PHOTO` MAX (`[Текст на изображении: …]`, fallback на vision), CLI `prokop ocr`, тулсет `ocr`/`ocr_recognize`; PDF/DOCX/PPTX и изображения PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям DeepSeek OCR API (100 MiB / 1000 страниц / 180 с / 15 параллельных; $0.225/1000 страниц); данные уходят в DeepSeek (вне РФ), локальный OCR (Tesseract/веса DeepSeek-OCR) и кэш/дедупликация вне 0.21.0; OCR только для `PHOTO` MAX | **P2** (частично) |
 | Vision / TTS / voice / wake-word / image-gen | 5 разделов | **частично (0.13.0 + 0.20.0)**: голос opt-in — STT/TTS `http` OpenAI-совместимый и `command`, `VoiceService`/`VoiceIngest`, входящий голос Telegram → транскрипт, CLI `voice transcribe|say`, чек `doctor`; **0.20.0 — vision для входящих фото MAX** (`MediaIngest` + `OpenAIVisionDescriber`, OpenAI-совместимый `image_url` data URL, конфиг `auxiliary.vision` с `api_key_env`, описание в тексте хода, заглушки без зрения/при сбое); нет ответа голосом в мессенджерах, MAX/VK аудио, микрофона/стриминга, wake-word; vision — только фото MAX (документы/видео/аудио нет), одно изображение на сообщение, нужен прокси для `gigachat` | **P2** (частично) |
 | Плагины и hooks | `plugins.md`, `hooks.md` | **частично (0.14.0)**: hooks-наблюдатели `on_tool_result`/`on_turn_end`/`on_session_end` из кода (асинхронная очередь, таймаут, слив, изоляция ошибок); `command`/`exec`/`plugins` из конфига не исполняются (предупреждение `doctor`); сторонние плагины — нет | **P2** (частично) |
 | API-server (OpenAI-совместимый) | `api-server.md` | нет | **P2** |

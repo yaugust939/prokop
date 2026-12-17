@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-4164 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+4306 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 4164 passed, 3 skipped
+cd src && python -m pytest tests -q      # 4306 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -108,6 +108,28 @@ off|fallback|always` (`fallback` рендерит браузером, тольк
 прокси и его `--check`, ключ в окружении и лог гейтвея (warning без токена и
 URL). Только `PHOTO`, одно изображение на сообщение; документы/видео/аудио
 MAX и голос MAX не поддерживаются.
+
+**Как Прокопий распознаёт текст на фото и в документах?**
+С 0.21.0 — через **DeepSeek OCR API** (опция **opt-in**, по умолчанию
+`ocr.enabled: false` — без неё поведение 0.20.0 байт-в-байт). Включите
+секцию `ocr` в профиле (`enabled: true`, `provider: deepseek`,
+`api_key_env: DEEPSEEK_API_KEY`, `base_url: https://api.deepseek.com/v1`,
+`timeout_s: 180`, `max_chars: 12000`, `purpose: text_recognition |
+rich_layout_recognition`, `fallback_vision: true`, `min_text_chars: 20`,
+`max_file_bytes: 104857600`) и задайте ключ в переменной окружения. Тогда
+входящее фото MAX (`PHOTO`) распознаётся: при тексте ≥ `min_text_chars` к
+ходу добавляется `[Текст на изображении: …]` (подпись сохраняется, vision
+не вызывается), иначе при `fallback_vision` — прежний
+`[Изображение: …]`. Вручную: `prokop ocr photo.webp --json`,
+`prokop ocr doc.pdf --json`, `prokop ocr table.png --layout`; агенту —
+инструмент `ocr_recognize` (тулсет `ocr`, `toolsets.enabled: [core, ocr]`).
+Форматы PDF/DOCX/PPTX и PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям
+DeepSeek OCR API; лимиты 100 MiB / 1000 страниц / 180 с, тариф провайдера
+$0.225/1000 страниц. **Файлы уходят в DeepSeek (вне РФ)** — для
+РФ-контура оставляйте vision GigaChat/локальные варианты вне 0.21.0.
+Ограничения: один движок, без кэша; `rich_layout_recognition` на
+скриншотах может вернуть только image-бокс; OCR только для `PHOTO` MAX;
+`auxiliary.vision` не менялся.
 
 **Почему бот не помнит прошлые сессии / что делал 3 дня назад?**
 Память 3.0 в 0.19.0 по умолчанию **выключена** (opt-in): включите

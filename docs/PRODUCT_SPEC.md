@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.20.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.21.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 4164 юнит-тестами (3 skipped, собрано 4167) и проверкой установки в контейнере.
+(`openspec/`), покрыто 4306 юнит-тестами (3 skipped, собрано 4309) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -296,6 +296,34 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `api_key_env`, дефолты `base_url`: `gigachat` → `http://127.0.0.1:8787/v1`,
   `openai-compatible`, `openrouter`; строгий разбор `auxiliary`), проводка
   `_build_gateway_runtime`/`gateway_run`.
+  В 0.21.0 (**OCR через DeepSeek OCR API**, `prokop-ocr`, **opt-in**):
+  секция `ocr` (`enabled: false` по умолчанию — поведение 0.20.0
+  байт-в-байт; `provider: deepseek`, `api_key_env: DEEPSEEK_API_KEY`,
+  `base_url: https://api.deepseek.com/v1`, `timeout_s: 180`, `max_chars:
+  12000`, `purpose: text_recognition|rich_layout_recognition`,
+  `fallback_vision: true`, `min_text_chars: 20`, `max_file_bytes: 104857600`;
+  строгий `OcrConfig`/`ocr_config_from_dict`, `api_key` в конфиге запрещён);
+  `DeepSeekOcrEngine` (`POST {base_url}/tools/ocr`, multipart `file` +
+  `purpose`, `Authorization: Bearer` из `api_key_env`, `pages[].text`,
+  `page_count`, `truncated`, error-in-200, ретраи только транзиентных
+  429/500/503/504/сеть/таймаут/сообщений, 400/402/408/413 и «did not
+  finish» без ретраев, `strip_layout_tokens`, без утечек ключа/байтов/
+  текста, `CancelledError` пробрасывается, `aclose` только своего клиента);
+  `MediaIngest` для `PHOTO`: fetch → OCR (таймаут `timeout_s + 5`) → при
+  тексте ≥ `min_text_chars` блок `[Текст на изображении: …]` (подпись
+  сохраняется, describer не вызывается), иначе/ошибка/пусто →
+  `fallback_vision` + describer → прежний `[Изображение: …]`, без describer —
+  заглушка; подсказка «таблиц/table/разметк/структур» → `rich_layout_
+  recognition`; `ocr=None` — поведение 0.20.0 байт-в-байт; проводка
+  `_build_gateway_runtime`/`gateway_run` (создание движка при
+  `ocr.enabled`, закрытие best-effort); CLI `prokop ocr <file> [--layout]
+  [--purpose …] [--max-chars N] [--json]` (требует `ocr.enabled: true`,
+  ключ из env, проверки файла/лимита, коды 0/1, JSON `ok/purpose/
+  page_count/text/pages/truncated` или `ok:false,error`); тулсет `ocr`
+  (`includes: ["core"]`, инструмент `ocr_recognize(path, purpose?,
+  max_chars?)`, не в `DEFAULT_ENABLED`, путь только в workspace + denylist
+  секретов + лимит, при `ocr.enabled=false` — JSON error, ошибки — JSON без
+  исключений; `build_toolbelt(Config())` не изменился).
 
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
@@ -334,7 +362,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 4164 юнит-теста passed (3 skipped, собрано 4167; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 4306 юнит-теста passed (3 skipped, собрано 4309; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -451,6 +479,18 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   провайдер `gigachat` требует поднятый OpenAI-совместимый прокси
   (`gigachat-proxy`) с поддержкой `image_url` data URL (`/v1/files` →
   `attachments`); сбои только warning без токена, query URL и содержимого.
+- OCR через DeepSeek OCR API (0.21.0, `prokop-ocr`, **opt-in**
+  `ocr.enabled: false`): OCR только при `ocr.enabled: true`; форматы
+  PDF/DOCX/PPTX и изображения PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям
+  DeepSeek OCR API (лимиты 100 MiB / 1000 страниц / 180 с / 15 параллельных;
+  цена $0.225/1000 страниц — тариф провайдера, не наши расчёты); данные
+  уходят в DeepSeek (вне РФ) — для РФ-контура оставлять vision
+  GigaChat/локальные варианты (Tesseract/веса DeepSeek-OCR) вне 0.21.0;
+  `rich_layout_recognition` зависит от изображения (на скриншотах может
+  вернуть только image-бокс — проверять на документах/таблицах); один
+  OCR-движок (`deepseek`), без кэша/дедупликации файлов; без OCR для
+  вложений голоса/видео/документов в MAX (только `PHOTO`); MAX-медиа
+  по-прежнему только `PHOTO`; `auxiliary.vision` не менялся.
 
 ## 8. Роадмап
 
@@ -634,6 +674,22 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   только `PHOTO`, одно изображение на сообщение, > 20 MiB не скачиваются,
   временный URL может истечь, vision — отдельный вызов модели, `gigachat`
   требует прокси с `image_url`. 4164 passed, 3 skipped.
+- **0.21** — OCR через DeepSeek OCR API (`prokop-ocr`, **opt-in**
+  `ocr.enabled: false`): `OcrConfig`/строгий разбор секции `ocr`,
+  `DeepSeekOcrEngine` (`POST {base_url}/tools/ocr`, multipart `file` +
+  `purpose`, `purpose` `text_recognition|rich_layout_recognition`,
+  ретраи только транзиентных, `strip_layout_tokens`, `truncated`),
+  интеграция в `MediaIngest` для `PHOTO` (`[Текст на изображении: …]`,
+  fallback vision, подсказка «таблица» → `rich_layout_recognition`,
+  `ocr=None` — 0.20.0 байт-в-байт), проводка
+  `_build_gateway_runtime`/`gateway_run`, CLI `prokop ocr`, тулсет `ocr` и
+  инструмент `ocr_recognize`. Ограничения: OCR только при `ocr.enabled:
+  true`; форматы и лимиты — по возможностям DeepSeek OCR API (100 MiB /
+  1000 страниц / 180 с / 15 параллельных; $0.225/1000 страниц — тариф
+  провайдера); данные уходят в DeepSeek (вне РФ) — локальные варианты
+  (Tesseract/DeepSeek-OCR веса) вне 0.21.0; один движок, без кэша; OCR
+  только для `PHOTO` MAX; `auxiliary.vision` не менялся. 4306 passed,
+  3 skipped (собрано 4309).
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

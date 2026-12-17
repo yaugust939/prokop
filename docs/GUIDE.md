@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.20.0
+python -c "import prokop; print(prokop.__version__)"   # 0.21.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -1010,7 +1010,9 @@ prokop skills list --json      # в списке появится max-community
 или вывод `gateway run`) содержит `bot_added`/`bot_removed` и ошибки
 доставки; `prokop doctor` проверяет конфигурацию без сети. В 0.20.0 входящие
 фото MAX скачиваются и описываются через `auxiliary.vision` (см. ниже);
-документы/видео/аудио MAX во зрение не идут, голос MAX — `unsupported`.
+в 0.21.0 опционально включается OCR (см. «OCR (распознавание текста и
+таблиц, 0.21.0, opt-in)» ниже); документы/видео/аудио MAX во зрение не идут,
+голос MAX — `unsupported`.
 
 #### MAX: входящие фото и зрение (0.20.0)
 
@@ -1073,6 +1075,117 @@ auxiliary:
 изображение на сообщение); файлы > 20 MiB не скачиваются. Зрение — отдельный
 вызов модели: токены и биллинг на стороне vision-провайдера. Сбои пишутся в
 лог warning без токена бота, query URL и содержимого изображения.
+
+#### OCR (распознавание текста и таблиц, 0.21.0, opt-in)
+
+**Как работает.** OCR выключен по умолчанию (`ocr.enabled: false`) — без
+секции `ocr` поведение 0.20.0 сохраняется байт-в-байт. При
+`ocr.enabled: true` входящее фото MAX (`PHOTO`) в `MediaIngest` идёт по
+цепочке: скачивание вложения (`fetch_attachment`) → `DeepSeekOcrEngine`
+(`POST {base_url}/tools/ocr`, multipart `file` + `purpose`,
+`Authorization: Bearer <ключ из api_key_env>`, таймаут 180 с, общий таймаут
+вызова `timeout_s + 5`) → если текста не меньше `min_text_chars`, к тексту
+хода дописывается блок `[Текст на изображении: <текст>]` (подпись
+пользователя сохраняется, vision-describer не вызывается). Если OCR пуст,
+текст короче порога или произошёл сбой — при `fallback_vision: true` и
+настроенном `auxiliary.vision` работает прежний путь
+`[Изображение: <описание>]`, иначе — честная заглушка 0.20.0. Если в
+подписи пользователя есть «таблиц/table/разметк/структур», запрос уходит в
+режим `rich_layout_recognition`. Тип события остаётся `PHOTO`.
+
+**Конфиг `ocr` (полный, с дефолтами).**
+
+```yaml
+# ~/.prokop/<профиль>/config.yaml
+ocr:
+  enabled: true                   # по умолчанию false — OCR выключен
+  provider: deepseek              # пока только deepseek
+  api_key_env: DEEPSEEK_API_KEY   # только имя переменной окружения, не ключ
+  base_url: https://api.deepseek.com/v1
+  timeout_s: 180                  # 10..3600 секунд
+  max_chars: 12000                # 200..200000, обрезка с «…» и truncated
+  purpose: text_recognition       # text_recognition | rich_layout_recognition
+  fallback_vision: true           # при сбое/пустом OCR — auxiliary.vision
+  min_text_chars: 20              # 0..100000 — порог полезного текста
+  max_file_bytes: 104857600       # 1 MiB..100 MiB (по умолчанию 100 MiB)
+```
+
+Разбор секции строгий: неизвестный ключ (включая `api_key`), не-словарь,
+неверный тип или значение вне диапазона → `ConfigError`. Ключ API в
+конфиге не хранится — только имя переменной окружения; ключ должен быть
+задан в окружении процесса (`DEEPSEEK_API_KEY` уже используется для модели).
+
+**Режимы `purpose`.** По умолчанию `text_recognition` — текст по страницам
+(может содержать markdown/строки таблиц). `rich_layout_recognition` —
+разметка с `<|ref|>…<|/ref|><|box|>[[x1,y1,x2,y2]]<|/box|>`: движок сам
+вычищает теги и координаты (`strip_layout_tokens`), в результат попадает
+только текст. Режим разметки нужен для документов и таблиц; на скриншотах
+он может вернуть только image-бокс — проверяйте на своих файлах. В
+MediaIngest режим переключается подсказкой «таблица» в подписи, в CLI —
+флагом `--layout` или `--purpose`.
+
+**CLI `prokop ocr`.**
+
+```bash
+export DEEPSEEK_API_KEY=sk-...           # ключ из ocr.api_key_env
+prokop ocr photo.webp --json             # {"ok": true, "purpose", "page_count", "text", "pages", "truncated"}
+prokop ocr doc.pdf --json                # PDF/DOCX/PPTX — по возможностям DeepSeek OCR API
+prokop ocr table.png --layout            # rich_layout_recognition (разметка/таблицы)
+prokop ocr photo.webp --purpose text_recognition --max-chars 4000
+```
+
+Требует `ocr.enabled: true` (иначе код 1, «OCR выключен: ocr.enabled:
+false»), ключ из переменной окружения (иначе код 1 с именем переменной),
+файл существует, обычный и не больше `max_file_bytes`; `content-type`
+определяется по расширению (`.webp`→`image/webp`, `.png`, `.jpg/.jpeg`,
+`.pdf`, `.docx`, `.pptx` и др.). Коды: `0` — успех, `1` — выключен/нет
+ключа/файл/лимит/ошибка OCR. `--json` при успехе отдаёт
+`{"ok": true, "purpose", "page_count", "text", "pages", "truncated"}`, при
+сбое — `{"ok": false, "error": "..."}`.
+
+**Инструмент `ocr_recognize` (тулсет `ocr`).** Тулсет `ocr`
+(`includes: ["core"]`, инструмент `ocr_recognize(path, purpose?, max_chars?)`)
+не входит в `DEFAULT_ENABLED` — включите явно:
+
+```yaml
+toolsets:
+  enabled: [core, ocr]
+```
+
+Путь — только внутри рабочей области (`workspace_root()`), без `..` и NUL,
+файл существует, не секретный (`.env`, `id_rsa`, `*secret*`/`*password*` и
+т. п.) и не больше `max_file_bytes`. Ответ — JSON-строка:
+`{"ok": true, "purpose", "page_count", "text", "pages", "truncated"}` или
+`{"error": "..."}` (исключения наружу не выходят). При `ocr.enabled=false` —
+`{"error": "OCR выключен: ocr.enabled: false"}`. `build_toolbelt(Config())`
+без изменений.
+
+**Лимиты, стоимость, приватность.** DeepSeek OCR API: файл ≤ 100 MiB,
+≤ 1000 страниц, загрузка ≤ 120 с, обработка ≤ 180 с, 15 параллельных
+запросов; поддерживаются PDF/DOC/DOCX/PPT/PPTX и изображения
+PNG/JPEG/WebP/GIF/BMP/TIFF (MAX CDN отдаёт `image/webp` — идёт напрямую).
+Тариф провайдера — $0.225 за 1000 страниц (не наши расчёты). **Файлы
+уходят в DeepSeek (вне РФ)** — для РФ-контура оставляйте vision
+GigaChat/локальные варианты (Tesseract/веса DeepSeek-OCR) вне 0.21.0.
+Ключ, байты файла и текст страниц не логируются; транзиентные сбои
+(429/500/503/504, сеть, таймаут, временная недоступность) повторяются 2
+раза с backoff 1/3 с, 400/402/408/413 и «did not finish» — без ретраев.
+
+**Диагностика.** «OCR выключен: ocr.enabled: false» — включите
+`ocr.enabled: true`; «нет ключа OCR: задайте переменную окружения
+DEEPSEEK_API_KEY» — экспортируйте ключ или укажите другое имя в
+`ocr.api_key_env`; `{"ok": false, "error": "OCR не вернул текст ..."}` —
+HTTP-ошибка/пустой ответ/превышен лимит (в логе warning со статусом, без
+секретов и содержимого); если фото в MAX получает `[Изображение: …]` или
+заглушку вместо текста — OCR вернул меньше `min_text_chars` или упал, и
+сработал `fallback_vision`. Тесты для проверки конфига — без сети.
+
+**Ограничения 0.21.0.** OCR только при `ocr.enabled: true`; форматы — по
+возможностям DeepSeek OCR API; данные уходят в DeepSeek (вне РФ); один
+движок (`deepseek`), без кэша/дедупликации файлов; `rich_layout_recognition`
+зависит от изображения (на скриншотах может вернуть только image-бокс);
+OCR для вложений голоса/видео/документов в MAX нет (только `PHOTO`);
+MAX-медиа по-прежнему только `PHOTO`; `auxiliary.vision` не менялся.
 
 ### Голос (STT/TTS, opt-in)
 
@@ -1932,7 +2045,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 4164 passed, 3 skipped
+python -m pytest tests -q        # 4306 passed, 3 skipped (собрано 4309)
 ```
 
 ## 7. Устранение неполадок

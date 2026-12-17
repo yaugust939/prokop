@@ -184,6 +184,32 @@
 > временный URL может истечь, vision — отдельный вызов модели, `gigachat`
 > требует прокси с поддержкой `image_url`. **4164 passed, 3 skipped**
 > (собрано 4167).
+>
+> **Примечание (2026-12-17, релиз 0.21.0):** **OCR через DeepSeek OCR API**
+> сделан (`prokop-ocr`, opt-in `ocr.enabled: false` — поведение 0.20.0
+> байт-в-байт): секция `ocr` (строгий `OcrConfig`, `provider: deepseek`,
+> `api_key_env: DEEPSEEK_API_KEY`, `base_url: https://api.deepseek.com/v1`,
+> `timeout_s: 180`, `max_chars: 12000`, `purpose: text_recognition|
+> rich_layout_recognition`, `fallback_vision: true`, `min_text_chars: 20`,
+> `max_file_bytes: 104857600`), `DeepSeekOcrEngine` (`POST
+> {base_url}/tools/ocr`, multipart `file` + `purpose`, `Authorization:
+> Bearer` из окружения, `pages[].text`/`page_count`/`truncated`,
+> error-in-200, ретраи только транзиентных, `strip_layout_tokens`, логи без
+> ключа/байтов/текста, `aclose` только своего клиента); интеграция в
+> `MediaIngest` для `PHOTO` (`fetch_attachment` → OCR → `[Текст на
+> изображении: …]` с сохранением подписи и без describer; fallback на
+> `[Изображение: …]`; подсказка «таблица/table/разметка/структура» →
+> `rich_layout_recognition`; `ocr=None` — 0.20.0 байт-в-байт), проводка
+> `_build_gateway_runtime`/`gateway_run`; CLI `prokop ocr <file> [--layout]
+> [--purpose …] [--max-chars N] [--json]`; тулсет `ocr` и инструмент
+> `ocr_recognize` (не в `DEFAULT_ENABLED`, workspace + denylist + лимит).
+> Вне 0.21.0: OCR только при `ocr.enabled: true`; форматы и лимиты — по
+> возможностям DeepSeek OCR API (100 MiB / 1000 страниц / 180 с / 15
+> параллельных; $0.225/1000 страниц — тариф провайдера); данные уходят в
+> DeepSeek (вне РФ) — для РФ-контура vision GigaChat/локальные варианты
+> (Tesseract/веса DeepSeek-OCR); один движок, без кэша/дедупликации; OCR
+> только для `PHOTO` MAX; `auxiliary.vision` не менялся. **4306 passed,
+> 3 skipped** (собрано 4309; +142 к 0.20.0).
 
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.

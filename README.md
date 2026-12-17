@@ -10,7 +10,7 @@
 терминальные бэкенды, гейтвей). Реализовано по поведенческой спецификации
 (OpenSpec) — интерфейс и контракты зафиксированы в [`openspec/`](openspec).
 
-**Версия:** 0.20.0 — MAX: входящие фото и зрение (`auxiliary.vision`).
+**Версия:** 0.21.0 — OCR через DeepSeek OCR API (`ocr`, opt-in).
 
 > **Паспорт проекта, ветки, дорожная карта и правила работы:** [`ПРОЕКТ.md`](ПРОЕКТ.md).
 > Две дорожки параллельно: движок (`docs/ROADMAP.md`, вехи M1–M4) и проверка
@@ -59,7 +59,10 @@
   `chat` с инструментом `send_file` и шаблон навыка `max-community`; в 0.18.1 —
   `format: "markdown"` в `send_text` (нативная разметка MAX); в 0.20.0 —
   входящие фото MAX (`fetch_attachment`, `MediaIngest`) и зрение через
-  OpenAI-совместимый `auxiliary.vision`; без него — честная заглушка;
+  OpenAI-совместимый `auxiliary.vision`; без него — честная заглушка; в
+  0.21.0 — **OCR через DeepSeek OCR API** (`ocr`, opt-in, `enabled: false` по
+  умолчанию): `prokop ocr`, инструмент `ocr_recognize` (тулсет `ocr`),
+  входящие фото MAX → `[Текст на изображении: …]` с fallback на vision;
 - `tasks` — Task Engine (0.15.0, **opt-in**): очередь задач профиля
   (`<профиль>/tasks/`), 9 статусов и жёсткая таблица переходов, зависимости
   `needs` (DAG), один ход на задачу (`executor: turn`), lease/recover, CLI
@@ -725,6 +728,47 @@ prokop gateway status --json
   скачиваются; временный URL MAX может истечь; vision — отдельный вызов
   модели (токены/биллинг). Подробнее — `docs/GUIDE.md`.
 
+### OCR: текст и таблицы с фото и документов (0.21.0, opt-in)
+
+- **Что это.** Распознавание текста и таблиц через DeepSeek OCR API
+  (`POST {base_url}/tools/ocr`, ключ из `DEEPSEEK_API_KEY`). Опция
+  **выключена по умолчанию** (`ocr.enabled: false`) — без секции `ocr`
+  поведение 0.20.0 байт-в-байт. Фото MAX: `PHOTO` → скачивание → OCR →
+  `[Текст на изображении: <текст>]` (подпись сохраняется, vision не
+  вызывается); при пустом/коротком/сбойном OCR и `fallback_vision: true` —
+  прежний `[Изображение: <описание>]`. Подсказка «таблица/table/разметка/
+  структура» в подписи включает `rich_layout_recognition`.
+- **Конфиг `ocr`:**
+  ```yaml
+  ocr:
+    enabled: true
+    provider: deepseek
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api.deepseek.com/v1
+    timeout_s: 180
+    max_chars: 12000
+    purpose: text_recognition       # или rich_layout_recognition
+    fallback_vision: true
+    min_text_chars: 20
+    max_file_bytes: 104857600
+  ```
+- **CLI и инструмент.**
+  ```bash
+  prokop ocr photo.webp --json       # {"ok": true, "purpose", "page_count", "text", "pages", "truncated"}
+  prokop ocr doc.pdf --json
+  prokop ocr table.png --layout      # rich_layout_recognition
+  ```
+  Тулсет `ocr` (`toolsets.enabled: [core, ocr]`) даёт инструмент
+  `ocr_recognize(path, purpose?, max_chars?)`: путь только внутри рабочей
+  области, denylist секретов, лимит размера, ошибки — JSON.
+- **Границы.** Поддерживаются PDF/DOCX/PPTX и изображения
+  PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям DeepSeek OCR API (файл
+  ≤ 100 MiB, ≤ 1000 страниц, ≤ 180 с, тариф провайдера $0.225/1000
+  страниц). **Данные уходят в DeepSeek (вне РФ)** — для РФ-контура
+  остаются vision GigaChat и локальные варианты вне 0.21.0. Один движок
+  (`deepseek`), без кэша/дедупликации; OCR только для `PHOTO` MAX;
+  `auxiliary.vision` не менялся. Подробнее — `docs/GUIDE.md`.
+
 ## Политики безопасности
 
 Правила задаются в профиле, решения принимаются в одной точке, каждое решение
@@ -837,7 +881,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **4164 passed**, 3 skipped (собрано 4167; на Linux/macOS — 2 skipped).
+На момент публикации — **4306 passed**, 3 skipped (собрано 4309; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 
