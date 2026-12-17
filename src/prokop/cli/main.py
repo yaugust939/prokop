@@ -15,7 +15,7 @@ import sys
 from typing import Any, Optional, Sequence
 
 from prokop import __version__
-from prokop.cli import commands, docs_cmd, tasks_cmd
+from prokop.cli import calendar_cmd, commands, docs_cmd, mail_cmd, tasks_cmd
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context, Result
 from prokop.cli.stdio import configure_stdio
 from prokop.config import ConfigError
@@ -464,6 +464,186 @@ def build_parser() -> argparse.ArgumentParser:
         help="максимум символов текста в результате",
     )
     _add_json_flag(ocr_p)
+
+    # mail: почта (IMAP/SMTP, opt-in)
+    mail_p = sub.add_parser("mail", help="почта: аккаунты, папки, письма, отправка")
+    mail_sub = mail_p.add_subparsers(dest="mail_command", metavar="<подкоманда>")
+    mail_accounts_p = mail_sub.add_parser(
+        "accounts", help="аккаунты из mail.json (без сети)"
+    )
+    _add_json_flag(mail_accounts_p)
+    mail_folders_p = mail_sub.add_parser("folders", help="папки IMAP-аккаунта")
+    mail_folders_p.add_argument("--account", default=None, help="имя аккаунта")
+    _add_json_flag(mail_folders_p)
+    mail_list_p = mail_sub.add_parser("list", help="последние письма папки")
+    mail_list_p.add_argument("--account", default=None, help="имя аккаунта")
+    mail_list_p.add_argument(
+        "--folder", default="INBOX", help="папка IMAP (по умолчанию INBOX)"
+    )
+    mail_list_p.add_argument(
+        "--limit", type=int, default=None, help="сколько писем вернуть"
+    )
+    mail_list_p.add_argument(
+        "--unread", action="store_true", help="только непрочитанные"
+    )
+    _add_json_flag(mail_list_p)
+    mail_search_p = mail_sub.add_parser("search", help="поиск писем")
+    mail_search_p.add_argument("--account", default=None, help="имя аккаунта")
+    mail_search_p.add_argument(
+        "--folder", default="INBOX", help="папка IMAP (по умолчанию INBOX)"
+    )
+    mail_search_p.add_argument("--text", default=None, help="поиск по тексту")
+    mail_search_p.add_argument("--from", dest="from_addr", default=None, help="от кого")
+    mail_search_p.add_argument("--to", dest="to_addr", default=None, help="кому")
+    mail_search_p.add_argument("--subject", default=None, help="тема")
+    mail_search_p.add_argument(
+        "--since", default=None, help="письма с даты (YYYY-MM-DD)"
+    )
+    mail_search_p.add_argument(
+        "--before", default=None, help="письма до даты (YYYY-MM-DD)"
+    )
+    mail_search_p.add_argument(
+        "--unread", action="store_true", help="только непрочитанные"
+    )
+    mail_search_p.add_argument(
+        "--flagged", action="store_true", help="только помеченные флажком"
+    )
+    mail_search_p.add_argument(
+        "--limit", type=int, default=None, help="сколько писем вернуть"
+    )
+    _add_json_flag(mail_search_p)
+    mail_read_p = mail_sub.add_parser("read", help="прочитать письмо (без \\Seen)")
+    mail_read_p.add_argument("uid", help="UID письма")
+    mail_read_p.add_argument("--account", default=None, help="имя аккаунта")
+    mail_read_p.add_argument(
+        "--folder", default="INBOX", help="папка IMAP (по умолчанию INBOX)"
+    )
+    mail_read_p.add_argument(
+        "--max-chars", dest="max_chars", type=int, default=None,
+        help="максимум символов текста",
+    )
+    _add_json_flag(mail_read_p)
+    mail_flag_p = mail_sub.add_parser("flag", help="поставить/снять флаг письма")
+    mail_flag_p.add_argument("uid", help="UID письма")
+    mail_flag_p.add_argument(
+        "flag", choices=("seen", "unseen", "flagged", "unflagged"),
+        help="какой флаг изменить",
+    )
+    mail_flag_p.add_argument("--account", default=None, help="имя аккаунта")
+    mail_flag_p.add_argument(
+        "--folder", default="INBOX", help="папка IMAP (по умолчанию INBOX)"
+    )
+    _add_json_flag(mail_flag_p)
+    mail_send_p = mail_sub.add_parser("send", help="отправить письмо")
+    mail_send_p.add_argument("--to", required=True, help="адрес получателя")
+    mail_send_p.add_argument("--cc", default="", help="копия")
+    mail_send_p.add_argument("--bcc", default="", help="скрытая копия")
+    mail_send_p.add_argument("--subject", required=True, help="тема письма")
+    mail_send_body = mail_send_p.add_mutually_exclusive_group(required=True)
+    mail_send_body.add_argument("--text", default=None, help="текст письма")
+    mail_send_body.add_argument(
+        "--text-file", dest="text_file", default=None,
+        help="файл с текстом внутри рабочей области",
+    )
+    mail_send_p.add_argument(
+        "--attach", action="append", default=None, metavar="PATH",
+        help="вложение внутри рабочей области (можно несколько раз)",
+    )
+    mail_send_p.add_argument(
+        "--reply-to-uid", dest="reply_to_uid", default=None,
+        help="UID письма, на которое отвечаем",
+    )
+    mail_send_p.add_argument(
+        "--folder", default="INBOX", help="папка исходного письма (по умолчанию INBOX)"
+    )
+    mail_send_p.add_argument("--account", default=None, help="имя аккаунта")
+    _add_json_flag(mail_send_p)
+
+    # calendar: Яндекс.Календарь (CalDAV, opt-in)
+    calendar_p = sub.add_parser(
+        "calendar", help="календарь: список, события, создание и правка (opt-in)"
+    )
+    calendar_sub = calendar_p.add_subparsers(
+        dest="calendar_command", metavar="<подкоманда>"
+    )
+    calendar_list_p = calendar_sub.add_parser("list", help="календари событий")
+    _add_json_flag(calendar_list_p)
+    calendar_events_p = calendar_sub.add_parser("events", help="события за период")
+    calendar_events_p.add_argument(
+        "--calendar", default=None, help="имя или id календаря"
+    )
+    calendar_events_p.add_argument(
+        "--from", dest="date_from", default=None, help="дата начала (YYYY-MM-DD)"
+    )
+    calendar_events_p.add_argument(
+        "--to", dest="date_to", default=None, help="дата конца (YYYY-MM-DD)"
+    )
+    calendar_events_p.add_argument("--query", default="", help="подстрока поиска")
+    calendar_events_p.add_argument(
+        "--limit", type=int, default=None, help="сколько событий вернуть"
+    )
+    calendar_events_p.add_argument(
+        "--full", action="store_true", help="полные поля, включая описание"
+    )
+    _add_json_flag(calendar_events_p)
+    calendar_today_p = calendar_sub.add_parser("today", help="события на сегодня")
+    _add_json_flag(calendar_today_p)
+    calendar_week_p = calendar_sub.add_parser("week", help="события ближайших дней")
+    calendar_week_p.add_argument(
+        "--days", type=int, default=None, help="на сколько дней (1..60)"
+    )
+    _add_json_flag(calendar_week_p)
+    calendar_create_p = calendar_sub.add_parser("create", help="создать событие")
+    calendar_create_p.add_argument(
+        "--calendar", required=True, help="имя или id календаря"
+    )
+    calendar_create_p.add_argument("--summary", required=True, help="название события")
+    calendar_create_p.add_argument(
+        "--start", required=True, help="начало (YYYY-MM-DD или YYYY-MM-DD HH:MM)"
+    )
+    calendar_create_p.add_argument("--end", default=None, help="конец события")
+    calendar_create_p.add_argument(
+        "--all-day", dest="all_day", action="store_true", help="событие на весь день"
+    )
+    calendar_create_p.add_argument("--description", default="", help="описание")
+    calendar_create_p.add_argument("--location", default="", help="место")
+    calendar_create_p.add_argument("--url", default="", help="ссылка")
+    calendar_create_p.add_argument("--rrule", default="", help="правило повторения")
+    calendar_create_p.add_argument(
+        "--remind", dest="reminders", action="append", type=int, default=None,
+        metavar="MIN", help="напомнить за N минут (можно несколько раз, до 5)",
+    )
+    calendar_create_p.add_argument("--uid", default=None, help="свой uid события")
+    _add_json_flag(calendar_create_p)
+    calendar_update_p = calendar_sub.add_parser("update", help="обновить событие")
+    calendar_update_p.add_argument("uid", help="uid события")
+    calendar_update_p.add_argument("--summary", default=None, help="название события")
+    calendar_update_p.add_argument("--start", default=None, help="начало события")
+    calendar_update_p.add_argument("--end", default=None, help="конец события")
+    calendar_update_allday = calendar_update_p.add_mutually_exclusive_group()
+    calendar_update_allday.add_argument(
+        "--all-day", dest="all_day", action="store_true", default=None,
+        help="сделать событие на весь день",
+    )
+    calendar_update_allday.add_argument(
+        "--no-all-day", dest="all_day", action="store_false",
+        help="сделать событие со временем",
+    )
+    calendar_update_p.add_argument("--description", default=None, help="описание")
+    calendar_update_p.add_argument("--location", default=None, help="место")
+    calendar_update_p.add_argument("--url", default=None, help="ссылка")
+    calendar_update_p.add_argument("--rrule", default=None, help="правило повторения")
+    calendar_update_p.add_argument(
+        "--remind", dest="reminders", action="append", type=int, default=None,
+        metavar="MIN", help="напомнить за N минут (можно несколько раз, до 5)",
+    )
+    _add_json_flag(calendar_update_p)
+    calendar_delete_p = calendar_sub.add_parser("delete", help="удалить событие")
+    calendar_delete_p.add_argument("uid", help="uid события")
+    calendar_delete_p.add_argument(
+        "--confirm", action="store_true", help="подтвердить необратимое удаление"
+    )
+    _add_json_flag(calendar_delete_p)
 
     # voice
     voice_p = sub.add_parser("voice", help="голос: распознавание и синтез речи (STT/TTS)")
@@ -950,6 +1130,128 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
             layout=bool(args.layout),
             max_chars=args.max_chars,
         )
+
+    if command == "mail":
+        sub = _require_subcommand(
+            args.mail_command,
+            "mail",
+            "accounts|folders|list|search|read <uid>|flag <uid> <флаг>|send",
+        )
+        if sub == "accounts":
+            return mail_cmd.mail_accounts(ctx)
+        if sub == "folders":
+            return mail_cmd.mail_folders(ctx, account=args.account)
+        if sub == "list":
+            return mail_cmd.mail_list(
+                ctx,
+                account=args.account,
+                folder=args.folder,
+                limit=args.limit,
+                unread=bool(args.unread),
+            )
+        if sub == "search":
+            return mail_cmd.mail_search(
+                ctx,
+                account=args.account,
+                folder=args.folder,
+                text=args.text,
+                from_addr=args.from_addr,
+                to_addr=args.to_addr,
+                subject=args.subject,
+                since=args.since,
+                before=args.before,
+                unread=bool(args.unread),
+                flagged=bool(args.flagged),
+                limit=args.limit,
+            )
+        if sub == "read":
+            return mail_cmd.mail_read(
+                ctx,
+                args.uid,
+                account=args.account,
+                folder=args.folder,
+                max_chars=args.max_chars,
+            )
+        if sub == "flag":
+            return mail_cmd.mail_flag(
+                ctx,
+                args.uid,
+                args.flag,
+                account=args.account,
+                folder=args.folder,
+            )
+        if sub == "send":
+            return mail_cmd.mail_send(
+                ctx,
+                to=args.to,
+                subject=args.subject,
+                text=args.text,
+                text_file=args.text_file,
+                cc=args.cc,
+                bcc=args.bcc,
+                attach=args.attach,
+                reply_to_uid=args.reply_to_uid,
+                folder=args.folder,
+                account=args.account,
+            )
+        raise CliError(f"неизвестная подкоманда mail {sub!r}", EXIT_USAGE)
+
+    if command == "calendar":
+        sub = _require_subcommand(
+            args.calendar_command,
+            "calendar",
+            "list|events|today|week|create|update <uid>|delete <uid> --confirm",
+        )
+        if sub == "list":
+            return calendar_cmd.calendar_list(ctx)
+        if sub == "events":
+            return calendar_cmd.calendar_events(
+                ctx,
+                calendar=args.calendar,
+                date_from=args.date_from,
+                date_to=args.date_to,
+                query=args.query,
+                limit=args.limit,
+                full=bool(args.full),
+            )
+        if sub == "today":
+            return calendar_cmd.calendar_today(ctx)
+        if sub == "week":
+            return calendar_cmd.calendar_week(ctx, days=args.days)
+        if sub == "create":
+            return calendar_cmd.calendar_create(
+                ctx,
+                calendar=args.calendar,
+                summary=args.summary,
+                start=args.start,
+                end=args.end,
+                all_day=bool(args.all_day),
+                description=args.description,
+                location=args.location,
+                url=args.url,
+                rrule=args.rrule,
+                reminders=args.reminders,
+                uid=args.uid,
+            )
+        if sub == "update":
+            return calendar_cmd.calendar_update(
+                ctx,
+                args.uid,
+                summary=args.summary,
+                start=args.start,
+                end=args.end,
+                all_day=args.all_day,
+                description=args.description,
+                location=args.location,
+                url=args.url,
+                rrule=args.rrule,
+                reminders=args.reminders,
+            )
+        if sub == "delete":
+            return calendar_cmd.calendar_delete(
+                ctx, args.uid, confirm=bool(args.confirm)
+            )
+        raise CliError(f"неизвестная подкоманда calendar {sub!r}", EXIT_USAGE)
 
     if command == "voice":
         sub = _require_subcommand(
