@@ -761,6 +761,30 @@ def test_move_command_failures_no_fallback_to_copy():
     assert conn2.expunges == 0
 
 
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        (("NO", [b"Mailbox is busy"]), MailRuntimeError),
+        (("NO", [b"Unknown error"]), MailRuntimeError),
+        (("NO", [b"Folder is locked"]), MailRuntimeError),
+        (("NO", [b"[TRYCREATE] no such mailbox"]), MailUsageError),
+        (("NO", [b"Mailbox does not exist"]), MailUsageError),
+        (("NO", [b"Mailbox doesn't exist"]), MailUsageError),
+        (("NO", [b"Folder not found"]), MailUsageError),
+        (("NO", ["Нет такой папки"]), MailUsageError),
+    ],
+)
+def test_move_move_no_classification_narrow(response, expected):
+    conn = FakeConnection()
+    conn.move_response = response
+    imap, _ = open_imap(conn)
+    with pytest.raises(expected):
+        with imap:
+            imap.move("INBOX", "5", "Archive")
+    assert [cmd for cmd, _ in conn.uid_calls] == ["MOVE"]
+    assert conn.expunges == 0
+
+
 def test_move_validation_and_missing_target():
     conn = FakeConnection()
     imap, _ = open_imap(conn)

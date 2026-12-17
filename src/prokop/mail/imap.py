@@ -741,14 +741,20 @@ class MailImap:
         haystack = " ".join(texts).casefold()
         markers = (
             "trycreate",
-            "mailbox",
-            "folder",
-            "no such",
+            "no such mailbox",
+            "no such folder",
+            "mailbox does not exist",
+            "mailbox doesn't exist",
+            "folder does not exist",
+            "folder doesn't exist",
+            "does not exist",
+            "doesn't exist",
             "not found",
             "nonexistent",
-            "does not exist",
-            "unknown",
-            "папк",
+            "non-existent",
+            "нет такой папки",
+            "папка не найдена",
+            "папки не существует",
         )
         return any(marker in haystack for marker in markers)
 

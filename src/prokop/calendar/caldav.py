@@ -712,7 +712,11 @@ class CalDavClient:
         if isinstance(raw_ics, str) and raw_ics.strip():
             try:
                 body_text = patch(raw_ics)
-            except (_IcsParseError, _IcsNotFoundError):
+            except _IcsNotFoundError:
+                raise CalendarRuntimeError(
+                    "CalDAV: событие или экземпляр (RECURRENCE-ID) не найден в ICS"
+                ) from None
+            except _IcsParseError:
                 body_text = None
         if body_text is None:
             resp = self._request("GET", href)
@@ -722,9 +726,13 @@ class CalDavClient:
                 )
             try:
                 body_text = patch(resp.text)
-            except (_IcsParseError, _IcsNotFoundError):
+            except _IcsParseError:
                 raise CalendarRuntimeError(
                     "CalDAV: не удалось разобрать ICS события"
+                ) from None
+            except _IcsNotFoundError:
+                raise CalendarRuntimeError(
+                    "CalDAV: событие или экземпляр (RECURRENCE-ID) не найден в ICS"
                 ) from None
 
         body = body_text.encode("utf-8")

@@ -731,6 +731,68 @@ def test_update_event_rejects_unsupported_field_without_requests(tmp_path: Path)
     assert requests == []
 
 
+def test_update_event_missing_event_in_raw_ics_no_get(tmp_path: Path):
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:other@x\r\nDTSTART:20261217T070000Z\r\n"
+        "DTEND:20261217T080000Z\r\nSUMMARY:Чужое\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    client, _store, _path = _make(tmp_path, handler)
+    event = {
+        "uid": "e@x",
+        "href": "/calends/1/events-abc/e.ics",
+        "etag": '"e1"',
+        "raw_ics": raw_ics,
+    }
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client.update_event(event, fields={"summary": "Новое"})
+    assert "не найден в ICS" in str(exc_info.value)
+    assert "разобрать" not in str(exc_info.value)
+    # событие не найдено в raw_ics — не маскируем под ошибку разбора и не делаем GET
+    assert requests == []
+
+    # отсутствующий экземпляр (RECURRENCE-ID) — та же понятная ошибка без GET
+    event_rec = dict(event)
+    event_rec["recurrence_id"] = "2026-12-10"
+    with pytest.raises(CalendarRuntimeError) as exc_info2:
+        client.update_event(event_rec, fields={"summary": "Новое"})
+    assert "не найден в ICS" in str(exc_info2.value)
+    assert requests == []
+
+
+def test_update_event_invalid_raw_ics_falls_back_to_get(tmp_path: Path):
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:e@x\r\nDTSTART:20261217T070000Z\r\nDTEND:20261217T080000Z\r\n"
+        "SUMMARY:С сервера\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, text=raw_ics)
+        return httpx.Response(200, headers={"ETag": '"e2"'})
+
+    client, _store, _path = _make(tmp_path, handler)
+    event = {
+        "uid": "e@x",
+        "href": "/calends/1/events-abc/e.ics",
+        "etag": '"e1"',
+        "raw_ics": "битый ICS без структуры",
+    }
+    client.update_event(event, fields={"summary": "Новое"})
+    assert [req.method for req in seen] == ["GET", "PUT"]
+    assert "SUMMARY:Новое" in seen[1].content.decode("utf-8")
+
+
 def test_update_event_dates_all_day_and_reminders(tmp_path: Path):
     raw_ics = (
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"

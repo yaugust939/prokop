@@ -503,6 +503,8 @@ class _IcsNotFoundError(CalendarUsageError):
 def _ics_logical_lines(text: str) -> list[str]:
     """Разбить ICS на логические строки (со склейками RFC 5545)."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.startswith("\ufeff"):
+        normalized = normalized[1:]
     physical = normalized.split("\n")
     if physical and physical[-1] == "":
         physical.pop()
@@ -534,7 +536,7 @@ def _ics_event_spans(groups: list[str]) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     seen_vcalendar = False
     for idx, raw in enumerate(groups):
-        upper = _unfold_group(raw).strip().upper()
+        upper = _unfold_group(raw).lstrip("\ufeff").strip().upper()
         if upper.startswith("BEGIN:"):
             name = upper[6:].strip()
             if name == "VCALENDAR":
@@ -601,6 +603,11 @@ def _normalize_recurrence_value(
     parsed, _all_day = _parse_ics_dt(text, {})
     if parsed:
         return parsed
+    # date-only значение (как возвращает parse_ics_events) не должно
+    # превращаться в "YYYY-MM-DD 00:00" — иначе не совпадёт с all-day
+    # RECURRENCE-ID;VALUE=DATE.
+    if _DATE_RE.match(text):
+        return text
     try:
         return fmt_local(parse_dt(text))
     except CalendarUsageError:

@@ -530,3 +530,71 @@ def test_update_ics_folded_and_errors():
         update_event_ics(SAMPLE_ICS, uid="e@x", fields={"all_day": "yes"})
     with pytest.raises(CalendarUsageError):
         update_event_ics(SAMPLE_ICS, uid="e@x", fields={"reminders": (-1,)})
+
+
+def test_update_ics_all_day_override_with_date_only_recurrence_id():
+    ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        "BEGIN:VEVENT\r\nUID:rec@x\r\n"
+        "DTSTART;VALUE=DATE:20261201\r\nDTEND;VALUE=DATE:20261202\r\n"
+        "SUMMARY:Мастер\r\nATTENDEE;CN=Иван:mailto:ivan@example.com\r\n"
+        "RRULE:FREQ=WEEKLY\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n"
+        "TRIGGER:-PT15M\r\nDESCRIPTION:Мастер\r\nEND:VALARM\r\n"
+        "END:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:rec@x\r\n"
+        "RECURRENCE-ID;VALUE=DATE:20261210\r\n"
+        "DTSTART;VALUE=DATE:20261210\r\nDTEND;VALUE=DATE:20261211\r\n"
+        "SUMMARY:Старый override\r\nX-OVERRIDE:CUSTOM\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    events = parse_ics_events(ics)
+    assert events[1]["recurrence_id"] == "2026-12-10"
+    result = update_event_ics(
+        ics,
+        uid="rec@x",
+        recurrence_id="2026-12-10",
+        fields={
+            "summary": "Новый override",
+            "start": "2026-12-12",
+            "end": "2026-12-14",
+            "all_day": True,
+        },
+    )
+    assert "RECURRENCE-ID;VALUE=DATE:20261210" in result
+    assert "SUMMARY:Новый override" in result
+    assert "SUMMARY:Мастер" in result
+    assert "SUMMARY:Старый override" not in result
+    assert "DTSTART;VALUE=DATE:20261212" in result
+    assert "DTEND;VALUE=DATE:20261214" in result
+    assert "ATTENDEE;CN=Иван:mailto:ivan@example.com" in result
+    assert "RRULE:FREQ=WEEKLY" in result
+    assert "X-OVERRIDE:CUSTOM" in result
+    assert "TRIGGER:-PT15M" in result
+    parsed = parse_ics_events(result)
+    assert len(parsed) == 2
+    assert parsed[0]["summary"] == "Мастер"
+    assert parsed[0]["start"] == "2026-12-01"
+    assert parsed[1]["summary"] == "Новый override"
+    assert parsed[1]["start"] == "2026-12-12"
+    assert parsed[1]["end"] == "2026-12-14"
+    # явно указанный отсутствующий экземпляр — ошибка, а не порча мастера
+    with pytest.raises(CalendarUsageError):
+        update_event_ics(
+            ics, uid="rec@x", recurrence_id="2026-12-11", fields={"summary": "X"}
+        )
+
+
+def test_update_ics_strips_utf8_bom():
+    with_bom = "\ufeff" + SAMPLE_ICS
+    result = update_event_ics(
+        with_bom,
+        uid="e@x",
+        recurrence_id="2026-12-10 10:00",
+        fields={"summary": "После BOM"},
+    )
+    assert not result.startswith("\ufeff")
+    assert result.startswith("BEGIN:VCALENDAR")
+    assert "SUMMARY:После BOM" in result
+    assert "ATTENDEE;CN=Иван:mailto:ivan@example.com" in result
+    assert parse_ics_events(result)[0]["summary"] == "После BOM"
