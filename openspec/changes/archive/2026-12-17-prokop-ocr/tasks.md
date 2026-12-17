@@ -54,7 +54,7 @@
   `docs/EVOLUTION.md`, `docs/ROADMAP.md`, `docs/PARITY.md`, `docs/FAQ.md`,
   `BACKLOG.md`; актуальные счётчики тестов.
 
-- [ ] T6. **Интегратор (M).** Лайв-проверка DeepSeek OCR API на LXC: включить
+- [x] T6. **Интегратор (M).** Лайв-проверка DeepSeek OCR API на LXC: включить
   `ocr.enabled: true` в `max-test/config.yaml`, перезапустить гейтвей,
   прогнать `prokop ocr` на фото монитора (webp) и фото-таблице, сравнить
   `text_recognition` vs `rich_layout_recognition`; мерж `feat/ocr`,
