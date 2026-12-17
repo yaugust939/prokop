@@ -5862,7 +5862,11 @@ def _build_vision_describer(config: Config) -> Optional[OpenAIVisionDescriber]:
     api_key = os.environ.get(api_key_env) if api_key_env else None
     timeout = getattr(aux, "timeout", None) or 90.0
     return OpenAIVisionDescriber(
-        str(base_url), str(model), api_key=api_key, timeout=float(timeout)
+        str(base_url),
+        str(model),
+        api_key=api_key,
+        timeout=float(timeout),
+        reasoning_effort=getattr(aux, "reasoning_effort", None),
     )
 
 

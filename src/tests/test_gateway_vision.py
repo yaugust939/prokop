@@ -92,6 +92,7 @@ def make_describer(
     *,
     api_key: Optional[str] = VISION_KEY,
     max_tokens: int = 400,
+    reasoning_effort: Optional[str] = None,
 ) -> tuple[OpenAIVisionDescriber, Recorder]:
     recorder = Recorder(responder)
     client = httpx.AsyncClient(transport=httpx.MockTransport(recorder))
@@ -102,6 +103,7 @@ def make_describer(
         timeout=5.0,
         client=client,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
     )
     return describer, recorder
 
@@ -126,6 +128,7 @@ def test_vision_describer_sends_openai_request_and_parses_content():
     assert body["model"] == "GigaChat-2-Max"
     assert body["max_tokens"] == 400
     assert body["temperature"] == 0.2
+    assert "reasoning_effort" not in body
     message = body["messages"][0]
     assert message["role"] == "user"
     text_part, image_part = message["content"]
@@ -134,6 +137,43 @@ def test_vision_describer_sends_openai_request_and_parses_content():
     assert "что на фото?" in text_part["text"]
     assert image_part["type"] == "image_url"
     assert image_part["image_url"]["url"] == f"data:image/png;base64,{IMAGE_B64}"
+
+
+def test_vision_describer_reasoning_effort_added_to_payload():
+    describer, recorder = make_describer(
+        lambda request: httpx.Response(
+            200, json={"choices": [{"message": {"content": "Кот"}}]}
+        ),
+        reasoning_effort="medium",
+    )
+    assert describer.reasoning_effort == "medium"
+    assert run(describer.describe(IMAGE_BYTES, "image/png")) == "Кот"
+
+    assert len(recorder.requests) == 1
+    body = json.loads(recorder.requests[0].content.decode("utf-8"))
+    assert body["reasoning_effort"] == "medium"
+    assert body["model"] == "GigaChat-2-Max"
+    assert body["max_tokens"] == 400
+    assert body["temperature"] == 0.2
+    message = body["messages"][0]
+    assert message["role"] == "user"
+    text_part, image_part = message["content"]
+    assert text_part["type"] == "text"
+    assert image_part["type"] == "image_url"
+    assert image_part["image_url"]["url"] == f"data:image/png;base64,{IMAGE_B64}"
+
+
+def test_vision_describer_empty_reasoning_effort_not_sent():
+    describer, recorder = make_describer(
+        lambda request: httpx.Response(
+            200, json={"choices": [{"message": {"content": "Кот"}}]}
+        ),
+        reasoning_effort="   ",
+    )
+    assert describer.reasoning_effort is None
+    assert run(describer.describe(IMAGE_BYTES, "image/png")) == "Кот"
+    body = json.loads(recorder.requests[0].content.decode("utf-8"))
+    assert "reasoning_effort" not in body
 
 
 def test_vision_describer_without_api_key_has_no_auth_header():
@@ -698,6 +738,27 @@ def test_build_runtime_with_vision_creates_describer(tmp_path, monkeypatch):
     assert describer.model == "GigaChat-2-Max"
     assert describer._api_key == "vision-key-secret"
     assert describer.timeout == 12.5
+    assert describer.reasoning_effort is None
+
+
+def test_build_runtime_with_vision_reasoning_effort_passed(tmp_path, monkeypatch):
+    monkeypatch.setenv("VISION_API_KEY", "vision-key-secret")
+    ctx = make_ctx(
+        tmp_path,
+        auxiliary={
+            "vision": {
+                "provider": "gigachat",
+                "model": "GigaChat-2-Max",
+                "api_key_env": "VISION_API_KEY",
+                "reasoning_effort": "high",
+            }
+        },
+    )
+    runtime = build_runtime(ctx)
+
+    describer = runtime.media_ingest.describer
+    assert isinstance(describer, OpenAIVisionDescriber)
+    assert describer.reasoning_effort == "high"
 
 
 def test_build_runtime_without_vision_has_media_ingest_without_describer(tmp_path):
@@ -737,6 +798,32 @@ def test_build_vision_describer_unknown_provider_without_base_url_returns_none()
         {"auxiliary": {"vision": {"provider": "unknown", "model": "m"}}}
     )
     assert commands._build_vision_describer(config) is None
+
+
+def test_build_vision_describer_passes_reasoning_effort():
+    config = Config.from_dict(
+        {
+            "auxiliary": {
+                "vision": {
+                    "provider": "gigachat",
+                    "model": "vision-model",
+                    "reasoning_effort": "high",
+                }
+            }
+        }
+    )
+    describer = commands._build_vision_describer(config)
+    assert isinstance(describer, OpenAIVisionDescriber)
+    assert describer.reasoning_effort == "high"
+
+
+def test_build_vision_describer_without_reasoning_effort_is_none():
+    config = Config.from_dict(
+        {"auxiliary": {"vision": {"provider": "gigachat", "model": "vision-model"}}}
+    )
+    describer = commands._build_vision_describer(config)
+    assert isinstance(describer, OpenAIVisionDescriber)
+    assert describer.reasoning_effort is None
 
 
 def test_close_vision_describer_is_best_effort():
@@ -787,8 +874,24 @@ def test_config_parses_auxiliary_vision_slot():
     assert aux.base_url == "http://127.0.0.1:8787/v1"
     assert aux.timeout == 30.0
     assert aux.api_key_env == "VISION_API_KEY"
+    assert aux.reasoning_effort is None
     assert config.aux("other").api_key_env is None
     assert AuxiliaryModelConfig().api_key_env is None
+
+
+def test_config_parses_auxiliary_vision_reasoning_effort():
+    config = Config.from_dict(
+        {
+            "auxiliary": {
+                "vision": {
+                    "provider": "gigachat",
+                    "model": "GigaChat-2-Max",
+                    "reasoning_effort": "high",
+                }
+            }
+        }
+    )
+    assert config.aux("vision").reasoning_effort == "high"
 
 
 def test_config_auxiliary_strict_errors():

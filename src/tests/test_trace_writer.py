@@ -246,6 +246,105 @@ def test_write_alias_and_emit_payload(tmp_path):
     assert [event["seq"] for event in read_events(tmp_path / "sess-alias.jsonl")] == [0, 1]
 
 
+def _model_call_with_reasoning(reasoning, **extra):
+    payload = {
+        "provider": "deepseek",
+        "model": "deepseek-reasoner",
+        "key_id": "abcd1234",
+        "attempt": 1,
+        "latency_ms": 1.0,
+        "tokens_in": 10,
+        "tokens_out": 40,
+        "finish_reason": "stop",
+        "error_category": None,
+        "response": {
+            "content": "ответ модели",
+            "tool_calls": [],
+            "reasoning": reasoning,
+            "finish_reason": "stop",
+            "tokens_in": 10,
+            "tokens_out": 40,
+            "model": "deepseek-reasoner",
+            "provider": "deepseek",
+            "usage_present": True,
+        },
+    }
+    payload.update(extra)
+    return payload
+
+
+def test_full_mode_masks_secret_in_reasoning(tmp_path):
+    reasoning = f"сначала подумаю, ключ {CANARY}, потом отвечу"
+    writer = TraceWriter(tmp_path, "sess-reason-full", capture="full", secrets=[CANARY])
+    writer.emit("model_call", **_model_call_with_reasoning(reasoning))
+    writer.close()
+
+    path = tmp_path / "sess-reason-full.jsonl"
+    raw = path.read_text(encoding="utf-8")
+    assert CANARY not in raw
+    event = _raw_lines(path)[0]
+    response = event["response"]
+    assert response["content"] == "ответ модели"
+    assert "***" in response["reasoning"]
+    assert "сначала подумаю" in response["reasoning"]
+    assert CANARY not in response["reasoning"]
+
+
+def test_metadata_mode_drops_response_and_reasoning(tmp_path):
+    reasoning = "секретные рассуждения модели"
+    writer = TraceWriter(tmp_path, "sess-reason-meta", capture="metadata")
+    payload = _model_call_with_reasoning(reasoning)
+    payload["reasoning"] = reasoning
+    writer.emit("model_call", **payload)
+    writer.close()
+
+    path = tmp_path / "sess-reason-meta.jsonl"
+    raw = path.read_text(encoding="utf-8")
+    assert "секретные рассуждения" not in raw
+    assert "ответ модели" not in raw
+    event = _raw_lines(path)[0]
+    assert event["type"] == "model_call"
+    assert event["model"] == "deepseek-reasoner"
+    assert "response" not in event
+    assert "reasoning" not in event
+
+
+def test_redacted_mode_truncates_long_reasoning_and_masks_secret(tmp_path):
+    long_reasoning = "мысль " * 1000
+    writer = TraceWriter(
+        tmp_path,
+        "sess-reason-red",
+        capture="redacted",
+        max_value_bytes=100,
+        secrets=[CANARY],
+    )
+    writer.emit("model_call", **_model_call_with_reasoning(long_reasoning))
+    writer.emit(
+        "model_call",
+        **_model_call_with_reasoning(f"рассуждение с ключом {CANARY}"),
+    )
+    writer.close()
+
+    path = tmp_path / "sess-reason-red.jsonl"
+    raw = path.read_text(encoding="utf-8")
+    assert long_reasoning.strip() not in raw
+    assert CANARY not in raw
+    events = _raw_lines(path)
+    truncated = events[0]["response"]["reasoning"]
+    assert isinstance(truncated, dict)
+    assert truncated["truncated"] is True
+    assert truncated["len"] == len(long_reasoning)
+    assert truncated["bytes"] == len(long_reasoning.encode("utf-8"))
+    assert (
+        truncated["sha256"]
+        == hashlib.sha256(long_reasoning.encode("utf-8")).hexdigest()
+    )
+    assert len(truncated["preview"]) <= 100
+    masked = events[1]["response"]["reasoning"]
+    assert "***" in masked
+    assert CANARY not in masked
+
+
 def test_key_id_preserved_and_json_valid_in_all_capture_modes(tmp_path):
     for mode in ("metadata", "redacted", "full"):
         writer = TraceWriter(
