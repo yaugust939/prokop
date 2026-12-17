@@ -17,7 +17,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -44,7 +44,7 @@ CAL = CAL_NS
 ICAL = ICAL_NS
 CS = CS_NS
 
-USER_AGENT = "prokop-calendar/0.22.0"
+USER_AGENT = "prokop-calendar/0.23.0"
 
 _UID_RE = re.compile(r"^[A-Za-z0-9._@\-]{1,200}$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -175,9 +175,34 @@ class CalDavClient:
 
     # ── HTTP ──────────────────────────────────────────────────────
 
+    @staticmethod
+    def _origin(url: str) -> Optional[tuple[str, str, Optional[int]]]:
+        """Origin URL (scheme, host, port) или ``None`` для некорректного URL."""
+        try:
+            parts = urlsplit(str(url or ""))
+            scheme = parts.scheme.lower()
+            host = (parts.hostname or "").lower()
+            if scheme not in ("http", "https") or not host:
+                return None
+            port = parts.port
+        except ValueError:
+            return None
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        return (scheme, host, port)
+
+    def _same_origin(self, url: str) -> bool:
+        """Совпадает ли origin абсолютного URL с ``config.base_url``."""
+        expected = self._origin(self.config.base_url)
+        actual = self._origin(url)
+        return expected is not None and actual == expected
+
     def _resolve_url(self, path: str) -> str:
         text = str(path or "")
-        if text.startswith("http://") or text.startswith("https://"):
+        low = text.lower()
+        if low.startswith("http://") or low.startswith("https://"):
+            if not self._same_origin(text):
+                raise CalendarRuntimeError("CalDAV вернул URL чужого origin")
             return text
         base = self.config.base_url.rstrip("/")
         if not text:
@@ -321,6 +346,11 @@ class CalDavClient:
             href = _response_href(response)
             if not href:
                 continue
+            low = href.lower()
+            if (
+                low.startswith("http://") or low.startswith("https://")
+            ) and not self._same_origin(href):
+                raise CalendarRuntimeError("CalDAV вернул URL чужого origin")
             lower = href.lower()
             if "/inbox/" in lower or "/outbox/" in lower:
                 continue

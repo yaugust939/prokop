@@ -642,3 +642,116 @@ def test_network_error_runtime(tmp_path: Path):
     with pytest.raises(CalendarRuntimeError) as exc_info:
         client.calendars()
     assert str(exc_info.value).startswith("CalDAV: ошибка сети")
+
+
+# ── origin-check абсолютных href (0.23.0) ───────────────────────────────────
+
+
+def test_foreign_absolute_href_is_rejected_without_any_request(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=b"ok")
+
+    client, _store, _path = _make(tmp_path, handler)
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client._request("GET", "https://evil.example/calends/1/events.ics")
+    assert "чужого origin" in str(exc_info.value)
+
+    cal = {
+        "id": "events-evil",
+        "name": "Evil",
+        "color": "",
+        "href": "https://evil.example/calends/1/events-evil/",
+    }
+    with pytest.raises(CalendarRuntimeError) as exc_info2:
+        client.fetch_events(cal, "2026-12-01", "2026-12-02")
+    assert "чужого origin" in str(exc_info2.value)
+    assert requests == []
+    assert TOKEN not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://caldav.example/calends/1/x.ics",
+        "https://caldav.example:8443/calends/1/x.ics",
+        "https://evil.example/calends/1/x.ics",
+        "https://caldav.example.evil.example/x.ics",
+    ],
+)
+def test_foreign_origin_variants_are_rejected(tmp_path: Path, url: str):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    client, _store, _path = _make(tmp_path, handler)
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client._request("GET", url)
+    assert "чужого origin" in str(exc_info.value)
+    assert requests == []
+
+
+def test_own_absolute_href_is_allowed(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=b"ok")
+
+    client, _store, _path = _make(tmp_path, handler)
+    resp = client._request("GET", "https://caldav.example/calends/1/events/x.ics")
+    assert resp.status_code == 200
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://caldav.example/calends/1/events/x.ics"
+    assert requests[0].headers["authorization"] == f"OAuth {TOKEN}"
+
+
+def test_calendars_rejects_foreign_absolute_href(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        xml = HOME_XML_HEAD + (
+            "<d:response>"
+            "<d:href>https://evil.example/calends/1/events-bad/</d:href>"
+            "<d:propstat><d:prop>"
+            "<d:displayname>Чужой</d:displayname>"
+            "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+            "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+            "</d:response></d:multistatus>"
+        )
+        return httpx.Response(207, content=xml.encode("utf-8"))
+
+    client, _store, _path = _make(tmp_path, handler)
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client.calendars()
+    assert "чужого origin" in str(exc_info.value)
+    assert len(requests) == 1
+    assert all(req.url.host == "caldav.example" for req in requests)
+
+
+def test_discover_home_rejects_foreign_absolute_principal(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        xml = HOME_XML_HEAD + (
+            "<d:response><d:href>/</d:href><d:propstat><d:prop>"
+            "<d:current-user-principal>"
+            "<d:href>https://evil.example/principals/user-1/</d:href>"
+            "</d:current-user-principal>"
+            "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+            "</d:response></d:multistatus>"
+        )
+        return httpx.Response(207, content=xml.encode("utf-8"))
+
+    client, _store, _path = _make(tmp_path, handler, home="")
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client.discover_home()
+    assert "чужого origin" in str(exc_info.value)
+    assert len(requests) == 1
+    assert requests[0].url.host == "caldav.example"

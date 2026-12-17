@@ -161,6 +161,7 @@ from prokop.ocr import (
     guess_content_type,
     ocr_config_from_dict,
 )
+from prokop.ocr.config import MAX_CHARS_MAX, MAX_CHARS_MIN
 from prokop.voice import (
     VoiceError,
     VoiceErrorCategory,
@@ -5498,8 +5499,16 @@ def ocr_recognize(
 
     eff_max_chars = ocr_cfg.max_chars
     if max_chars is not None:
-        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
-            raise CliError("OCR: --max-chars должен быть целым числом больше 0", EXIT_USAGE)
+        if (
+            isinstance(max_chars, bool)
+            or not isinstance(max_chars, int)
+            or max_chars < MAX_CHARS_MIN
+            or max_chars > MAX_CHARS_MAX
+        ):
+            raise CliError(
+                f"OCR: --max-chars должен быть целым числом {MAX_CHARS_MIN}..{MAX_CHARS_MAX}",
+                EXIT_USAGE,
+            )
         eff_max_chars = max_chars
 
     source = Path(str(path or "")).expanduser()

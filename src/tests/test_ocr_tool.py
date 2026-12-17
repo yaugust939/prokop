@@ -334,6 +334,30 @@ def test_args_dict_and_kwargs_forms_and_overrides(workspace, monkeypatch):
     assert calls[0][3] == 50
 
 
+def test_truncated_result_pages_are_limited_by_max_chars(workspace, monkeypatch):
+    (workspace / "doc.pdf").write_bytes(b"%PDF-data")
+    patch_config(monkeypatch)
+    pages = ("а" * 500, "б" * 500)
+    engine = FakeEngine(
+        OcrResult(
+            text="а" * 49 + "…",
+            pages=pages,
+            purpose="text_recognition",
+            page_count=2,
+            truncated=True,
+        )
+    )
+    patch_engine(monkeypatch, engine)
+    result = parse(
+        run(ocr_tool.handle_ocr_recognize({"path": "doc.pdf", "max_chars": 50}))
+    )
+    assert result["ok"] is True
+    assert result["truncated"] is True
+    joined = "\n\n".join(result["pages"])
+    assert len(joined) <= 50
+    assert joined.endswith("…")
+
+
 @pytest.mark.parametrize(
     "payload",
     [

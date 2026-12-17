@@ -43,19 +43,104 @@ IMAGE_PREFIX = "[Изображение: "
 #: Блок текста события, когда текст распознан OCR (0.21.0).
 OCR_TEXT_PREFIX = "[Текст на изображении: "
 
+#: Блок текста события, когда распознан входящий документ (0.23.0).
+OCR_FILE_TEXT_PREFIX = "[Текст из файла: "
+
 #: Подсказка в подписи, включающая разметку rich_layout (таблицы/структура).
-_OCR_LAYOUT_HINT_RE = re.compile(r"таблиц|table|разметк|структур", re.IGNORECASE)
+_OCR_LAYOUT_HINT_RE = re.compile(r"таблиц|разметк|структур|\btable\b", re.IGNORECASE)
 
 #: Расширение по content-type для имени файла части OCR-запроса.
 _OCR_CONTENT_EXTENSIONS: dict[str, str] = {
     "image/webp": "webp",
     "image/jpeg": "jpg",
+    "image/jpg": "jpg",
     "image/png": "png",
     "image/gif": "gif",
     "image/bmp": "bmp",
     "image/tiff": "tiff",
     "application/pdf": "pdf",
+    "application/msword": "doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
 }
+
+#: Content-type файлов, которые принимает DeepSeek OCR API.
+_DOCUMENT_OCR_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "image/tiff",
+        "application/pdf",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    }
+)
+
+#: Расширения файлов, которые принимает DeepSeek OCR API.
+_DOCUMENT_OCR_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "bmp",
+        "tif",
+        "tiff",
+        "pdf",
+        "doc",
+        "docx",
+        "ppt",
+        "pptx",
+    }
+)
+
+#: Причины заглушек входящего документа.
+_DOCUMENT_NO_OCR_REASON = "распознавание документов не настроено"
+_DOCUMENT_FAILED_REASON = "текст распознать не удалось"
+_DOCUMENT_UNSUPPORTED_REASON = "формат не поддерживается для OCR"
+
+#: Заглушка: не удалось скачать входящий файл.
+DOCUMENT_FETCH_FAILED_TEXT = "[Пользователь прислал файл; загрузка не удалась]"
+
+#: Последний резерв рантайма: событие-документ не должно уйти с пустым текстом.
+DOCUMENT_FALLBACK_TEXT = "[Пользователь прислал файл]"
+
+#: Публичные константы заглушек документа (для тестов и документации).
+DOCUMENT_UNCONFIGURED_TEXT = (
+    "[Пользователь прислал файл «файл»; распознавание документов не настроено]"
+)
+DOCUMENT_FAILED_TEXT = "[Пользователь прислал файл «файл»; текст распознать не удалось]"
+DOCUMENT_UNSUPPORTED_TEXT = (
+    "[Пользователь прислал файл «файл»; формат не поддерживается для OCR]"
+)
+
+
+def _document_stub(filename: str, reason: str) -> str:
+    """Заглушка для входящего документа с его именем (или «файл»)."""
+    name = str(filename or "").strip() or "файл"
+    return f"[Пользователь прислал файл «{name}»; {reason}]"
+
+
+def _document_ocr_supported(filename: str, content_type: str) -> bool:
+    """Поддерживает ли DeepSeek OCR API этот тип/расширение файла."""
+    mime = str(content_type or "").split(";", 1)[0].strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime in _DOCUMENT_OCR_CONTENT_TYPES:
+        return True
+    name = str(filename or "").strip().lower()
+    base = name.rsplit("/", 1)[-1]
+    if "." not in base:
+        return False
+    return base.rsplit(".", 1)[-1] in _DOCUMENT_OCR_EXTENSIONS
 
 #: Заглушка: зрение включено, но описание получить не удалось.
 IMAGE_FAILED_TEXT = (
@@ -256,15 +341,20 @@ class MediaIngest:
         self.ocr_config = ocr_config
 
     async def ingest(self, adapter: Any, event: Any) -> Any:
-        """Вернуть событие с текстом-описанием изображения (или заглушкой)."""
+        """Вернуть событие с текстом-описанием изображения/файла (или заглушкой)."""
         message_type = getattr(event, "message_type", None)
-        if getattr(message_type, "value", message_type) != MessageType.PHOTO.value:
+        kind = getattr(message_type, "value", message_type)
+        if kind not in (MessageType.PHOTO.value, MessageType.DOCUMENT.value):
             return event
         attachments = list(getattr(event, "attachments", None) or [])
         if not attachments:
             return event
 
         caption = str(getattr(event, "text", "") or "").strip()
+        if kind == MessageType.DOCUMENT.value:
+            return await self._ingest_document(
+                adapter, event, attachments[0], caption
+            )
         if self.ocr is None:
             return await self._ingest_vision_only(adapter, event, attachments[0], caption)
 
@@ -284,6 +374,37 @@ class MediaIngest:
             if description:
                 return self._with_block(event, caption, f"{IMAGE_PREFIX}{description}]")
         return self._with_block(event, caption, IMAGE_FAILED_TEXT)
+
+    async def _ingest_document(
+        self, adapter: Any, event: Any, attachment: str, caption: str
+    ) -> Any:
+        """Входящий документ: скачать → OCR → ``[Текст из файла: ...]``.
+
+        Описатель изображений для документов не вызывается: при выключенном
+        OCR или неподдерживаемом формате событие получает непустую заглушку.
+        """
+        if self.ocr is None:
+            return self._with_block(
+                event, caption, _document_stub("", _DOCUMENT_NO_OCR_REASON)
+            )
+        downloaded = await self._download(adapter, attachment, kind="document")
+        if downloaded is None:
+            return self._with_block(event, caption, DOCUMENT_FETCH_FAILED_TEXT)
+        payload, content_type, filename = downloaded
+        if not _document_ocr_supported(filename, content_type):
+            return self._with_block(
+                event,
+                caption,
+                _document_stub(filename, _DOCUMENT_UNSUPPORTED_REASON),
+            )
+        ocr_text = await self._recognize(payload, filename, content_type, caption)
+        if ocr_text and len(ocr_text) >= self._min_text_chars():
+            return self._with_block(
+                event, caption, f"{OCR_FILE_TEXT_PREFIX}{ocr_text}]"
+            )
+        return self._with_block(
+            event, caption, _document_stub(filename, _DOCUMENT_FAILED_REASON)
+        )
 
     async def _ingest_vision_only(
         self, adapter: Any, event: Any, attachment: str, caption: str
@@ -322,15 +443,18 @@ class MediaIngest:
             return "rich_layout_recognition"
         return purpose
 
-    async def _recognize(
-        self, data: bytes, filename: str, content_type: str, hint: str
+    async def _call_ocr(
+        self,
+        data: bytes,
+        filename: str,
+        content_type: str,
+        purpose: str,
     ) -> Optional[str]:
-        """Текст от OCR с таймаутом ``timeout_s + 5``; сбой — warning и ``None``."""
+        """Один вызов OCR с таймаутом ``timeout_s + 5``; сбой — warning и ``None``."""
         try:
             base_timeout = float(getattr(self.ocr_config, "timeout_s", 180.0) or 180.0)
         except (TypeError, ValueError):
             base_timeout = 180.0
-        purpose = self._ocr_purpose(hint)
         try:
             result = await asyncio.wait_for(
                 self.ocr.recognize(
@@ -354,11 +478,36 @@ class MediaIngest:
             return None
         return text.strip() or None
 
+    async def _recognize(
+        self, data: bytes, filename: str, content_type: str, hint: str
+    ) -> Optional[str]:
+        """Текст от OCR; при пустом rich_layout — один повтор text_recognition."""
+        purpose = self._ocr_purpose(hint)
+        text = await self._call_ocr(data, filename, content_type, purpose)
+        min_chars = self._min_text_chars()
+        if purpose == "rich_layout_recognition" and (
+            not text or len(text) < min_chars
+        ):
+            log.info(
+                "media ingest: rich_layout дал мало текста — повтор text_recognition"
+            )
+            fallback_text = await self._call_ocr(
+                data, filename, content_type, "text_recognition"
+            )
+            if fallback_text and len(fallback_text) >= min_chars:
+                return fallback_text
+            if fallback_text and (not text or len(fallback_text) > len(text)):
+                return fallback_text
+        return text
+
     async def _download(
-        self, adapter: Any, attachment: str
+        self, adapter: Any, attachment: str, *, kind: str = "photo"
     ) -> Optional[tuple[bytes, str, str]]:
         """Скачать первое вложение: данные, content-type и имя файла."""
-        fetched_meta = await self._fetch_raw(adapter, attachment)
+        default_ct = "image/jpeg" if kind == "photo" else ""
+        fetched_meta = await self._fetch_raw(
+            adapter, attachment, default_content_type=default_ct
+        )
         if fetched_meta is None:
             return None
         fetched, raw, content_type = fetched_meta
@@ -367,11 +516,16 @@ class MediaIngest:
             ext = _OCR_CONTENT_EXTENSIONS.get(
                 content_type.split(";", 1)[0].strip().lower()
             )
-            filename = f"photo.{ext}" if ext else "photo.bin"
+            prefix = "file" if kind == "document" else "photo"
+            filename = f"{prefix}.{ext}" if ext else f"{prefix}.bin"
         return raw, content_type, filename
 
     async def _fetch_raw(
-        self, adapter: Any, attachment: str
+        self,
+        adapter: Any,
+        attachment: str,
+        *,
+        default_content_type: str = "image/jpeg",
     ) -> Optional[tuple[Any, bytes, str]]:
         fetch = getattr(adapter, "fetch_attachment", None)
         if not callable(fetch):
@@ -390,7 +544,9 @@ class MediaIngest:
         if not isinstance(raw, (bytes, bytearray)) or not raw:
             log.warning("media ingest: пустое вложение")
             return None
-        content_type = str(getattr(fetched, "content_type", "") or "image/jpeg")
+        content_type = str(getattr(fetched, "content_type", "") or "")
+        if not content_type:
+            content_type = default_content_type
         return fetched, bytes(raw), content_type
 
     async def _fetch(

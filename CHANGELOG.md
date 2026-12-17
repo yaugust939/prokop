@@ -7,6 +7,85 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-18
+
+### Добавлено
+
+- **MAX: входящие документы → OCR (`prokop-max-docs-ocr`).** `MediaIngest`
+  (`gateway/vision.py`) обрабатывает не только `PHOTO`, но и `DOCUMENT`:
+  скачивает первое вложение через `adapter.fetch_attachment` (имя файла из
+  вложения/URL или `file.<ext>` по `content-type`), проверяет тип
+  (PDF/DOC/DOCX/PPT/PPTX и JPEG/PNG/GIF/WebP/BMP/TIFF) и отправляет в
+  DeepSeek OCR → при тексте ≥ `min_text_chars` к ходу добавляется блок
+  `[Текст из файла: <текст>]` (подпись сохраняется, vision-describer для
+  документов не вызывается). Заглушки вместо пустого prompt: без OCR —
+  `[Пользователь прислал файл «файл»; распознавание документов не настроено]`,
+  неподдерживаемый формат — `...; формат не поддерживается для OCR]`,
+  сбой/пусто/короткий текст — `...; текст распознать не удалось]`, сбой
+  скачивания — `[Пользователь прислал файл; загрузка не удалась]`. Рантайм
+  (`gateway/runtime.py`) вызывает `media_ingest` для `PHOTO` и `DOCUMENT`,
+  запасной текст для документа — `[Пользователь прислал файл]`; при
+  `media_ingest=None` поведение прежнее. `MaxAdapter._attachment_filename`
+  знает расширения PDF/DOC/DOCX/PPT/PPTX/изображений. В MAX-группе документ
+  без упоминания игнорируется, с упоминанием в подписи — обрабатывается;
+  требования к адресации не менялись.
+- **OCR-улучшения.** Подсказка разметки в подписи — по границе слова для
+  `table` (`portable`/`stable`/`suitable` не переключают режим; «таблиц»,
+  «разметк», «структур» работают как раньше). Если
+  `rich_layout_recognition` дал пустой/короткий текст, выполняется один
+  повтор с `text_recognition`; если и он короче порога — прежний fallback
+  (vision для фото, заглушка для документа). При усечении по `max_chars`
+  движок режет и `pages` (склейка страниц ≤ лимита, последняя с `…`);
+  инструмент `ocr_recognize` применяет то же ограничение к `pages`
+  усечённого результата. CLI `prokop ocr --max-chars` ограничен диапазоном
+  200..200000 (как секция `ocr`).
+- **Встроенный профиль провайдера `gigachat`.** `providers/builtin.py`:
+  `gigachat` (алиасы `gigachat-proxy`, `giga`), режим
+  `chat_completions`, `base_url: http://127.0.0.1:8787/v1`,
+  `models_url`, `hostname: 127.0.0.1`, `env_vars: [GIGACHAT_PROXY_KEY]`,
+  `supports_vision: true`, `supports_health_check: true`,
+  `default_max_tokens: 4096` — ручной entry-point плагин больше не нужен.
+  `resolve_credentials` и `resolve_provider_by_url` находят профиль без сети.
+
+### Исправлено
+
+- **CalDAV: origin-check абсолютных `href`.** `CalDavClient._resolve_url`
+  проверяет, что абсолютный `http(s)://` URL из ответа сервера совпадает по
+  origin (scheme, host, port) с `calendar.base_url`; чужой origin →
+  `CalendarRuntimeError("CalDAV вернул URL чужого origin")` до создания
+  клиента, OAuth-запроса и отправки `Authorization`. Список календарей
+  (`calendars()`) отклоняет ответ с чужим абсолютным `href`; относительные
+  `href` и свой origin работают как раньше.
+- **IMAP: обратный слэш запрещён в значениях поиска и имени папки.**
+  `build_search_criteria` и `validate_folder_name` отклоняют `\` с
+  `MailUsageError` до обращения к серверу; `validate_search_tokens` также
+  отклоняет `\` в сырых токенах.
+
+### Тесты
+
+- Новые: `test_gateway_max_documents.py`, `test_provider_gigachat.py`;
+  дополнены `test_gateway_vision.py` (DOCUMENT → OCR, заглушки, граница
+  слова, повтор rich_layout), `test_ocr_engine.py`, `test_ocr_cli.py`,
+  `test_ocr_tool.py` (усечение `pages`, границы `--max-chars`),
+  `test_calendar_caldav.py` (origin-check), `test_mail_imap.py` (обратный
+  слэш). Итог — **4958 passed, 3 skipped, 0 failed** (собрано 4961;
+  +60 к 0.22.0). OpenSpec: change `prokop-max-docs-ocr` валиден; после
+  архивации 37/0.
+
+### Ограничения (0.23.0)
+
+- MAX-документы обрабатываются только при `ocr.enabled: true`; поддержка
+  DOC/PPT зависит от DeepSeek OCR API; вложения > 20 MiB не скачиваются
+  (лимит `fetch_attachment`), несколько вложений — только первое; голос MAX
+  по-прежнему `unsupported`.
+- Повтор rich_layout → text_recognition — один дополнительный платный вызов
+  OCR; при таймауте первого вызова время ожидания до `timeout_s + 5` на
+  попытку.
+- `gigachat` требует запущенный `gigachat-proxy` на `127.0.0.1:8787`;
+  ключ прокси — в `GIGACHAT_PROXY_KEY` (не хранится в конфиге).
+- CalDAV по-прежнему только `provider: yandex`; IMAP без OAuth/XOAUTH2 и
+  IDLE/push; CLI `mail move`/`mail attachments` нет (только инструменты).
+
 ## [0.22.0] - 2026-12-17
 
 ### Добавлено

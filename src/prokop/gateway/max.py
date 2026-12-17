@@ -139,6 +139,15 @@ _ATTACHMENT_EXTENSIONS: dict[str, str] = {
     "image/jpeg": "jpg",
     "image/jpg": "jpg",
     "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "application/pdf": "pdf",
+    "application/msword": "doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
 }
 
 #: Задержки повторов отправки вложения, пока платформа обрабатывает файл.

@@ -67,6 +67,23 @@ BUILTIN_PROFILES: list[ProviderProfile] = [
         default_max_tokens=4096,
     ),
     ProviderProfile(
+        name="gigachat",
+        api_mode="chat_completions",
+        aliases=["gigachat-proxy", "giga"],
+        display_name="GigaChat (gigachat-proxy)",
+        description=(
+            "GigaChat API через локальный OpenAI-совместимый "
+            "gigachat-proxy (127.0.0.1:8787)"
+        ),
+        env_vars=["GIGACHAT_PROXY_KEY"],
+        base_url="http://127.0.0.1:8787/v1",
+        models_url="http://127.0.0.1:8787/v1/models",
+        hostname="127.0.0.1",
+        supports_health_check=True,
+        supports_vision=True,
+        default_max_tokens=4096,
+    ),
+    ProviderProfile(
         name="ollama",
         api_mode="chat_completions",
         display_name="Ollama (локальный)",

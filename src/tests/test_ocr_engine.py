@@ -516,8 +516,30 @@ def test_max_chars_truncates_with_ellipsis():
     assert result.truncated is True
     assert len(result.text) <= 200
     assert result.text.endswith("…")
-    # Страницы не обрезаются — только итоговый text.
-    assert result.pages == (long_text, long_text)
+    # pages тоже усекаются: их склейка укладывается в лимит.
+    joined = "\n\n".join(result.pages)
+    assert len(joined) <= 200
+    assert joined.endswith("…")
+    assert len(result.pages) == 1
+
+
+def test_max_chars_truncates_pages_across_pages():
+    pages = ["а" * 80, "б" * 80, "в" * 80]
+    engine, _ = make_engine(
+        lambda request: httpx.Response(200, json=ok_body(pages)),
+        max_chars=200,
+    )
+    result = run(engine.recognize(b"data"))
+    assert result is not None
+    assert result.truncated is True
+    assert len(result.text) <= 200
+    assert len(result.pages) == 3
+    assert result.pages[0] == pages[0]
+    assert result.pages[1] == pages[1]
+    assert result.pages[2].endswith("…")
+    joined = "\n\n".join(result.pages)
+    assert len(joined) <= 200
+    assert sum(len(page) for page in result.pages) <= 200
 
 
 def test_max_chars_not_truncated_when_fits():

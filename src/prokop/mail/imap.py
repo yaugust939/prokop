@@ -108,9 +108,9 @@ def validate_folder_name(folder: Any, *, label: str = "folder") -> str:
     """Проверить имя папки IMAP (без кавычек, ``:``, CR/LF, NUL)."""
     if not isinstance(folder, str) or not folder.strip():
         raise MailUsageError(f"{label}: ожидается непустая строка")
-    if any(ch in folder for ch in ('"', ":", "\r", "\n", "\x00")):
+    if any(ch in folder for ch in ('"', "\\", ":", "\r", "\n", "\x00")):
         raise MailUsageError(
-            f"{label}: недопустимые символы в имени папки (кавычки, двоеточие, перевод строки или NUL)"
+            f"{label}: недопустимые символы в имени папки (кавычки, обратный слэш, двоеточие, перевод строки или NUL)"
         )
     return folder
 
@@ -146,9 +146,15 @@ def _search_value(value: Any, *, label: str) -> Optional[str]:
         return None
     if len(text) > 500:
         raise MailUsageError(f"{label}: строка длиннее 500 символов")
-    if '"' in text or "\r" in text or "\n" in text or "\x00" in text:
+    if (
+        '"' in text
+        or "\\" in text
+        or "\r" in text
+        or "\n" in text
+        or "\x00" in text
+    ):
         raise MailUsageError(
-            f"{label}: недопустимые символы (кавычки, перевод строки или NUL)"
+            f"{label}: недопустимые символы (кавычки, обратный слэш, перевод строки или NUL)"
         )
     return text
 
@@ -210,9 +216,9 @@ def validate_search_tokens(criteria: Any) -> list[str]:
         token = item.strip()
         if not token:
             continue
-        if "\r" in token or "\n" in token or "\x00" in token:
+        if "\r" in token or "\n" in token or "\x00" in token or "\\" in token:
             raise MailUsageError(
-                "критерий поиска: недопустимые символы (перевод строки или NUL)"
+                "критерий поиска: недопустимые символы (обратный слэш, перевод строки или NUL)"
             )
         upper = token.upper()
         if upper in ("ALL", "UNSEEN", "FLAGGED"):

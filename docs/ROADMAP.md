@@ -243,6 +243,23 @@
 > произвольных TZ; повторяющиеся показываются мастером. **4898 passed,
 > 3 skipped** (собрано 4901; +592 к 0.21.0).
 
+> **Примечание (2026-12-18, релиз 0.23.0):** **MAX документы → OCR,
+> встроенный провайдер GigaChat и хардненинг** сделаны
+> (`prokop-max-docs-ocr`): `MediaIngest` обрабатывает `DOCUMENT`
+> (PDF/DOC/DOCX/PPT/PPTX и изображения) → `[Текст из файла: …]` с
+> заглушками для выключенного OCR/неподдерживаемого формата/сбоя/загрузки;
+> `GatewayRuntime` для `PHOTO`/`DOCUMENT` (запасной `[Пользователь прислал
+> файл]`); `MaxAdapter._attachment_filename` для офисных типов; OCR:
+> `\btable\b` по границе слова, повтор `rich_layout_recognition` →
+> `text_recognition`, усечение `pages`, `--max-chars` 200..200000; профиль
+> провайдера `gigachat` (`gigachat-proxy`, `127.0.0.1:8787`,
+> `GIGACHAT_PROXY_KEY`, `supports_vision`) в builtin; CalDAV origin-check
+> абсолютных `href`, IMAP запрет `\`. Вне 0.23.0: несколько вложений —
+> только первое; DOC/PPT по возможностям DeepSeek OCR API; голос MAX —
+> `unsupported`; `gigachat` требует прокси; почта/календарь без
+> OAuth/IDLE и новых CLI-команд. **4958 passed, 3 skipped** (собрано 4961;
+> +60 к 0.22.0).
+
 **Критерий выхода из вехи:** тесты + запись в `CHANGELOG.md` + OpenSpec change в `archive/` +
 зелёный CI на 3 ОС.
 

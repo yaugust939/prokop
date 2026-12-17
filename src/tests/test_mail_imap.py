@@ -638,3 +638,39 @@ def test_move_validation_and_missing_target():
             imap2.move("INBOX", "5", "Missing")
     assert "папка не найдена" in str(exc_info.value)
     assert conn2.expunges == 0
+
+
+# ── обратный слэш в значениях поиска и имени папки (0.23.0) ─────────────────
+
+
+def test_backslash_rejected_in_search_criteria_and_folder():
+    for bad in ("a\\b", "\\\\", "\\\\Seen"):
+        with pytest.raises(MailUsageError):
+            build_search_criteria(text=bad)
+        with pytest.raises(MailUsageError):
+            build_search_criteria(from_=bad)
+        with pytest.raises(MailUsageError):
+            build_search_criteria(to=bad)
+        with pytest.raises(MailUsageError):
+            build_search_criteria(subject=bad)
+        with pytest.raises(MailUsageError):
+            validate_folder_name(bad)
+    with pytest.raises(MailUsageError):
+        validate_folder_name("Папка\\Вложенная")
+    with pytest.raises(MailUsageError):
+        validate_folder_name("bad\\", label="target")
+    for bad_token in ['FROM "a\\\\b"', 'TEXT "a\\b"', "SUBJECT \"x\\y\""]:
+        with pytest.raises(MailUsageError):
+            validate_search_tokens([bad_token])
+
+
+def test_backslash_rejected_before_imap_calls():
+    conn = FakeConnection()
+    imap, _ = open_imap(conn)
+    with imap:
+        with pytest.raises(MailUsageError):
+            imap.list_messages("Папка\\x", 1)
+        with pytest.raises(MailUsageError):
+            imap.search_messages("INBOX", ['SUBJECT "a\\b"'], 10)
+    assert conn.selects == []
+    assert conn.uid_calls == []

@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-4898 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+4958 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 4898 passed, 3 skipped
+cd src && python -m pytest tests -q      # 4958 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -120,16 +120,23 @@ rich_layout_recognition`, `fallback_vision: true`, `min_text_chars: 20`,
 входящее фото MAX (`PHOTO`) распознаётся: при тексте ≥ `min_text_chars` к
 ходу добавляется `[Текст на изображении: …]` (подпись сохраняется, vision
 не вызывается), иначе при `fallback_vision` — прежний
-`[Изображение: …]`. Вручную: `prokop ocr photo.webp --json`,
-`prokop ocr doc.pdf --json`, `prokop ocr table.png --layout`; агенту —
+`[Изображение: …]`. С 0.23.0 так же обрабатываются **входящие документы
+MAX** (`DOCUMENT`: PDF/DOC/DOCX/PPT/PPTX и изображения) → `[Текст из файла:
+…]`; без OCR/для неподдерживаемого формата/при сбое — заглушки
+`[Пользователь прислал файл «имя»; …]`, ход не падает. Подсказка
+«таблица»/`table` (по границе слова) включает `rich_layout_recognition`,
+при коротком результате — один повтор `text_recognition`. Вручную:
+`prokop ocr photo.webp --json`, `prokop ocr doc.pdf --json`,
+`prokop ocr table.png --layout`; `--max-chars` — 200..200000; агенту —
 инструмент `ocr_recognize` (тулсет `ocr`, `toolsets.enabled: [core, ocr]`).
-Форматы PDF/DOCX/PPTX и PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям
-DeepSeek OCR API; лимиты 100 MiB / 1000 страниц / 180 с, тариф провайдера
-$0.225/1000 страниц. **Файлы уходят в DeepSeek (вне РФ)** — для
-РФ-контура оставляйте vision GigaChat/локальные варианты вне 0.21.0.
-Ограничения: один движок, без кэша; `rich_layout_recognition` на
-скриншотах может вернуть только image-бокс; OCR только для `PHOTO` MAX;
-`auxiliary.vision` не менялся.
+Форматы PDF/DOC/DOCX/PPT/PPTX и PNG/JPEG/WebP/GIF/BMP/TIFF — по
+возможностям DeepSeek OCR API; лимиты 100 MiB / 1000 страниц / 180 с,
+тариф провайдера $0.225/1000 страниц. **Файлы уходят в DeepSeek (вне РФ)** —
+для РФ-контура оставляйте vision GigaChat/локальные варианты. Ограничения:
+один движок, без кэша; `rich_layout_recognition` на скриншотах может
+вернуть только image-бокс; у документа обрабатывается только первое
+вложение; голос/видео/аудио MAX в OCR не идут; `auxiliary.vision` не
+менялся.
 
 **Как попросить Прокопия проверить почту / отправить письмо?**
 С 0.22.0 есть опция **`mail`** (по умолчанию выключена:
@@ -200,6 +207,16 @@ embeddings и web-UI; `graph`-ходы через `GraphRunner` журнал н�
 **Можно ли подключить локальную модель (например, Ollama)?**
 Архитектура провайдеров это позволяет (встроенный профиль `ollama`); укажите
 `base_url` локального сервера и модель.
+
+**Как подключить GigaChat?**
+С 0.23.0 в ядре есть встроенный профиль `gigachat` (алиасы
+`gigachat-proxy`, `giga`): OpenAI-совместимый `base_url:
+http://127.0.0.1:8787/v1`, ключ из `GIGACHAT_PROXY_KEY`, `supports_vision:
+true`. Нужен запущенный `gigachat-proxy` (`SERV_AGENTS`, `127.0.0.1:8787`);
+в конфиге профиля укажите `model.provider: gigachat`, `model.model:
+GigaChat-2-Max`, `model.api_key_env: GIGACHAT_PROXY_KEY` (или передайте
+`--provider gigachat --model GigaChat-2-Max`). Ручной entry-point плагин
+больше не нужен.
 
 ## Использование
 

@@ -1,13 +1,13 @@
 # prokop — продуктовая спецификация
 
-Версия: 0.22.0 · Статус: публичный релиз · Лицензия: MIT
+Версия: 0.23.0 · Статус: публичный релиз · Лицензия: MIT
 
 ## 1. Обзор продукта
 
 **prokop** — **универсальный агент-оркестратор-ассистент**: ядро для построения автономных агентов. Поставляется как
 Python-пакет (`pip install -e src`), Docker-образ и интеграция с [opencode](https://opencode.ai)
 (MCP-сервер `prokop` + агент `prokop`). Реализовано по поведенческой спецификации
-(`openspec/`), покрыто 4898 юнит-тестами (3 skipped, собрано 4901) и проверкой установки в контейнере.
+(`openspec/`), покрыто 4958 юнит-тестами (3 skipped, собрано 4961) и проверкой установки в контейнере.
 
 ### 1.1 Цель
 Дать разработчику готовое, расширяемое, проверенное ядро агента (цикл, инструменты,
@@ -324,6 +324,24 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   max_chars?)`, не в `DEFAULT_ENABLED`, путь только в workspace + denylist
   секретов + лимит, при `ocr.enabled=false` — JSON error, ошибки — JSON без
   исключений; `build_toolbelt(Config())` не изменился).
+  В 0.23.0 (**MAX документы → OCR**, `prokop-max-docs-ocr`): `MediaIngest`
+  обрабатывает `DOCUMENT` (первое вложение через `fetch_attachment`; имя из
+  вложения/URL или `file.<ext>` по content-type; PDF/DOC/DOCX/PPT/PPTX и
+  JPEG/PNG/GIF/WebP/BMP/TIFF; OCR с таймаутом `timeout_s + 5`): при тексте
+  ≥ `min_text_chars` — `[Текст из файла: …]` (подпись сохраняется, describer
+  не вызывается); заглушки — «распознавание документов не настроено» (без
+  OCR, без скачивания), «формат не поддерживается для OCR», «текст
+  распознать не удалось», `[Пользователь прислал файл; загрузка не удалась]`;
+  `GatewayRuntime` вызывает `media_ingest` для `PHOTO` и `DOCUMENT`
+  (запасной `[Пользователь прислал файл]`, `media_ingest=None` — прежнее
+  поведение), адресация не менялась; `MaxAdapter._attachment_filename` для
+  офисных типов и изображений. OCR-улучшения: подсказка `table` по границе
+  слова (`\btable\b`), один повтор `rich_layout_recognition` →
+  `text_recognition` при пустом/коротком тексте, усечение `pages` по
+  `max_chars` в движке и инструменте, CLI `--max-chars` 200..200000.
+  Встроенный профиль провайдера `gigachat` (`gigachat-proxy`/`giga`,
+  `http://127.0.0.1:8787/v1`, `GIGACHAT_PROXY_KEY`, `supports_vision`,
+  `supports_health_check`) в `providers/builtin.py`.
 - **Почта (`mail`, 0.22.0, opt-in)** (`prokop-mail-calendar`): секция `mail`
   (`enabled: false` авторитетен, `credentials_path`, `allow_write: false`,
   `timeout_s: 20.0`, `max_list: 20`, `max_chars: 20000`,
@@ -397,7 +415,7 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
 ## 5. Нефункциональные требования
 
-- **Тестируемость:** 4898 юнит-тестов passed (3 skipped, собрано 4901; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
+- **Тестируемость:** 4958 юнит-тестов passed (3 skipped, собрано 4961; на Linux/macOS — 2 skipped); чистая установка в контейнере прогоняет тесты в сборке.
 - **Переносимость:** Python 3.11+; работа на локальной машине и в контейнере.
 - **Безопасность:** жёсткий блок-лист опасных команд; секреты — только через переменные
   окружения / `.env` (не в коде и не в git); приватные права на файлы снимков/свалок.
@@ -514,18 +532,20 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   провайдер `gigachat` требует поднятый OpenAI-совместимый прокси
   (`gigachat-proxy`) с поддержкой `image_url` data URL (`/v1/files` →
   `attachments`); сбои только warning без токена, query URL и содержимого.
-- OCR через DeepSeek OCR API (0.21.0, `prokop-ocr`, **opt-in**
-  `ocr.enabled: false`): OCR только при `ocr.enabled: true`; форматы
-  PDF/DOCX/PPTX и изображения PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям
-  DeepSeek OCR API (лимиты 100 MiB / 1000 страниц / 180 с / 15 параллельных;
-  цена $0.225/1000 страниц — тариф провайдера, не наши расчёты); данные
-  уходят в DeepSeek (вне РФ) — для РФ-контура оставлять vision
-  GigaChat/локальные варианты (Tesseract/веса DeepSeek-OCR) вне 0.21.0;
-  `rich_layout_recognition` зависит от изображения (на скриншотах может
-  вернуть только image-бокс — проверять на документах/таблицах); один
-  OCR-движок (`deepseek`), без кэша/дедупликации файлов; без OCR для
-  вложений голоса/видео/документов в MAX (только `PHOTO`); MAX-медиа
-  по-прежнему только `PHOTO`; `auxiliary.vision` не менялся.
+- OCR через DeepSeek OCR API (0.21.0 + 0.23.0, `prokop-ocr` /
+  `prokop-max-docs-ocr`, **opt-in** `ocr.enabled: false`): OCR только при
+  `ocr.enabled: true`; форматы PDF/DOC/DOCX/PPT/PPTX и изображения
+  PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям DeepSeek OCR API (лимиты
+  100 MiB / 1000 страниц / 180 с / 15 параллельных; цена $0.225/1000
+  страниц — тариф провайдера, не наши расчёты); данные уходят в DeepSeek
+  (вне РФ) — для РФ-контура оставлять vision GigaChat/локальные варианты
+  (Tesseract/веса DeepSeek-OCR) вне; `rich_layout_recognition` зависит от
+  изображения (на скриншотах может вернуть только image-бокс — проверять на
+  документах/таблицах), при коротком результате — один повтор
+  `text_recognition`; один OCR-движок (`deepseek`), без кэша/дедупликации
+  файлов; несколько вложений — только первое; голос/видео/аудио MAX в OCR
+  не идут; `auxiliary.vision` не менялся; CalDAV отклоняет абсолютные
+  `href` чужого origin; IMAP запрещает `\` в значениях поиска/папках.
 - Почта и Яндекс.Календарь (0.22.0, `prokop-mail-calendar`, **opt-in**
   `mail.enabled: false` / `calendar.enabled: false`): почта — без
   OAuth/XOAUTH2 для ящиков (логин/пароль или пароль приложения), без
@@ -775,6 +795,20 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   `allow_all: true` + `allow_write: true` без `allowed`/`allowed_chats`
   недопустимы. 4898 passed, 3 skipped, 0 failed (собрано 4901; +592 к
   0.21.0).
+- **0.23** — MAX документы → OCR, встроенный провайдер `gigachat` и
+  хардненинг 0.22.0 (`prokop-max-docs-ocr`): `MediaIngest` для `DOCUMENT`
+  (PDF/DOC/DOCX/PPT/PPTX и изображения → `[Текст из файла: …]`, заглушки
+  для выключенного OCR/неподдерживаемого формата/сбоя/загрузки),
+  `GatewayRuntime` для `PHOTO`/`DOCUMENT`, `_attachment_filename` для
+  офисных типов; OCR — `\btable\b` по границе слова, повтор
+  `rich_layout_recognition` → `text_recognition`, усечение `pages`,
+  `--max-chars` 200..200000; builtin-профиль `gigachat` (`gigachat-proxy`,
+  `127.0.0.1:8787`, `GIGACHAT_PROXY_KEY`, `supports_vision`);
+  CalDAV origin-check абсолютных `href`; IMAP запрет `\` в поиске/папках.
+  Ограничения: несколько вложений — только первое; DOC/PPT по возможностям
+  DeepSeek OCR API; голос MAX — `unsupported`; `gigachat` требует прокси;
+  почта/календарь без OAuth/IDLE и новых CLI-команд. 4958 passed, 3 skipped,
+  0 failed (собрано 4961; +60 к 0.22.0).
 - **1.0** — Skills Hub, плагины, `prokop setup`, локальные модели, стабильный API, PyPI.
 
 Ограничения: платные вызовы моделей для памяти и recall запрещены; Discord/Slack вне горизонта.

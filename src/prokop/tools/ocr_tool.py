@@ -29,6 +29,7 @@ from prokop.ocr import (
     OcrConfig,
     guess_content_type,
     ocr_config_from_dict,
+    truncate_pages,
 )
 from prokop.security.redact import mask_text
 from prokop.tools.command import workspace_root
@@ -300,13 +301,20 @@ async def handle_ocr_recognize(
 
     pages = list(getattr(result, "pages", ()) or ())
     text = str(getattr(result, "text", "") or "")
+    truncated = bool(getattr(result, "truncated", False))
+    if truncated and pages:
+        joined_len = sum(len(str(page or "")) for page in pages) + 2 * max(
+            0, len(pages) - 1
+        )
+        if joined_len > max_chars:
+            pages = truncate_pages([str(page or "") for page in pages], max_chars)
     response = {
         "ok": True,
         "purpose": str(getattr(result, "purpose", purpose) or purpose),
         "page_count": int(getattr(result, "page_count", len(pages)) or 0),
         "text": text,
         "pages": pages,
-        "truncated": bool(getattr(result, "truncated", False)),
+        "truncated": truncated,
     }
     log.info(
         "ocr_recognize purpose=%s pages=%d chars=%d truncated=%s",

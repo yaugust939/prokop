@@ -7,6 +7,7 @@ from prokop.ocr.engine import (
     OcrResult,
     guess_content_type,
     strip_layout_tokens,
+    truncate_pages,
 )
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "guess_content_type",
     "ocr_config_from_dict",
     "strip_layout_tokens",
+    "truncate_pages",
 ]

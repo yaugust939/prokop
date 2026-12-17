@@ -19,7 +19,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Iterable, Optional
 
 import httpx
 
@@ -117,6 +117,37 @@ def strip_layout_tokens(text: str) -> str:
     out = "\n".join(lines)
     out = _MANY_NEWLINES_RE.sub("\n\n", out)
     return out.strip()
+
+
+def truncate_pages(pages: Iterable[str], limit: int) -> list[str]:
+    """Усечь страницы так, чтобы их склейка через ``\n\n`` укладывалась в лимит.
+
+    Полные страницы сохраняются, пока хватает места; следующая обрезается
+    с ``…``; оставшиеся отбрасываются. Суммарная длина строк страниц и
+    разделителей не превышает ``limit``.
+    """
+    budget = max(1, int(limit))
+    result: list[str] = []
+    used = 0
+    for raw in pages:
+        page = str(raw or "")
+        sep = 2 if result else 0
+        if used + sep + len(page) <= budget:
+            result.append(page)
+            used += sep + len(page)
+            continue
+        remaining = budget - used - sep
+        if remaining <= 0:
+            break
+        if remaining == 1:
+            result.append("…")
+            break
+        piece = page[: remaining - 1].rstrip() + "…"
+        if len(piece) > remaining:
+            piece = piece[:remaining]
+        result.append(piece)
+        break
+    return result
 
 
 def _safe_filename(filename: str) -> str:
@@ -341,6 +372,7 @@ class DeepSeekOcrEngine:
             text = text[: limit - 1].rstrip() + "…"
             if len(text) > limit:
                 text = text[:limit]
+            pages = truncate_pages(pages, limit)
 
         page_count_raw = body.get("page_count")
         try:

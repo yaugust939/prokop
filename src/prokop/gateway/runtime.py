@@ -69,7 +69,11 @@ from prokop.gateway.origin import (
     reset_turn_origin,
 )
 from prokop.gateway.state import GatewayState
-from prokop.gateway.vision import MediaIngest, PHOTO_FALLBACK_TEXT
+from prokop.gateway.vision import (
+    DOCUMENT_FALLBACK_TEXT,
+    MediaIngest,
+    PHOTO_FALLBACK_TEXT,
+)
 from prokop.lockfile import FileLock, LockError
 from prokop.logging_setup import get_logger
 from prokop.timeutil import utcnow
@@ -583,10 +587,11 @@ class GatewayRuntime:
                     return
             if (
                 self.media_ingest is not None
-                and event.message_type is MessageType.PHOTO
+                and event.message_type in (MessageType.PHOTO, MessageType.DOCUMENT)
                 and event.attachments
             ):
                 original = event
+                is_document = event.message_type is MessageType.DOCUMENT
                 try:
                     updated = await self.media_ingest.ingest(adapter, event)
                     if isinstance(updated, InboundEvent):
@@ -595,13 +600,18 @@ class GatewayRuntime:
                     raise
                 except Exception as exc:  # noqa: BLE001 — сбой медиа не рушит цикл
                     self.log.warning(
-                        "приём изображения в сессии %s не удался: %s",
+                        "приём вложения в сессии %s не удался: %s",
                         event.session_key,
                         type(exc).__name__,
                     )
                     event = original
                 if not str(getattr(event, "text", "") or "").strip():
-                    event = replace(event, text=PHOTO_FALLBACK_TEXT)
+                    fallback = (
+                        DOCUMENT_FALLBACK_TEXT
+                        if is_document
+                        else PHOTO_FALLBACK_TEXT
+                    )
+                    event = replace(event, text=fallback)
             await self._ensure_chat_info(adapter, event)
             origin_token = bind_turn_origin(origin_from_event(event))
             binding = bind_chat_delivery(adapter, event.source.chat_id)

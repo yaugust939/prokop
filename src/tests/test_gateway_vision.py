@@ -34,8 +34,14 @@ from prokop.gateway.max import MaxAdapter
 from prokop.gateway.runtime import PHOTO_FALLBACK_TEXT, GatewayRuntime
 from prokop.gateway.state import GatewayState
 from prokop.gateway.vision import (
+    DOCUMENT_FAILED_TEXT,
+    DOCUMENT_FALLBACK_TEXT,
+    DOCUMENT_FETCH_FAILED_TEXT,
+    DOCUMENT_UNCONFIGURED_TEXT,
+    DOCUMENT_UNSUPPORTED_TEXT,
     IMAGE_FAILED_TEXT,
     IMAGE_UNCONFIGURED_TEXT,
+    OCR_FILE_TEXT_PREFIX,
     OCR_TEXT_PREFIX,
     MediaIngest,
     OpenAIVisionDescriber,
@@ -1161,3 +1167,344 @@ def test_max_photo_webp_ocr_replaces_vision_without_vision_request():
     assert len(router.messages) == 1
     assert router.messages[0]["params"].get("chat_id") == "500"
     assert router.messages[0]["body"].get("text") == "ответ"
+
+
+# --- DOCUMENT в MediaIngest и OCR-улучшения (0.23.0) -----------------------
+
+PDF_BYTES = b"%PDF-1.4 fake document bytes"
+
+
+class SequenceOcr:
+    """OCR с заранее заданной последовательностью ответов по вызовам."""
+
+    def __init__(self, texts: list[Any]) -> None:
+        self.texts = list(texts)
+        self.calls: list[tuple[bytes, str, str, Optional[str]]] = []
+
+    async def recognize(
+        self,
+        data: bytes,
+        *,
+        filename: str = "",
+        content_type: str = "",
+        purpose: Optional[str] = None,
+    ) -> Optional[OcrResult]:
+        self.calls.append((data, filename, content_type, purpose))
+        index = len(self.calls) - 1
+        text = self.texts[index] if index < len(self.texts) else None
+        if isinstance(text, Exception):
+            raise text
+        if text is None:
+            return None
+        return OcrResult(
+            text=text,
+            pages=(text,),
+            purpose=purpose or "text_recognition",
+            page_count=1,
+        )
+
+
+def document_event(
+    text: str = "",
+    *,
+    attachments: Optional[list[str]] = None,
+) -> InboundEvent:
+    return photo_event(
+        text,
+        attachments=attachments,
+        message_type=MessageType.DOCUMENT,
+    )
+
+
+def document_adapter(
+    *,
+    filename: str = "doc.pdf",
+    content_type: str = "application/pdf",
+    data: bytes = PDF_BYTES,
+) -> FakeFetchedAdapter:
+    return FakeFetchedAdapter(
+        fetched=FetchedAttachment(
+            data=data, filename=filename, content_type=content_type
+        )
+    )
+
+
+def test_media_ingest_document_ocr_success_skips_describer():
+    event = document_event("")
+    adapter = document_adapter()
+    describer = FakeDescriber("Не должен вызываться")
+    ocr = FakeOcr("Текст договора поставки")
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, event
+        )
+    )
+
+    assert result.text == f"{OCR_FILE_TEXT_PREFIX}Текст договора поставки]"
+    assert result.message_type is MessageType.DOCUMENT
+    assert event.text == "", "исходное событие не мутировано"
+    assert describer.calls == []
+    assert ocr.calls == [
+        (PDF_BYTES, "doc.pdf", "application/pdf", "text_recognition")
+    ]
+
+
+def test_media_ingest_document_ocr_keeps_caption_and_passes_hint():
+    event = document_event("Распознай реквизиты")
+    adapter = document_adapter()
+    describer = FakeDescriber()
+    ocr = FakeOcr("ООО Ромашка, ИНН 1234567890")
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, event
+        )
+    )
+
+    assert result.text == (
+        "Распознай реквизиты\n\n"
+        f"{OCR_FILE_TEXT_PREFIX}ООО Ромашка, ИНН 1234567890]"
+    )
+    assert ocr.calls[0][3] == "text_recognition"
+    assert describer.calls == []
+
+
+def test_media_ingest_document_without_ocr_gives_stub_without_fetch():
+    adapter = document_adapter()
+    describer = FakeDescriber()
+    result = run(
+        MediaIngest(describer, ocr=None, ocr_config=ocr_config()).ingest(
+            adapter, document_event("")
+        )
+    )
+    assert result.text == DOCUMENT_UNCONFIGURED_TEXT
+    assert "распознавание документов не настроено" in result.text
+    assert describer.calls == []
+    assert adapter.calls == []
+
+    with_caption = run(
+        MediaIngest(describer, ocr=None).ingest(adapter, document_event("Подпись"))
+    )
+    assert with_caption.text == f"Подпись\n\n{DOCUMENT_UNCONFIGURED_TEXT}"
+
+
+@pytest.mark.parametrize("text", [None, "", "   ", "абв"])
+def test_media_ingest_document_ocr_short_or_empty_gives_stub(text):
+    adapter = document_adapter()
+    describer = FakeDescriber("Не должен вызываться")
+    ocr = FakeOcr(text=text)
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config(min_text_chars=20)).ingest(
+            adapter, document_event("")
+        )
+    )
+
+    assert result.text == (
+        "[Пользователь прислал файл «doc.pdf»; текст распознать не удалось]"
+    )
+    assert describer.calls == []
+    assert len(ocr.calls) == 1
+
+
+def test_media_ingest_document_ocr_error_gives_stub_without_details(caplog):
+    adapter = document_adapter()
+    describer = FakeDescriber()
+    ocr = FakeOcr(error=RuntimeError("секрет-doc"))
+
+    with caplog.at_level(logging.WARNING):
+        result = run(
+            MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+                adapter, document_event("")
+            )
+        )
+
+    assert result.text.endswith("текст распознать не удалось]")
+    assert "doc.pdf" in result.text
+    assert "RuntimeError" in caplog.text
+    assert "секрет-doc" not in caplog.text
+    assert describer.calls == []
+
+
+@pytest.mark.parametrize(
+    "filename,content_type",
+    [
+        ("archive.zip", "application/zip"),
+        ("notes.txt", "text/plain"),
+        ("song.mp3", "audio/mpeg"),
+    ],
+)
+def test_media_ingest_document_unsupported_type_skips_ocr(filename, content_type):
+    adapter = document_adapter(filename=filename, content_type=content_type)
+    describer = FakeDescriber()
+    ocr = FakeOcr("не должен вызываться")
+
+    result = run(
+        MediaIngest(describer, ocr=ocr, ocr_config=ocr_config()).ingest(
+            adapter, document_event("")
+        )
+    )
+
+    assert result.text == (
+        f"[Пользователь прислал файл «{filename}»; "
+        "формат не поддерживается для OCR]"
+    )
+    assert ocr.calls == []
+    assert describer.calls == []
+
+
+def test_media_ingest_document_fetch_failure_gives_stub():
+    class NoneAdapter:
+        async def fetch_attachment(self, attachment: str) -> None:
+            return None
+
+    ocr = FakeOcr("текст")
+    result = run(
+        MediaIngest(None, ocr=ocr, ocr_config=ocr_config()).ingest(
+            NoneAdapter(), document_event("")
+        )
+    )
+    assert result.text == DOCUMENT_FETCH_FAILED_TEXT
+    assert result.text == "[Пользователь прислал файл; загрузка не удалась]"
+    assert ocr.calls == []
+
+
+def test_media_ingest_document_uses_fallback_name_from_content_type():
+    class NoNameAdapter:
+        async def fetch_attachment(self, attachment: str) -> Any:
+            return FetchedAttachment(
+                data=PDF_BYTES, filename="", content_type="application/pdf"
+            )
+
+    ocr = FakeOcr("Текст из PDF")
+    result = run(
+        MediaIngest(None, ocr=ocr, ocr_config=ocr_config()).ingest(
+            NoNameAdapter(), document_event("")
+        )
+    )
+    assert result.text == f"{OCR_FILE_TEXT_PREFIX}Текст из PDF]"
+    assert ocr.calls[0][1] == "file.pdf"
+    assert ocr.calls[0][2] == "application/pdf"
+
+
+def test_media_ingest_document_without_metadata_is_unsupported():
+    class NoMetaAdapter:
+        async def fetch_attachment(self, attachment: str) -> Any:
+            return FetchedAttachment(data=PDF_BYTES, filename="", content_type="")
+
+    ocr = FakeOcr("Текст")
+    result = run(
+        MediaIngest(None, ocr=ocr, ocr_config=ocr_config()).ingest(
+            NoMetaAdapter(), document_event("")
+        )
+    )
+    assert result.text == (
+        "[Пользователь прислал файл «file.bin»; "
+        "формат не поддерживается для OCR]"
+    )
+    assert ocr.calls == []
+
+
+@pytest.mark.parametrize(
+    "caption,purpose",
+    [
+        ("portable document", "text_recognition"),
+        ("stable version", "text_recognition"),
+        ("suitable option", "text_recognition"),
+        ("Распознай таблицу расходов", "rich_layout_recognition"),
+        ("extract table please", "rich_layout_recognition"),
+    ],
+)
+def test_media_ingest_layout_hint_word_boundary(caption, purpose):
+    ocr = FakeOcr("Длинный распознанный текст ответа")
+    run(
+        MediaIngest(
+            None, ocr=ocr, ocr_config=ocr_config(purpose="text_recognition")
+        ).ingest(document_adapter(), document_event(caption))
+    )
+    assert ocr.calls[0][3] == purpose
+
+
+def test_media_ingest_rich_layout_short_retries_text_recognition_for_photo():
+    ocr = SequenceOcr(
+        ["<|ref|>a<|/ref|>", "достаточно длинный распознанный текст таблицы 42"]
+    )
+    describer = FakeDescriber("Не должен вызываться")
+    result = run(
+        MediaIngest(
+            describer,
+            ocr=ocr,
+            ocr_config=ocr_config(min_text_chars=20),
+        ).ingest(webp_adapter(), photo_event("распознай таблицу"))
+    )
+    assert result.text.endswith(
+        "распознай таблицу\n\n"
+        "[Текст на изображении: достаточно длинный распознанный текст таблицы 42]"
+    )
+    assert [call[3] for call in ocr.calls] == [
+        "rich_layout_recognition",
+        "text_recognition",
+    ]
+    assert ocr.calls[0][0] == ocr.calls[1][0]
+    assert ocr.calls[0][1] == ocr.calls[1][1] == "photo.webp"
+    assert describer.calls == []
+
+
+def test_media_ingest_rich_layout_short_retries_text_recognition_for_document():
+    ocr = SequenceOcr(
+        ["<|ref|>a<|/ref|>", "полный текст договора после повтора OCR"]
+    )
+    describer = FakeDescriber()
+    result = run(
+        MediaIngest(
+            describer,
+            ocr=ocr,
+            ocr_config=ocr_config(min_text_chars=20),
+        ).ingest(document_adapter(), document_event("извлеки таблицу"))
+    )
+    assert result.text == (
+        "извлеки таблицу\n\n"
+        "[Текст из файла: полный текст договора после повтора OCR]"
+    )
+    assert [call[3] for call in ocr.calls] == [
+        "rich_layout_recognition",
+        "text_recognition",
+    ]
+    assert describer.calls == []
+
+
+def test_media_ingest_rich_layout_and_text_fallback_both_short_uses_vision():
+    ocr = SequenceOcr(["<|ref|>a<|/ref|>", "коротко"])
+    describer = FakeDescriber("Кот на столе")
+    result = run(
+        MediaIngest(
+            describer,
+            ocr=ocr,
+            ocr_config=ocr_config(min_text_chars=20),
+        ).ingest(webp_adapter(), photo_event("таблица"))
+    )
+    assert result.text == "таблица\n\n[Изображение: Кот на столе]"
+    assert len(ocr.calls) == 2
+    assert len(describer.calls) == 1
+
+
+def test_media_ingest_document_rich_layout_and_text_fallback_short_gives_stub():
+    ocr = SequenceOcr(["<|ref|>a<|/ref|>", "коротко"])
+    describer = FakeDescriber()
+    result = run(
+        MediaIngest(
+            describer,
+            ocr=ocr,
+            ocr_config=ocr_config(min_text_chars=20),
+        ).ingest(document_adapter(), document_event("таблица"))
+    )
+    assert result.text.endswith("текст распознать не удалось]")
+    assert len(ocr.calls) == 2
+    assert describer.calls == []
+
+
+def test_runtime_document_fallback_text_constant():
+    assert DOCUMENT_FALLBACK_TEXT == "[Пользователь прислал файл]"
+    assert DOCUMENT_FAILED_TEXT.endswith("текст распознать не удалось]")
+    assert DOCUMENT_UNSUPPORTED_TEXT.endswith("формат не поддерживается для OCR]")

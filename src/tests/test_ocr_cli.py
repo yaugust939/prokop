@@ -301,6 +301,15 @@ def test_ocr_invalid_max_chars_code_1(tmp_path):
     assert "max-chars" in err(ctx)
 
 
+@pytest.mark.parametrize("value", ["1", "199", "200001", "999999"])
+def test_ocr_max_chars_outside_bounds_code_1(tmp_path, value):
+    path = make_file(tmp_path)
+    ctx = make_ctx(tmp_path, ocr=enabled_ocr(), env={KEY_ENV: KEY})
+    assert main(["ocr", str(path), "--max-chars", value], context=ctx) == EXIT_USAGE
+    assert "max-chars" in err(ctx)
+    assert "200..200000" in err(ctx)
+
+
 # --- сбой движка ------------------------------------------------------------
 
 

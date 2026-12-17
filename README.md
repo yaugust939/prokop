@@ -10,7 +10,7 @@
 терминальные бэкенды, гейтвей). Реализовано по поведенческой спецификации
 (OpenSpec) — интерфейс и контракты зафиксированы в [`openspec/`](openspec).
 
-**Версия:** 0.22.0 — почта (`mail`, opt-in) и Яндекс.Календарь (`calendar`, opt-in).
+**Версия:** 0.23.0 — MAX документы → OCR, встроенный провайдер GigaChat и хардненинг 0.22.0.
 
 > **Паспорт проекта, ветки, дорожная карта и правила работы:** [`ПРОЕКТ.md`](ПРОЕКТ.md).
 > Две дорожки параллельно: движок (`docs/ROADMAP.md`, вехи M1–M4) и проверка
@@ -35,6 +35,9 @@
   `memory.sessions`/`memory.sources`;
 - `store` — хранилище сессий (SQLite + FTS5) и полнотекстовый поиск;
 - `providers` — слой модельных провайдеров (профили, реестр, смена модели без правки кода);
+  в 0.23.0 — встроенный профиль `gigachat` (алиасы `gigachat-proxy`/`giga`,
+  `base_url: http://127.0.0.1:8787/v1`, ключ `GIGACHAT_PROXY_KEY`,
+  `supports_vision: true`) — ручной entry-point плагин не нужен;
 - `transport` — транспорт вызовов модели (режим `chat_completions`);
 - `graph` — граф шагов: Python-DSL плана (`step`, `fan_out`, `when`, `wait`,
   `loop`), валидатор с фиксированными кодами, раннер с топологическим порядком
@@ -63,6 +66,10 @@
   0.21.0 — **OCR через DeepSeek OCR API** (`ocr`, opt-in, `enabled: false` по
   умолчанию): `prokop ocr`, инструмент `ocr_recognize` (тулсет `ocr`),
   входящие фото MAX → `[Текст на изображении: …]` с fallback на vision;
+  в 0.23.0 — входящие **документы MAX** (PDF/DOCX/PPTX и изображения) → OCR →
+  `[Текст из файла: …]`, без OCR/для неподдерживаемых форматов — честные
+  заглушки; повтор `rich_layout_recognition` → `text_recognition` при
+  пустом/коротком тексте;
 - `tasks` — Task Engine (0.15.0, **opt-in**): очередь задач профиля
   (`<профиль>/tasks/`), 9 статусов и жёсткая таблица переходов, зависимости
   `needs` (DAG), один ход на задачу (`executor: turn`), lease/recover, CLI
@@ -157,6 +164,7 @@ prokop graph validate|run|resume|show   # граф шагов: проверка,
 prokop tasks add|list|show|run|resume|pause|cancel|retry|recover   # очередь задач (opt-in)
 prokop docs build --input file.md --out report.pdf --format pdf --title "Отчёт"
 prokop docs templates [--json]       # шаблоны документов: report/spec/guide
+prokop ocr photo.webp [--layout] [--json]   # OCR текста/таблиц (0.21.0, opt-in)
 prokop mail accounts|folders|list|search|read|flag|send   # почта (0.22.0, opt-in)
 prokop calendar list|events|today|week|create|update|delete # Яндекс.Календарь (0.22.0, opt-in)
 ```
@@ -770,12 +778,26 @@ prokop gateway status --json
   Тулсет `ocr` (`toolsets.enabled: [core, ocr]`) даёт инструмент
   `ocr_recognize(path, purpose?, max_chars?)`: путь только внутри рабочей
   области, denylist секретов, лимит размера, ошибки — JSON.
-- **Границы.** Поддерживаются PDF/DOCX/PPTX и изображения
+- **Документы MAX (0.23.0).** Сообщение `DOCUMENT` (`file`) в MAX проходит
+  тот же `MediaIngest`: вложение скачивается с хостов MAX/CDN (≤ 20 MiB),
+  поддерживаемый формат (PDF/DOC/DOCX/PPT/PPTX или изображение) уходит в OCR,
+  и ход получает блок `[Текст из файла: <текст>]` (подпись сохраняется).
+  Заглушки: без `ocr.enabled` — `[Пользователь прислал файл «файл»;
+  распознавание документов не настроено]`, неподдерживаемый формат —
+  `...; формат не поддерживается для OCR]`, сбой/пусто —
+  `...; текст распознать не удалось]`, сбой скачивания —
+  `[Пользователь прислал файл; загрузка не удалась]`. В группе документ без
+  упоминания игнорируется. В `rich_layout_recognition` слово `table`
+  ищется по границе слова (`portable`/`stable` не переключают режим); если
+  разметка дала пустой/короткий текст — один повтор `text_recognition`.
+  При усечении по `max_chars` режутся и `pages`; `--max-chars` —
+  200..200000.
+- **Границы.** Поддерживаются PDF/DOC/PPT/DOCX/PPTX и изображения
   PNG/JPEG/WebP/GIF/BMP/TIFF — по возможностям DeepSeek OCR API (файл
   ≤ 100 MiB, ≤ 1000 страниц, ≤ 180 с, тариф провайдера $0.225/1000
   страниц). **Данные уходят в DeepSeek (вне РФ)** — для РФ-контура
-  остаются vision GigaChat и локальные варианты вне 0.21.0. Один движок
-  (`deepseek`), без кэша/дедупликации; OCR только для `PHOTO` MAX;
+  остаются vision GigaChat и локальные варианты. Один движок (`deepseek`),
+  без кэша/дедупликации; несколько вложений — только первое;
   `auxiliary.vision` не менялся. Подробнее — `docs/GUIDE.md`.
 
 ### Почта и Яндекс.Календарь (0.22.0, opt-in)
@@ -949,7 +971,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На момент публикации — **4898 passed**, 3 skipped (собрано 4901; на Linux/macOS — 2 skipped).
+На момент публикации — **4958 passed**, 3 skipped (собрано 4961; на Linux/macOS — 2 skipped).
 
 ## Спецификация
 
