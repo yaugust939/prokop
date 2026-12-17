@@ -21,6 +21,7 @@ from prokop.cli import commands
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context
 from prokop.cli.main import EXIT_OK, main
 from prokop.config import Config
+from prokop.cron.store import JobStore
 from prokop.memory.store import SCHEMA_VERSION
 
 
@@ -175,7 +176,7 @@ def test_console_script_is_declared():
 def test_json_output_is_valid_and_keeps_cyrillic(tmp_path):
     ctx = make_ctx(tmp_path)
     assert main(["cron", "add", "--name", "проверка", "--schedule", "каждые 2ч",
-                 "--prompt", "скажи привет"], context=ctx) == EXIT_OK
+                 "--prompt", "скажи привет", "--target", "opencode"], context=ctx) == EXIT_OK
 
     ctx2 = make_ctx(tmp_path, env={})
     assert main(["--json", "cron", "list"], context=ctx2) == EXIT_OK
@@ -529,6 +530,41 @@ def test_cron_add_requires_payload(tmp_path):
     ctx = make_ctx(tmp_path)
     code = main(["cron", "add", "--name", "x", "--schedule", "каждые 2ч"], context=ctx)
     assert code == EXIT_USAGE
+
+
+def test_cron_add_rejects_prompt_only_local_target(tmp_path):
+    ctx = make_ctx(tmp_path)
+    code = main(["cron", "add", "--name", "x", "--schedule", "каждые 2ч",
+                 "--prompt", "p"], context=ctx)
+    assert code == EXIT_USAGE
+    assert "opencode" in err(ctx)
+
+
+def test_cron_add_accepts_prompt_only_opencode_target(tmp_path):
+    ctx = make_ctx(tmp_path)
+    code = main(["cron", "add", "--name", "x", "--schedule", "каждые 2ч",
+                 "--prompt", "p", "--target", "opencode:kladez"], context=ctx)
+    assert code == EXIT_OK, err(ctx)
+
+
+def test_cron_add_rejects_unsupported_target(tmp_path):
+    ctx = make_ctx(tmp_path)
+    code = main(["cron", "add", "--name", "x", "--schedule", "каждые 2ч",
+                 "--script", "echo hi", "--target", "источник"], context=ctx)
+    assert code == EXIT_USAGE
+    assert "доставк" in err(ctx)
+
+
+def test_cron_tick_reports_store_error(tmp_path):
+    ctx = make_ctx(tmp_path)
+    store = JobStore(ctx.home)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text("{broken", encoding="utf-8")
+    before = store.path.read_bytes()
+    assert main(["--json", "cron", "tick"], context=ctx) == EXIT_OK
+    assert store.path.read_bytes() == before
+    payload = json.loads(out(ctx))
+    assert payload["store_error"]
 
 
 # --- ход агента -----------------------------------------------------------

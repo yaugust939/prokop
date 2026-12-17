@@ -210,6 +210,11 @@ def build_parser() -> argparse.ArgumentParser:
     cron_add_p.add_argument("--prompt", help="промпт (задание с агентом)")
     cron_add_p.add_argument("--script", help="скрипт (задание без агента)")
     cron_add_p.add_argument("--no-agent", action="store_true", help="исполнять без агента")
+    cron_add_p.add_argument(
+        "--target",
+        default="локально",
+        help="цель доставки: локально (по умолчанию) или opencode[:проект]",
+    )
     _add_json_flag(cron_add_p)
     cron_tick_p = cron_sub.add_parser("tick", help="исполнить наступившие задания")
     _add_json_flag(cron_tick_p)
@@ -939,6 +944,7 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
                 prompt=args.prompt,
                 script=args.script,
                 no_agent=bool(args.no_agent),
+                target=args.target,
             )
         if sub == "tick":
             return commands.cron_tick(ctx)
