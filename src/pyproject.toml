@@ -2,11 +2,23 @@
 name = "prokop"
 version = "0.22.0"
 description = "prokop — ядро универсального агента (реализация по поведенческой спецификации OpenSpec)"
+authors = [
+    { name = "Вишняков Андрей Владимирович (Andrey Vishniakov, yaugust939)" },
+]
+maintainers = [
+    { name = "ИП Вишняков Андрей Владимирович, ИНН 781910285960, ОГРНИП 317784700076892" },
+]
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27",
     "PyYAML>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/yaugust939/prokop"
+Source = "https://gitverse.ru/rightdigits/prokop"
+Repository = "https://gitverse.ru/rightdigits/prokop"
 
 [project.scripts]
 prokop = "prokop.cli.main:main"

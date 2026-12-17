@@ -20,6 +20,12 @@
 from __future__ import annotations
 
 __version__ = "0.22.0"
+__author__ = "Вишняков Андрей Владимирович (Andrey Vishniakov, yaugust939)"
+__copyright__ = (
+    "Copyright (c) 2026 Вишняков Андрей Владимирович; "
+    "ИП, ИНН 781910285960, ОГРНИП 317784700076892"
+)
+__license__ = "MIT"
 
 from prokop.home import home_dir, resolve, profile_name
 

@@ -967,6 +967,13 @@ python -m pytest tests -q
 - [`docs/FAQ.md`](docs/FAQ.md) — частые вопросы.
 - [`docs/MARKETING.md`](docs/MARKETING.md) — позиционирование и ключевые сообщения.
 
+## Автор и правообладатель
+
+- **Автор / правообладатель:** Вишняков Андрей Владимирович (Andrey Vishniakov, `yaugust939`)
+- **ИП:** ИНН 781910285960, ОГРНИП 317784700076892
+- **Репозитории:** [GitVerse](https://gitverse.ru/rightdigits/prokop) · [GitHub](https://github.com/yaugust939/prokop)
+- Полная атрибуция — в [`NOTICE`](NOTICE) и [`LICENSE`](LICENSE).
+
 ## Лицензия
 
 [MIT](LICENSE).
