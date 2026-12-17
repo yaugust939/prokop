@@ -229,6 +229,59 @@ def test_discover_home_http_error(tmp_path: Path):
     assert "HTTP 500" in str(exc_info.value)
 
 
+def test_discover_home_rejects_foreign_absolute_home(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/":
+            xml = HOME_XML_HEAD + (
+                "<d:response><d:href>/</d:href><d:propstat><d:prop>"
+                "<d:current-user-principal><d:href>/principals/user-1/</d:href>"
+                "</d:current-user-principal>"
+                "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+                "</d:response></d:multistatus>"
+            )
+        else:
+            xml = HOME_XML_HEAD + (
+                "<d:response><d:href>/principals/user-1/</d:href>"
+                "<d:propstat><d:prop>"
+                "<c:calendar-home-set>"
+                "<d:href>https://evil.example/calends/1/</d:href>"
+                "</c:calendar-home-set>"
+                "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+                "</d:response></d:multistatus>"
+            )
+        return httpx.Response(207, content=xml.encode("utf-8"))
+
+    client, _store, path = _make(tmp_path, handler, home="")
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client.discover_home()
+    assert "чужого origin" in str(exc_info.value)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved.get("home") == ""
+    assert len(requests) == 2
+    assert all(req.url.host == "caldav.example" for req in requests)
+
+
+def test_discover_home_rejects_stored_foreign_home(tmp_path: Path):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(207, content=b"")
+
+    client, _store, path = _make(
+        tmp_path, handler, home="https://evil.example/calends/1/"
+    )
+    with pytest.raises(CalendarRuntimeError) as exc_info:
+        client.discover_home()
+    assert "чужого origin" in str(exc_info.value)
+    assert requests == []
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved.get("home") == "https://evil.example/calends/1/"
+
+
 # ── календари ─────────────────────────────────────────────────────
 
 

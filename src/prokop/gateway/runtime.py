@@ -585,13 +585,16 @@ class GatewayRuntime:
                 event = await self._ingest_voice(adapter, event)
                 if event is None:
                     return
+            is_document = event.message_type is MessageType.DOCUMENT
+            is_media_event = event.message_type is MessageType.PHOTO or (
+                is_document and event.source.platform == "max"
+            )
             if (
                 self.media_ingest is not None
-                and event.message_type in (MessageType.PHOTO, MessageType.DOCUMENT)
+                and is_media_event
                 and event.attachments
             ):
                 original = event
-                is_document = event.message_type is MessageType.DOCUMENT
                 try:
                     updated = await self.media_ingest.ingest(adapter, event)
                     if isinstance(updated, InboundEvent):

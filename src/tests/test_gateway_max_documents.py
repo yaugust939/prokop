@@ -18,9 +18,10 @@ import httpx
 import pytest
 
 import prokop.gateway.vision as vision_module
+from prokop.gateway.adapters import SendResult
 from prokop.gateway.auth import SenderGate
 from prokop.gateway.commands import handle_builtin_command
-from prokop.gateway.events import MessageType
+from prokop.gateway.events import Author, InboundEvent, MessageType, Source
 from prokop.gateway.max import (
     MaxAdapter,
     _attachment_filename,
@@ -403,3 +404,48 @@ def test_attachment_filename_office_types(mime, expected):
 
 def test_vision_module_exports_document_constants():
     assert vision_module.DOCUMENT_FALLBACK_TEXT == DOCUMENT_FALLBACK_TEXT
+
+
+def test_runtime_ignores_telegram_document_without_changing_caption():
+    class TelegramAdapterStub:
+        platform = "telegram"
+        retry_safe = False
+
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, str]] = []
+
+        async def set_typing(self, chat_id: str) -> None:
+            return None
+
+        async def send_text(self, chat_id: str, text: str, **kwargs: Any) -> Any:
+            self.sent.append((chat_id, text))
+            return SendResult.success("m1")
+
+    turns: list[tuple[str, str]] = []
+    adapter = TelegramAdapterStub()
+
+    async def turn(session: str, text: str) -> str:
+        turns.append((session, text))
+        return "ответ"
+
+    runtime = GatewayRuntime(
+        [],
+        run_turn=turn,
+        state=GatewayState(),
+        authorizer=SenderGate(allow_all=True),
+        event_command_handler=handle_builtin_command,
+        media_ingest=MediaIngest(None, ocr=None),
+    )
+    event = InboundEvent(
+        text="договор во вложении",
+        author=Author("u1", "Иван"),
+        source=Source(platform="telegram", chat_type="dm", chat_id="77"),
+        message_type=MessageType.DOCUMENT,
+        attachments=["file-1"],
+        event_id="ev-1",
+    )
+
+    run(runtime._process(adapter, event))  # type: ignore[arg-type]
+
+    assert turns == [("telegram:dm:77", "договор во вложении")]
+    assert adapter.sent == [("77", "ответ")]

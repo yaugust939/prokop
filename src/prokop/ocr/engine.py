@@ -131,6 +131,8 @@ def truncate_pages(pages: Iterable[str], limit: int) -> list[str]:
     used = 0
     for raw in pages:
         page = str(raw or "")
+        if not page:
+            continue
         sep = 2 if result else 0
         if used + sep + len(page) <= budget:
             result.append(page)

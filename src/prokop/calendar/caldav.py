@@ -44,7 +44,7 @@ CAL = CAL_NS
 ICAL = ICAL_NS
 CS = CS_NS
 
-USER_AGENT = "prokop-calendar/0.23.0"
+USER_AGENT = "prokop-calendar/0.22.0"
 
 _UID_RE = re.compile(r"^[A-Za-z0-9._@\-]{1,200}$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -290,7 +290,13 @@ class CalDavClient:
         data = self.creds.load()
         existing = data.get("home")
         if isinstance(existing, str) and existing.strip():
-            return existing.strip()
+            value = existing.strip()
+            low = value.lower()
+            if (
+                low.startswith("http://") or low.startswith("https://")
+            ) and not self._same_origin(value):
+                raise CalendarRuntimeError("CalDAV вернул URL чужого origin")
+            return value
 
         resp = self._request(
             "PROPFIND",
@@ -323,6 +329,11 @@ class CalDavClient:
         home = _prop_href(root2, CAL_NS, "calendar-home-set")
         if not home:
             raise CalendarRuntimeError("некорректный ответ CalDAV (XML)")
+        low = home.lower()
+        if (
+            low.startswith("http://") or low.startswith("https://")
+        ) and not self._same_origin(home):
+            raise CalendarRuntimeError("CalDAV вернул URL чужого origin")
         self.creds.update_home(home)
         return home
 
