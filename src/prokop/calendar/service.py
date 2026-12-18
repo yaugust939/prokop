@@ -568,111 +568,106 @@ class CalendarService:
             event = self._find_or_raise(uid_text)
 
             old_all_day = bool(event.get("all_day"))
-            new_all_day = (
-                self._validate_all_day(provided["all_day"])
-                if "all_day" in provided
-                else old_all_day
-            )
-            summary_val = (
-                self._validate_summary(provided["summary"])
-                if "summary" in provided
-                else str(event.get("summary") or "")
-            )
-            description_val = (
-                self._validate_description(provided["description"])
-                if "description" in provided
-                else str(event.get("description") or "")
-            )
-            location_val = (
-                self._validate_location(provided["location"])
-                if "location" in provided
-                else str(event.get("location") or "")
-            )
-            url_val = (
-                self._validate_url(provided["url"])
-                if "url" in provided
-                else str(event.get("url") or "")
-            )
-            rrule_val = (
-                self._validate_rrule(provided["rrule"])
-                if "rrule" in provided
-                else str(event.get("rrule") or "")
-            )
-            reminders_val = (
-                self._validate_reminders(provided["reminders"])
-                if "reminders" in provided
-                else [int(item) for item in (event.get("reminders") or [])]
-            )
+            new_all_day = old_all_day
+            # В клиент уходят только явно запрошенные поля. Иначе
+            # update_event_ics перегенерирует VALARM и переписывает
+            # неизменённые свойства (например, параметры TRIGGER).
+            update_fields: dict[str, Any] = {}
+            summary_val = str(event.get("summary") or "")
+            if "summary" in provided:
+                summary_val = self._validate_summary(provided["summary"])
+                update_fields["summary"] = summary_val
+            description_val = str(event.get("description") or "")
+            if "description" in provided:
+                description_val = self._validate_description(provided["description"])
+                update_fields["description"] = description_val
+            location_val = str(event.get("location") or "")
+            if "location" in provided:
+                location_val = self._validate_location(provided["location"])
+                update_fields["location"] = location_val
+            url_val = str(event.get("url") or "")
+            if "url" in provided:
+                url_val = self._validate_url(provided["url"])
+                update_fields["url"] = url_val
+            rrule_val = str(event.get("rrule") or "")
+            if "rrule" in provided:
+                rrule_val = self._validate_rrule(provided["rrule"])
+                update_fields["rrule"] = rrule_val
+            reminders_val = [int(item) for item in (event.get("reminders") or [])]
+            if "reminders" in provided:
+                reminders_val = self._validate_reminders(provided["reminders"])
+                update_fields["reminders"] = tuple(reminders_val)
 
-            start_raw = (
-                provided["start"]
-                if "start" in provided
-                else event.get("start")
+            out_start: Any = event.get("start")
+            out_end: Any = event.get("end")
+            dates_update = any(
+                key in provided for key in ("start", "end", "all_day")
             )
-            if start_raw is None or (
-                isinstance(start_raw, str) and not start_raw.strip()
-            ):
-                raise CalendarUsageError("start: не задан")
-            start_dt = parse_dt(start_raw, default_time="00:00")
+            if dates_update:
+                if "all_day" in provided:
+                    new_all_day = self._validate_all_day(provided["all_day"])
+                start_raw = (
+                    provided["start"]
+                    if "start" in provided
+                    else event.get("start")
+                )
+                if start_raw is None or (
+                    isinstance(start_raw, str) and not start_raw.strip()
+                ):
+                    raise CalendarUsageError("start: не задан")
+                start_dt = parse_dt(start_raw, default_time="00:00")
 
-            end_provided = "end" in provided and bool(
-                str(provided.get("end") or "").strip()
-            )
-            if new_all_day:
-                start_date = start_dt.date()
-                if end_provided:
-                    end_date = parse_dt(provided["end"]).date()
-                elif not old_all_day:
-                    end_date = start_date + timedelta(days=1)
+                end_provided = "end" in provided and bool(
+                    str(provided.get("end") or "").strip()
+                )
+                if new_all_day:
+                    start_date = start_dt.date()
+                    if end_provided:
+                        end_date = parse_dt(provided["end"]).date()
+                    elif not old_all_day:
+                        end_date = start_date + timedelta(days=1)
+                    else:
+                        old_end = event.get("end")
+                        end_date = start_date + timedelta(days=1)
+                        if old_end:
+                            try:
+                                candidate = parse_dt(old_end).date()
+                                if candidate > start_date:
+                                    end_date = candidate
+                            except CalendarUsageError:
+                                pass
+                    if end_date <= start_date:
+                        end_date = start_date + timedelta(days=1)
+                    build_start: Any = start_date.isoformat()
+                    build_end: Any = end_date.isoformat()
+                    out_start = build_start
+                    out_end = build_end
                 else:
-                    old_end = event.get("end")
-                    end_date = start_date + timedelta(days=1)
-                    if old_end:
-                        try:
-                            candidate = parse_dt(old_end).date()
-                            if candidate > start_date:
-                                end_date = candidate
-                        except CalendarUsageError:
-                            pass
-                if end_date <= start_date:
-                    end_date = start_date + timedelta(days=1)
-                build_start: Any = start_date.isoformat()
-                build_end: Any = end_date.isoformat()
-                out_start = build_start
-                out_end = build_end
-            else:
-                if end_provided:
-                    end_dt = parse_dt(provided["end"])
-                elif old_all_day:
-                    end_dt = start_dt + timedelta(hours=1)
-                else:
-                    old_end = event.get("end")
-                    end_dt = start_dt + timedelta(hours=1)
-                    if old_end:
-                        try:
-                            candidate_dt = parse_dt(old_end)
-                            if candidate_dt > start_dt:
-                                end_dt = candidate_dt
-                        except CalendarUsageError:
-                            pass
-                if end_dt <= start_dt:
-                    end_dt = start_dt + timedelta(hours=1)
-                build_start = start_dt
-                build_end = end_dt
-                out_start = fmt_local(start_dt)
-                out_end = fmt_local(end_dt)
+                    if end_provided:
+                        end_dt = parse_dt(provided["end"])
+                    elif old_all_day:
+                        end_dt = start_dt + timedelta(hours=1)
+                    else:
+                        old_end = event.get("end")
+                        end_dt = start_dt + timedelta(hours=1)
+                        if old_end:
+                            try:
+                                candidate_dt = parse_dt(old_end)
+                                if candidate_dt > start_dt:
+                                    end_dt = candidate_dt
+                            except CalendarUsageError:
+                                pass
+                    if end_dt <= start_dt:
+                        end_dt = start_dt + timedelta(hours=1)
+                    build_start = start_dt
+                    build_end = end_dt
+                    out_start = fmt_local(start_dt)
+                    out_end = fmt_local(end_dt)
+                update_fields["start"] = build_start
+                update_fields["end"] = build_end
+                if "all_day" in provided:
+                    update_fields["all_day"] = new_all_day
 
-            update_fields = {
-                "summary": summary_val,
-                "start": build_start,
-                "end": build_end,
-                "all_day": new_all_day,
-                "description": description_val,
-                "location": location_val,
-                "url": url_val,
-                "rrule": rrule_val,
-                "reminders": tuple(reminders_val),
-            }
             saved = self.client.update_event(event, fields=update_fields) or {}
             desc_out, desc_truncated = self._cap_description(description_val)
             result_event = {

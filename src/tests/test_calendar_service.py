@@ -539,9 +539,35 @@ def test_update_summary_only_preserves_fields():
     assert event["reminders"] == [15]
     assert event["etag"] == '"e2"'
     _old, fields = fake.updated[0]
-    assert fields["summary"] == "Новое название"
-    assert fields["all_day"] is False
-    assert fields["reminders"] == (15,)
+    assert fields == {"summary": "Новое название"}
+
+
+def test_update_sends_reminders_only_when_explicit():
+    service, fake = _make(allow_write=True)
+    _seed(fake)
+    service.update("e@x", location="Дом")
+    _old, fields = fake.updated[-1]
+    assert fields == {"location": "Дом"}
+    assert "reminders" not in fields
+
+    service.update("e@x", reminders=[30])
+    _old, fields = fake.updated[-1]
+    assert fields == {"reminders": (30,)}
+
+
+def test_update_time_only_sends_dates_without_touching_reminders():
+    service, fake = _make(allow_write=True)
+    _seed(fake)
+    result = service.update("e@x", start="2026-12-17 12:00")
+    _old, fields = fake.updated[-1]
+    assert set(fields) == {"start", "end"}
+    assert "reminders" not in fields
+    assert "all_day" not in fields
+    assert "summary" not in fields
+    assert fmt_local(fields["start"]) == "2026-12-17 12:00"
+    assert fmt_local(fields["end"]) == "2026-12-17 13:00"
+    assert result["event"]["reminders"] == [15]
+    assert result["event"]["summary"] == "Встреча"
 
 
 def test_update_switches_timed_to_all_day_per_spec():

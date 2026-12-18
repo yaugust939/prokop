@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.26.0
+python -c "import prokop; print(prokop.__version__)"   # 0.27.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -1306,6 +1306,10 @@ preview`. **Ограничения 0.25.0:** только уровни `low|medi
   `X-*`/VALARM/другие VEVENT; неподдерживаемые поля — `CalendarUsageError`.
   Поиск по UID идёт через CalDAV `REPORT` с фильтром UID и берёт фактический
   `href`/`etag`/`raw_ics`; origin-check абсолютных href сохранён.
+  С 0.27 `prokop calendar update` передаёт в патч только явно указанные поля:
+  правка заголовка/времени не трогает `VALARM` (сложные `ACTION`, `REPEAT`,
+  `X-*`), `X-*`, `ATTENDEE`, `EXDATE` и `CATEGORIES`; явный `--reminders`
+  заменяет будильники простыми `DISPLAY`-напоминаниями.
 - **Cron.** Повреждённый/недоступный `jobs.json` не перезаписывается
   (`JobStoreError`, старый файл остаётся, есть `jobs.json.bak`); `cron tick
   --json` показывает `store_error`, `delivery_errors`, `delivery_pending`,
@@ -2454,7 +2458,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 5091 passed, 3 skipped (собрано 5094)
+python -m pytest tests -q        # 5094 passed, 3 skipped (собрано 5097)
 ```
 
 ## 7. Устранение неполадок

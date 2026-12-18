@@ -890,6 +890,111 @@ def test_update_event_dates_all_day_and_reminders(tmp_path: Path):
     assert "ATTENDEE:mailto:a@example.com" in body
 
 
+def test_service_update_preserves_valarm_and_unknown_props_roundtrip(tmp_path: Path):
+    """Публичный путь: CalendarService.update → CalDavClient PUT → чтение обратно."""
+    from prokop.calendar.ics import parse_ics_events
+    from prokop.calendar.service import CalendarService
+
+    alarm = (
+        "BEGIN:VALARM\r\n"
+        "ACTION:EMAIL\r\n"
+        "TRIGGER;RELATED=END:-PT30M\r\n"
+        "REPEAT:2\r\n"
+        "DURATION:PT5M\r\n"
+        "SUMMARY:Напоминание\r\n"
+        "DESCRIPTION:Текст письма\r\n"
+        "ATTENDEE:mailto:b@example.com\r\n"
+        "X-CUSTOM-ALARM;X-KEEP=yes:keep-me\r\n"
+        "END:VALARM\r\n"
+    )
+    raw_ics = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        "UID:e@x\r\nDTSTART;TZID=Europe/Moscow:20261217T100000\r\n"
+        "DTEND;TZID=Europe/Moscow:20261217T110000\r\n"
+        "SUMMARY:Встреча\r\n"
+        "ATTENDEE;CN=Анна:mailto:a@example.com\r\n"
+        "EXDATE;TZID=Europe/Moscow:20261224T100000\r\n"
+        "CATEGORIES:Работа,Важное\r\n"
+        "X-CUSTOM;X-FOO=bar:value\r\n"
+        + alarm
+        + "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    state = {"ics": raw_ics, "etag": '"e1"'}
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "PROPFIND":
+            return httpx.Response(207, text=_calendars_xml())
+        if request.method == "REPORT":
+            return httpx.Response(
+                207,
+                text=_report_xml(
+                    [
+                        (
+                            "/calends/1/events-abc/server-id@yandex.ics",
+                            state["etag"],
+                            state["ics"],
+                        )
+                    ]
+                ),
+            )
+        if request.method == "PUT":
+            state["ics"] = request.content.decode("utf-8")
+            state["etag"] = '"e2"'
+            return httpx.Response(204, headers={"ETag": '"e2"'})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    cfg = CalendarConfig(enabled=True, allow_write=True, base_url=BASE)
+    client, _store, creds_path = _make(tmp_path, handler, config=cfg)
+    service = CalendarService(cfg, creds_path, client=client)
+
+    result = service.update("e@x", summary="Новое")
+    assert result["event"]["summary"] == "Новое"
+    assert result["event"]["reminders"] == [30]
+    assert result["event"]["start"] == "2026-12-17 10:00"
+    assert result["event"]["end"] == "2026-12-17 11:00"
+    put1 = [req for req in seen if req.method == "PUT"][-1]
+    assert put1.headers["if-match"] == '"e1"'
+    body1 = put1.content.decode("utf-8")
+    assert "SUMMARY:Новое" in body1
+    assert "DTSTART;TZID=Europe/Moscow:20261217T100000" in body1
+    assert body1.count("BEGIN:VALARM") == 1
+    assert alarm in body1.replace("\r\n ", "")
+    for line in (
+        "ATTENDEE;CN=Анна:mailto:a@example.com",
+        "EXDATE;TZID=Europe/Moscow:20261224T100000",
+        "CATEGORIES:Работа,Важное",
+        "X-CUSTOM;X-FOO=bar:value",
+    ):
+        assert line in body1.replace("\r\n ", "")
+
+    # Изменение времени: читаем обновлённый ICS обратно по REPORT и патчим даты.
+    result2 = service.update("e@x", start="2026-12-17 12:00")
+    assert result2["event"]["start"] == "2026-12-17 12:00"
+    assert result2["event"]["end"] == "2026-12-17 13:00"
+    put2 = [req for req in seen if req.method == "PUT"][-1]
+    assert put2.headers["if-match"] == '"e2"'
+    body2 = put2.content.decode("utf-8")
+    unfolded = body2.replace("\r\n ", "")
+    assert "SUMMARY:Новое" in unfolded
+    assert "DTSTART:20261217T090000Z" in unfolded
+    assert "DTEND:20261217T100000Z" in unfolded
+    assert body2.count("BEGIN:VALARM") == 1
+    assert alarm in unfolded
+    for line in (
+        "ATTENDEE;CN=Анна:mailto:a@example.com",
+        "EXDATE;TZID=Europe/Moscow:20261224T100000",
+        "CATEGORIES:Работа,Важное",
+        "X-CUSTOM;X-FOO=bar:value",
+    ):
+        assert line in unfolded
+    parsed = parse_ics_events(state["ics"])
+    assert len(parsed) == 1
+    assert parsed[0]["summary"] == "Новое"
+    assert parsed[0]["start"] == "2026-12-17 12:00"
+
+
 def test_delete_event_statuses(tmp_path: Path):
     seen: list[httpx.Request] = []
     state = {"status": 204}
