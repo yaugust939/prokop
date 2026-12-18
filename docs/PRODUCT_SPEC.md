@@ -414,12 +414,15 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
 
   В 0.27.0 (**календарь без потери данных**, `prokop-calendar-0270`):
   `CalendarService.update` передаёт в `update_event` только явно запрошенные
-  поля; при правке заголовка/времени исходные `VALARM` (включая
-  `ACTION:EMAIL`, `REPEAT`, `DURATION`, `X-*`, параметры `TRIGGER`),
-  `ATTENDEE`, `EXDATE`, `CATEGORIES`, `X-*` и `TZID` сохраняются дословно.
-  Явный `reminders` заменяет будильники простыми `DISPLAY`-напоминаниями.
-  Проверка — сквозной путь `CalendarService.update` → `CalDavClient` PUT →
-  чтение ICS обратно через тестовый CalDAV-обработчик.
+  поля. При правке не-датовых полей ICS патчится точечно: `DTSTART`/`DTEND`
+  и `TZID` остаются прежними, а исходные `VALARM` (включая `ACTION:EMAIL`,
+  `REPEAT`, `DURATION`, `X-*`, параметры `TRIGGER`), `ATTENDEE`, `EXDATE`,
+  `CATEGORIES`, `X-*` сохраняются дословно. При правке `start`/`end`
+  пересчитываются только `DTSTART`/`DTEND` (в UTC) и `all_day` (если передан),
+  `VALARM` и прочие неизменённые свойства сохраняются. Явный `reminders`
+  заменяет будильники простыми `DISPLAY`-напоминаниями. Проверка — сквозной
+  путь `CalendarService.update` → `CalDavClient` PUT → чтение ICS обратно
+  через тестовый CalDAV-обработчик.
 
 ### 3.3 Интеграция с opencode (MCP-сервер `prokop`)
 | Инструмент | Назначение |
@@ -642,8 +645,10 @@ Python-пакет (`pip install -e src`), Docker-образ и интеграц�
   (собрано 5094; +38 к 0.25.0).
 - Календарь без потери данных (0.27.0, `prokop-calendar-0270`):
   `CalendarService.update` отправляет только явно запрошенные поля; правка
-  заголовка/времени сохраняет исходные `VALARM`, `X-*`, `ATTENDEE`, `EXDATE`,
-  `CATEGORIES` и `TZID`; явный `reminders` заменяет будильники простыми
+  заголовка/описания/места сохраняет `DTSTART`, `TZID`, `VALARM`, `X-*`,
+  `ATTENDEE`, `EXDATE`, `CATEGORIES`; правка `start`/`end` пересчитывает
+  только `DTSTART`/`DTEND` (в UTC) и `all_day` (если передан), сохраняя
+  `VALARM` и прочие свойства; явный `reminders` заменяет будильники простыми
   `DISPLAY`. 5094 passed, 3 skipped, 0 failed (собрано 5097; +3 к 0.26.0).
 
 ## 8. Роадмап
