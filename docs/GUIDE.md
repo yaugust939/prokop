@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.25.0
+python -c "import prokop; print(prokop.__version__)"   # 0.26.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -449,7 +449,7 @@ subagents:
 | `prokop voice say <текст> --out <файл> [--json]` | синтезировать текст в файл (нужен `voice.enabled: true` и `voice.tts`) |
 | `prokop cron list` | задания планировщика |
 | `prokop cron add --name N --schedule S [--prompt P \| --script X] [--no-agent] [--target локально\|opencode[:проект]]` | создать задание (prompt-only — только с `opencode…`; 0.24.0) |
-| `prokop cron tick` | исполнить наступившие задания (один тик; `--json`: `store_error`, `delivery_errors`, `delivery_pending`, `interrupted`, `warnings`) |
+| `prokop cron tick` | исполнить наступившие задания (один тик; `--json`: `store_error`, `delivery_errors`, `delivery_pending`, `delivery_exhausted`, `interrupted`, `active`, `stale_completions`, `warnings`) |
 | `prokop mcp list` | настроенные MCP-серверы с признаком включённости |
 | `prokop mcp tools <сервер>` | инструменты сервера (исходное имя → имя в реестре) |
 | `prokop mcp call <сервер> <инструмент> --args '<json>'` | вызвать инструмент сервера |
@@ -1314,6 +1314,10 @@ preview`. **Ограничения 0.25.0:** только уровни `low|medi
   `cron/outbox/<job>/<run_id>.json` с повтором. Prompt-only без скрипта
   разрешён только с целью `opencode…`; `cron add --target` добавлен; legacy
   prompt-задания не теряют `next_run` (предупреждение).
+
+  С 0.26 `active` в ответе `cron tick --json` означает, что задание уже выполняет другой тик. Если владелец исчез, после истечения аренды задание попадает в `interrupted`. `stale_completions` — запуск завершился уже после потери аренды: его результат не записан и не доставлен, хотя скрипт мог реально выполнить действие. Перед ручным повтором проверьте это. `jobs.json` и файл outbox пишутся раздельно, поэтому сбой между ними может потерять результат прогона (задание будет `interrupted`). Перед обновлением остановите старый тикер: версия 0.25 не знает об аренде.
+
+  Если результат не доставлен, проверяйте `cron/outbox/<job>/<run_id>.json`: `attempts` — число начатых попыток, `next_attempt_at` — когда повтор снова разрешён. По умолчанию всего пять попыток, интервалы после ошибок — 30, 60, 120 и 240 секунд; предельный возраст записи — 24 часа. Отправка происходит на первом подходящем тике. При прекращении повторов запись сохраняет `status: dead` и `terminal_reason`, а ID задания виден в `delivery_exhausted`. После потери отправителя `duplicate_possible` предупреждает о неопределённом исходе. Для цели `local` повтор использует тот же выходной файл.
 - **Журнал задач и TZ.** `TaskJournal.read()` при `OSError` возвращает `[]`
   с warning; в зависимостях `tzdata>=2024.1`, неизвестная зона recall даёт
   warning и UTC.
@@ -2450,7 +2454,7 @@ python experiments/2026-12-16_M4-swarms/scripts/check_report.py --graph sweep-do
 ## 6. Тесты
 ```bash
 cd src
-python -m pytest tests -q        # 5053 passed, 3 skipped (собрано 5056)
+python -m pytest tests -q        # 5091 passed, 3 skipped (собрано 5094)
 ```
 
 ## 7. Устранение неполадок

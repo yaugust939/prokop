@@ -410,8 +410,8 @@ def test_ticker_delivery_failure_keeps_executed_and_retries(home, monkeypatch):
         raise DeliveryError("канал недоступен")
 
     monkeypatch.setattr(delivery_module, "deliver_result", failing)
-    future = datetime.now() + timedelta(minutes=2)
-    result = Ticker(store, home, now_fn=lambda: future).tick()
+    clock = {"now": datetime.now() + timedelta(minutes=2)}
+    result = Ticker(store, home, now_fn=lambda: clock["now"]).tick()
 
     assert job.id in result.executed, "факт выполнения не теряется из-за доставки"
     assert job.id in result.delivery_errors
@@ -427,9 +427,10 @@ def test_ticker_delivery_failure_keeps_executed_and_retries(home, monkeypatch):
     assert "DeliveryError" in (entry["last_error"] or "")
     assert not list((home / "cron" / "outputs" / job.id).glob("*.txt"))
 
-    # Следующий тик: расписание ещё не наступило, но outbox повторяет доставку.
+    # Следующий тик после backoff: расписание не наступило, outbox повторяет доставку.
     monkeypatch.setattr(delivery_module, "deliver_result", real_deliver)
-    result2 = Ticker(store, home, now_fn=lambda: future).tick()
+    clock["now"] = clock["now"] + timedelta(hours=1)
+    result2 = Ticker(store, home, now_fn=lambda: clock["now"]).tick()
     assert result2.executed == []
     assert result2.delivery_errors == []
     assert result2.delivery_pending == []

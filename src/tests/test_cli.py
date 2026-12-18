@@ -571,6 +571,22 @@ def test_cron_tick_reports_store_error(tmp_path):
     assert payload["store_error"]
 
 
+def test_cron_tick_reports_exhausted_legacy_delivery(tmp_path):
+    ctx = make_ctx(tmp_path)
+    path = ctx.home / "cron" / "outbox" / "old-job" / "old-run.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "job_id": "old-job", "run_id": "old-run", "target": "local",
+        "status": "pending", "created_at": "2000-01-01T00:00:00",
+        "attempts": 1, "payload": "old output",
+    }), encoding="utf-8")
+    assert main(["--json", "cron", "tick"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["delivery_exhausted"] == ["old-job"]
+    assert payload["delivery_pending"] == []
+    assert not (ctx.home / "cron" / "outputs").exists()
+
+
 # --- ход агента -----------------------------------------------------------
 
 

@@ -158,7 +158,7 @@ def test_opencode_delivery_failure_retries_from_outbox(store, home, monkeypatch)
 
     monkeypatch.setattr(delivery_module, "deliver_result", real_deliver)
     result2 = Ticker(
-        store, home, now_fn=lambda: datetime.now() + timedelta(hours=2),
+        store, home, now_fn=lambda: datetime.now() + timedelta(hours=2, minutes=5),
         orchestrate=lambda _job: pytest.fail("повторной постановки быть не должно"),
         report=lambda **kwargs: None,
     ).tick()

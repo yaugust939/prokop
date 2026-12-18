@@ -3165,8 +3165,11 @@ def cron_tick(ctx: Context) -> Result:
         "store_error": result.store_error,
         "delivery_errors": list(result.delivery_errors),
         "delivery_pending": list(result.delivery_pending),
+        "delivery_exhausted": list(result.delivery_exhausted),
         "interrupted": list(result.interrupted),
         "warnings": list(result.warnings),
+        "active": list(result.active),
+        "stale_completions": list(result.stale_completions),
     }
     text = (
         f"исполнено: {len(data['executed'])}, тихо: {len(data['quiet'])}, "
@@ -3177,6 +3180,8 @@ def cron_tick(ctx: Context) -> Result:
         text += f", ошибка магазина: {result.store_error}"
     if result.delivery_pending:
         text += f", доставка ожидает: {len(result.delivery_pending)}"
+    if result.delivery_exhausted:
+        text += f", повторы доставки прекращены: {len(result.delivery_exhausted)}"
     return Result(data=data, text=text)
 
 

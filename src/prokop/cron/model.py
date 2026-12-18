@@ -54,6 +54,9 @@ class Job:
     run_state: str = "idle"                  # idle | running | done | failed
     run_started_at: Optional[str] = None
     run_error: Optional[str] = None
+    # Аренда запуска (обратно совместимо: старые jobs.json читаются без неё).
+    run_owner: Optional[str] = None
+    lease_until: Optional[str] = None        # ISO-время истечения аренды
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
