@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-import time
+import threading
 from datetime import datetime, timedelta
 
 import pytest
@@ -256,25 +256,30 @@ def test_lease_is_renewed_while_script_runs(home, monkeypatch):
     add_job(store, job, now=t0 - timedelta(hours=2))
     observed: dict[str, object] = {}
     lease_seconds = 30.0
+    saved = threading.Event()
+    wanted = (t0 + timedelta(seconds=25 + lease_seconds)).isoformat()
+    save = store.save
+
+    def observe_save(jobs):
+        save(jobs)
+        if any(j.id == job.id and j.lease_until == wanted for j in jobs):
+            saved.set()
+
+    monkeypatch.setattr(store, "save", observe_save)
 
     def fake_execute(script, **kwargs):
         initial = store.get(job.id)
         observed["initial"] = initial.lease_until
 
         holder["now"] = t0 + timedelta(seconds=25)
-        wanted = (holder["now"] + timedelta(seconds=lease_seconds)).isoformat()
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            current = store.get(job.id)
-            if current is not None and current.lease_until == wanted:
-                break
-            time.sleep(0.005)
-        else:
+        if not saved.wait(5.0):
             observed["timeout"] = True
-        renewed = store.get(job.id)
-        observed["renewed"] = renewed.lease_until
+            return ExecutionResult(exit_code=1, stdout="timeout")
+        with store.locked():
+            observed["renewed"] = store.get(job.id).lease_until
 
-        # Второй тик в момент t0+25: без продления аренда уже истекла бы.
+        # t0+31: исходная аренда уже истекла, продлённая ещё действует.
+        holder["now"] = t0 + timedelta(seconds=31)
         other = Ticker(
             store,
             home,
