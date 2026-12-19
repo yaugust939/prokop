@@ -93,16 +93,21 @@ def test_policy_reads_rotation_options_and_falls_back():
 
 
 def test_dropped_counter_persists_and_cli_warns(tmp_path):
-    audit = AuditLog(tmp_path)
-    # Цель записи занята каталогом: open() падает, а файл счётчика рядом пишется.
+    # max_bytes=1: на POSIX размер каталога больше лимита, поэтому без явной
+    # проверки «журнал — обычный файл» ротация переименовала бы каталог в .1
+    # и запись прошла бы в новый файл (регрессия ловится и на Linux).
+    audit = AuditLog(tmp_path, max_bytes=1, backup_count=3)
     audit.path().mkdir(parents=True, exist_ok=True)
     audit.record_action("first")
     audit.record_action("second")
     assert audit.dropped_path().name == DROPPED_FILENAME
     stats = audit.failure_stats()
     assert stats["count"] == 2
-    assert stats["last_error"] in ("OSError", "IsADirectoryError", "PermissionError")
+    assert stats["last_error"] == "OSError"
     assert stats["last_at"]
+    assert audit.path().is_dir()
+    assert not audit.backup_path(1).exists()
+    assert not audit.backup_path(3).exists()
     assert AuditLog(tmp_path).failure_stats()["count"] == 2
 
     audit.path().rmdir()

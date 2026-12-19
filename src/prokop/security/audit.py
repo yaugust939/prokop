@@ -206,10 +206,6 @@ class AuditLog:
         try:
             target = self.path()
             target.parent.mkdir(parents=True, exist_ok=True)
-            # Каталог/спецфайл на месте журнала — ошибка записи, а не повод
-            # «ротировать» его и подменить новым файлом.
-            if target.exists() and not target.is_file():
-                raise OSError("audit journal path is not a regular file")
             if len(json.dumps(payload, ensure_ascii=False)) > MAX_RECORD_BYTES:
                 raise ValueError("oversized audit event")
             safe = _clean(payload, make_scrubber(env_secret_values()))
@@ -217,6 +213,11 @@ class AuditLog:
             if len(line) > MAX_RECORD_BYTES:
                 raise ValueError("oversized audit event")
             with FileLock(self.lock_path(), timeout=LOCK_TIMEOUT_SECONDS):
+                # Каталог/спецфайл на месте журнала — ошибка записи, а не повод
+                # «ротировать» его и подменить новым файлом. Проверка под
+                # блокировкой, чтобы не было TOCTOU с ротацией.
+                if target.exists() and not target.is_file():
+                    raise OSError("audit journal path is not a regular file")
                 self._rotate_if_needed(target, len(line) + 1)
                 with open(
                     target, "ab", opener=lambda p, flags: os.open(p, flags, 0o600)
