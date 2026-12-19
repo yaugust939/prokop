@@ -131,8 +131,12 @@ def is_foreign_profile_path(path: object) -> bool:
         return False
     if len(relative.parts) > 1:
         return True
+    candidate = root / first
     try:
-        return (root / first).is_dir()
+        # Односегментный путь под корнем — каталог/имя другого профиля
+        # (в том числе ещё не созданный); исключение — существующий
+        # корневой файл вроде общего tasks.md.
+        return not (candidate.exists() and candidate.is_file())
     except OSError:
         return True
 

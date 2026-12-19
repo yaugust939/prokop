@@ -334,11 +334,16 @@ def call_tool(registry, arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_tool_create_list_restore_prune(home, registry):
-    target = write(home / "work" / "a.txt", "до")
+    # С 0.30.0 каталог другого профиля под PROKOP_HOME закрыт политикой,
+    # поэтому рабочая папка теста — внутри домашнего каталога активного профиля.
+    from prokop import paths
+
+    work = paths.resolve_home() / "work"
+    target = write(work / "a.txt", "до")
 
     created = call_tool(
         registry,
-        {"action": "create", "paths": [str(home / "work")], "label": "тест"},
+        {"action": "create", "paths": [str(work)], "label": "тест"},
     )
     assert created["ok"] is True
     checkpoint_id = created["snapshot"]["id"]

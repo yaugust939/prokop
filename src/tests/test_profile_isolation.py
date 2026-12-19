@@ -242,6 +242,16 @@ def test_policy_hard_denies_foreign_profile_even_with_allow(
         policy.check_path(root / "beta" / "logs" / "security.jsonl").decision
         is Decision.DENY
     )
+    # Несуществующий чужой профиль и его каталог тоже закрыты (нельзя создать
+    # через mail_attachments/checkpoint до первого запуска соседа).
+    (root / "gamma").mkdir()
+    assert policy.check_path(root / "gamma").decision is Decision.DENY
+    assert policy.check_path(root / "gamma" / "state.db").decision is Decision.DENY
+    assert policy.check_path(root / "delta").decision is Decision.DENY
+    assert policy.check_path(root / "delta" / "state.db").decision is Decision.DENY
+    # Существующий общий корневой файл (трекер default-профиля) не профиль.
+    (root / "tasks.md").write_text("- tasks\n", encoding="utf-8")
+    assert policy.check_path(root / "tasks.md").decision is Decision.ALLOW
 
     _select(monkeypatch, "beta")
     assert policy.check_path(foreign).decision is Decision.ALLOW
