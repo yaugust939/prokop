@@ -1,16 +1,19 @@
 # PROKOP gateway: отдельный системный пользователь и минимальные привилегии.
-# Установка:
-#   install -d -m 0750 /opt/prokop /var/lib/prokop /var/lib/prokop/home
-#   install -d -m 0750 /etc/prokop
+# Установка (подробно — deploy/systemd/README.md):
+#   install -d -m 0755 /opt/prokop && chmod -R a+rX /opt/prokop/src /opt/prokop/.venv
+#   install -d -m 0750 -o prokop -g prokop /var/lib/prokop /var/lib/prokop/home
+#   install -d -m 0750 -o root -g root /etc/prokop
 #   install -m 0600 -o root -g root gateway.env /etc/prokop/prokop-gateway.env
 #   install -m 0644 prokop-gateway.service /etc/systemd/system/prokop-gateway.service
 #   systemctl daemon-reload && systemctl enable --now prokop-gateway
 #
-# Код /opt/prokop/src и /opt/prokop/.venv принадлежат root и не должны быть
-# доступны на запись пользователю prokop. Состояние профиля — только в
-# PROKOP_HOME (/var/lib/prokop/home), которое и является единственным
-# ReadWritePaths. Секреты — в EnvironmentFile 0600 root:root (systemd читает
-# его до сброса привилегий; процесс получает значения только через окружение).
+# Код /opt/prokop/src и /opt/prokop/.venv принадлежат root, доступны сервису
+# на чтение/запуск (0755/0644; go-w), но не на запись пользователю prokop.
+# Состояние профиля — только в PROKOP_HOME (/var/lib/prokop/home), которое и
+# является единственным ReadWritePaths. Секреты — в EnvironmentFile 0600
+# root:root (systemd читает его до сброса привилегий; процесс получает значения
+# только через окружение). Пути и PROKOP_PROFILE при необходимости замените на
+# свои; строки Environment= в юните перекрывают одноимённые из EnvironmentFile.
 
 [Unit]
 Description=PROKOP gateway (profile max-test)
