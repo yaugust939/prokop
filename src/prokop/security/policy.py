@@ -114,6 +114,20 @@ def _path_matches(path: str | os.PathLike[str], patterns: Iterable[str]) -> bool
     return False
 
 
+#: Ротация журнала аудита по умолчанию: 10 МиБ на файл, 5 архивных копий.
+DEFAULT_AUDIT_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_AUDIT_BACKUP_COUNT = 5
+
+
+def _int_option(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+    """Целое из секции политики; неверный тип/диапазон — значение по умолчанию."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    if value < minimum or value > maximum:
+        return default
+    return value
+
+
 @dataclass
 class SecurityPolicy:
     """Правила безопасности профиля."""
@@ -123,6 +137,10 @@ class SecurityPolicy:
     path_deny: tuple[str, ...] = ()
     path_allow: tuple[str, ...] = ()
     audit_enabled: bool = True
+    #: Предел размера security.jsonl перед ротацией; 0 — без ротации.
+    audit_max_bytes: int = DEFAULT_AUDIT_MAX_BYTES
+    #: Сколько архивных копий security.jsonl.1…N хранить.
+    audit_backup_count: int = DEFAULT_AUDIT_BACKUP_COUNT
 
     @classmethod
     def from_config(cls, section: Any) -> "SecurityPolicy":
@@ -130,13 +148,25 @@ class SecurityPolicy:
         data = section if isinstance(section, Mapping) else {}
         commands = data.get("commands")
         paths = data.get("paths")
-        audit = data.get("audit")
+        audit = data.get("audit") if isinstance(data.get("audit"), Mapping) else {}
         return cls(
             command_deny=_as_tuple((commands or {}).get("deny") if isinstance(commands, Mapping) else None),
             command_allow=_as_tuple((commands or {}).get("allow") if isinstance(commands, Mapping) else None),
             path_deny=_as_tuple((paths or {}).get("deny") if isinstance(paths, Mapping) else None),
             path_allow=_as_tuple((paths or {}).get("allow") if isinstance(paths, Mapping) else None),
-            audit_enabled=bool((audit or {}).get("enabled", True)) if isinstance(audit, Mapping) else True,
+            audit_enabled=bool(audit.get("enabled", True)),
+            audit_max_bytes=_int_option(
+                audit.get("max_bytes"),
+                DEFAULT_AUDIT_MAX_BYTES,
+                minimum=0,
+                maximum=1024 * 1024 * 1024,
+            ),
+            audit_backup_count=_int_option(
+                audit.get("backup_count"),
+                DEFAULT_AUDIT_BACKUP_COUNT,
+                minimum=0,
+                maximum=100,
+            ),
         )
 
     # ── решения ───────────────────────────────────────────────────
@@ -191,7 +221,11 @@ class SecurityPolicy:
         return {
             "commands": {"deny": list(self.command_deny), "allow": list(self.command_allow)},
             "paths": {"deny": list(self.path_deny), "allow": list(self.path_allow)},
-            "audit": {"enabled": self.audit_enabled},
+            "audit": {
+                "enabled": self.audit_enabled,
+                "max_bytes": self.audit_max_bytes,
+                "backup_count": self.audit_backup_count,
+            },
             "scope": SCOPE_NOTICE,
         }
 

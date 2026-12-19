@@ -15,7 +15,7 @@ import sys
 from typing import Any, Optional, Sequence
 
 from prokop import __version__
-from prokop.cli import calendar_cmd, commands, docs_cmd, mail_cmd, tasks_cmd
+from prokop.cli import backup_cmd, calendar_cmd, commands, docs_cmd, mail_cmd, tasks_cmd
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context, Result
 from prokop.cli.stdio import configure_stdio
 from prokop.config import ConfigError
@@ -306,6 +306,22 @@ def build_parser() -> argparse.ArgumentParser:
     sec_audit_p = sec_sub.add_parser("audit", help="журнал решений")
     sec_audit_p.add_argument("--limit", type=int, default=50, help="сколько записей")
     _add_json_flag(sec_audit_p)
+
+    # backup
+    bk_p = sub.add_parser("backup", help="резервные копии профиля")
+    bk_sub = bk_p.add_subparsers(dest="backup_command", metavar="<подкоманда>")
+    bk_create_p = bk_sub.add_parser("create", help="создать копию профиля")
+    bk_create_p.add_argument("--out", default=None, help="файл .zip для копии")
+    _add_json_flag(bk_create_p)
+    bk_verify_p = bk_sub.add_parser("verify", help="проверить целостность копии")
+    bk_verify_p.add_argument("path", help="файл резервной копии")
+    _add_json_flag(bk_verify_p)
+    bk_restore_p = bk_sub.add_parser(
+        "restore", help="восстановить копию в новый каталог"
+    )
+    bk_restore_p.add_argument("path", help="файл резервной копии")
+    bk_restore_p.add_argument("--to", required=True, help="новый пустой каталог")
+    _add_json_flag(bk_restore_p)
 
     # checkpoints
     cp_p = sub.add_parser("checkpoints", help="снимки состояния и откат")
@@ -1016,6 +1032,18 @@ def dispatch(args: argparse.Namespace, ctx: Context) -> Result:
         if sub == "audit":
             return commands.security_audit(ctx, limit=args.limit)
         raise CliError(f"неизвестная подкоманда security {sub!r}", EXIT_USAGE)
+
+    if command == "backup":
+        sub = _require_subcommand(
+            args.backup_command, "backup", "create|verify|restore"
+        )
+        if sub == "create":
+            return backup_cmd.backup_create(ctx, out=args.out)
+        if sub == "verify":
+            return backup_cmd.backup_verify(args.path)
+        if sub == "restore":
+            return backup_cmd.backup_restore(ctx, args.path, to=args.to)
+        raise CliError(f"неизвестная подкоманда backup {sub!r}", EXIT_USAGE)
 
     if command == "checkpoints":
         sub = _require_subcommand(

@@ -3637,7 +3637,12 @@ def security_policy(ctx: Context) -> SecurityPolicy:
 def audit_for(ctx: Context, policy: Optional[SecurityPolicy] = None) -> AuditLog:
     """Журнал решений профиля (в каталоге логов профиля)."""
     active = policy or security_policy(ctx)
-    return AuditLog(home=ctx.home, enabled=active.audit_enabled)
+    return AuditLog(
+        home=ctx.home,
+        enabled=active.audit_enabled,
+        max_bytes=active.audit_max_bytes,
+        backup_count=active.audit_backup_count,
+    )
 
 
 def security_show(ctx: Context) -> Result:
@@ -3651,6 +3656,7 @@ def security_show(ctx: Context) -> Result:
         f"  запрет:   {', '.join(policy.path_deny) or '—'}",
         f"  разрешено: {', '.join(policy.path_allow) or '—'}",
         f"Аудит: {'включён' if policy.audit_enabled else 'выключен'}",
+        f"  ротация: до {policy.audit_max_bytes} Б, копий: {policy.audit_backup_count}",
         "",
         SCOPE_NOTICE,
     ]
@@ -3669,8 +3675,10 @@ def security_check(ctx: Context, command: str) -> Result:
 
 
 def security_audit(ctx: Context, *, limit: int = DEFAULT_TAIL) -> Result:
-    """Показать последние решения из журнала."""
-    rows = audit_for(ctx).tail(limit)
+    """Показать последние решения из журнала (включая архивные копии)."""
+    audit = audit_for(ctx)
+    rows = audit.tail(limit)
+    dropped = audit.failure_stats()
     if rows:
         text = "\n".join(
             f"{r.get('at')}  {r.get('decision')}  {r.get('kind')}: "
@@ -3679,7 +3687,15 @@ def security_audit(ctx: Context, *, limit: int = DEFAULT_TAIL) -> Result:
         )
     else:
         text = "Записей нет."
-    return Result(data={"records": rows, "count": len(rows)}, text=text)
+    if dropped.get("count"):
+        text += (
+            f"\nВнимание: пропущено записей аудита: {dropped['count']}"
+            f" (последняя ошибка: {dropped.get('last_error') or 'неизвестно'})"
+        )
+    return Result(
+        data={"records": rows, "count": len(rows), "dropped": dropped},
+        text=text,
+    )
 
 
 # --- снимки состояния ----------------------------------------------------
