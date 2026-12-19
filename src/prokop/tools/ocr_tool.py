@@ -146,6 +146,10 @@ def resolve_file(path: Any) -> Path:
         raise OcrFileError("путь вне рабочей области") from exc
     if resolved != root and root not in resolved.parents:
         raise OcrFileError("путь вне рабочей области")
+    from prokop.home import is_foreign_profile_path
+
+    if is_foreign_profile_path(resolved):
+        raise OcrFileError("файл другого профиля недоступен")
     if not resolved.exists():
         raise OcrFileError("файл не найден")
     if not resolved.is_file():

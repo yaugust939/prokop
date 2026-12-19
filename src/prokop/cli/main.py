@@ -19,6 +19,7 @@ from prokop.cli import calendar_cmd, commands, docs_cmd, mail_cmd, tasks_cmd
 from prokop.cli.commands import EXIT_RUNTIME, EXIT_USAGE, CliError, Context, Result
 from prokop.cli.stdio import configure_stdio
 from prokop.config import ConfigError
+from prokop.home import InvalidProfileError
 from prokop.security.redact import mask_text
 
 #: Код возврата при успехе.
@@ -1398,11 +1399,20 @@ def main(
     except CliError as exc:
         # Контекст создаётся только на ошибке разбора: `--version` и `--help`
         # не должны трогать профиль на диске.
-        error_ctx = context if context is not None else commands.make_context()
-        print(f"ошибка: {exc}", file=error_ctx.stderr)
+        try:
+            error_ctx = context if context is not None else commands.make_context()
+            error_stream = error_ctx.stderr
+        except InvalidProfileError as profile_exc:
+            print(f"ошибка: {profile_exc}", file=sys.stderr)
+            return EXIT_USAGE
+        print(f"ошибка: {exc}", file=error_stream)
         return exc.code
 
-    ctx = context if context is not None else commands.make_context()
+    try:
+        ctx = context if context is not None else commands.make_context()
+    except InvalidProfileError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
     if args.command is None:
         parser.print_help(file=ctx.stdout)

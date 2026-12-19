@@ -167,6 +167,17 @@ class SecurityPolicy:
         subject = str(path)
         if not subject:
             return PolicyDecision(Decision.ALLOW, "path", subject, "пустой путь")
+        # Жёсткая граница изоляции профилей: чужой профиль в том же корне
+        # запрещён всегда, настройки path_allow её не перекрывают.
+        from prokop.home import is_foreign_profile_path
+
+        if is_foreign_profile_path(subject):
+            return PolicyDecision(
+                Decision.DENY,
+                "path",
+                subject,
+                "запрещено: путь другого профиля (изоляция профилей)",
+            )
         if _path_matches(subject, self.path_deny):
             if _path_matches(subject, self.path_allow):
                 return PolicyDecision(Decision.ALLOW, "path", subject, "разрешено политикой профиля")

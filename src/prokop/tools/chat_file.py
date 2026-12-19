@@ -132,6 +132,10 @@ def resolve_file(path: Any) -> Path:
         raise ChatFileError("путь вне рабочей области") from exc
     if resolved != root and root not in resolved.parents:
         raise ChatFileError("путь вне рабочей области")
+    from prokop.home import is_foreign_profile_path
+
+    if is_foreign_profile_path(resolved):
+        raise ChatFileError("файл другого профиля недоступен")
     if not resolved.exists():
         raise ChatFileError("файл не найден")
     if not resolved.is_file():

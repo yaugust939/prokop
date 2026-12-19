@@ -80,8 +80,14 @@ def resolve_home(profile: str | None = None) -> Path:
 
     Каталог не создаётся на диске — только вычисляется путь.
     """
-    name = profile or home.profile_name()
-    return home.root_dir() / name
+    if profile is None or profile == "":
+        return home.root_dir() / home.profile_name()
+    # Абсолютный путь — уже готовый домашний каталог профиля (его передают
+    # фабрики памяти/логов), а не имя профиля.
+    candidate = Path(profile)
+    if candidate.is_absolute():
+        return candidate
+    return home.root_dir() / home.validate_profile_name(profile)
 
 
 def resolve_config_path(profile: str | None = None) -> Path:
