@@ -268,7 +268,7 @@ Ticker(store, home, now_fn=lambda: datetime(2026, 1, 1, 12, 0, 0),
     env = dict(os.environ)
     env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run([sys.executable, "-c", child, str(home)], env=env,
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 37, proc.stderr
     assert marker.read_text(encoding="utf-8").splitlines() == ["run"]
     entries = _outbox(home, job.id)
@@ -276,6 +276,9 @@ Ticker(store, home, now_fn=lambda: datetime(2026, 1, 1, 12, 0, 0),
     payload = json.loads(entries[0].read_text(encoding="utf-8"))["payload"]
     assert payload.strip() == "run"
     assert store.get(job.id).run_state == "running"
+    # Аварийно завершённый процесс оставил маркер блокировки (Windows);
+    # на POSIX flock снимается ядром — убираем маркер и здесь.
+    store.lock_path.unlink(missing_ok=True)
 
     store2 = JobStore(home)
     clock = {"now": T0 + timedelta(seconds=31)}

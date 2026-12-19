@@ -3167,6 +3167,7 @@ def cron_tick(ctx: Context) -> Result:
         "delivery_pending": list(result.delivery_pending),
         "delivery_exhausted": list(result.delivery_exhausted),
         "interrupted": list(result.interrupted),
+        "recovered": list(result.recovered),
         "warnings": list(result.warnings),
         "active": list(result.active),
         "stale_completions": list(result.stale_completions),
@@ -3182,6 +3183,8 @@ def cron_tick(ctx: Context) -> Result:
         text += f", доставка ожидает: {len(result.delivery_pending)}"
     if result.delivery_exhausted:
         text += f", повторы доставки прекращены: {len(result.delivery_exhausted)}"
+    if result.recovered:
+        text += f", восстановлено из outbox: {len(result.recovered)}"
     return Result(data=data, text=text)
 
 

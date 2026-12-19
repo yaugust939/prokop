@@ -587,6 +587,44 @@ def test_cron_tick_reports_exhausted_legacy_delivery(tmp_path):
     assert not (ctx.home / "cron" / "outputs").exists()
 
 
+def test_cron_tick_reports_recovered_from_outbox(tmp_path):
+    from datetime import datetime, timedelta
+
+    from prokop.cron.model import Job
+    from prokop.cron.schedule import parse_schedule
+    from prokop.cron.ticker import add_job
+
+    ctx = make_ctx(tmp_path)
+    store = JobStore(ctx.home)
+    now = datetime.now()
+    job = Job(id="rec-1", name="rec-1", no_agent=True, script="fake",
+              schedule=parse_schedule("каждые 1ч"), delivery_target="локально")
+    add_job(store, job, now=now - timedelta(hours=2))
+    job = store.get(job.id)
+    job.run_state = "running"
+    job.run_id = "run-rec"
+    job.run_owner = "dead-owner"
+    job.lease_until = (now - timedelta(minutes=5)).isoformat()
+    store.upsert(job)
+    outbox = ctx.home / "cron" / "outbox" / job.id / "run-rec.json"
+    outbox.parent.mkdir(parents=True)
+    outbox.write_text(json.dumps({
+        "job_id": job.id, "job_name": job.name, "run_id": "run-rec",
+        "target": "локально", "payload": "saved result", "status": "pending",
+        "attempts": 0, "created_at": now.isoformat(), "updated_at": now.isoformat(),
+        "run_state": "done", "run_error": None,
+    }), encoding="utf-8")
+
+    assert main(["--json", "cron", "tick"], context=ctx) == EXIT_OK
+    payload = json.loads(out(ctx))
+    assert payload["recovered"] == [job.id]
+    assert payload["interrupted"] == []
+    refreshed = store.get(job.id)
+    assert refreshed.run_state == "done"
+    entry = json.loads(outbox.read_text(encoding="utf-8"))
+    assert entry["status"] == "done"
+
+
 # --- ход агента -----------------------------------------------------------
 
 
