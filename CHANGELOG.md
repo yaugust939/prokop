@@ -7,6 +7,14 @@
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-19
+
+### Безопасность (`prokop-least-privilege-0320`)
+
+- **Шаблоны systemd с минимальными привилегиями.** `deploy/systemd/prokop-gateway.service` и `deploy/systemd/gigachat-proxy.service` запускают сервисы от разных системных пользователей без входа (`prokop` и `prokop-proxy`), с `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, пустым `CapabilityBoundingSet`, `PrivateTmp`/`PrivateDevices`, `RestrictAddressFamilies`, `LockPersonality` и `UMask=0077`. Шлюз пишет только в `/var/lib/prokop/home`, прокси — только в `/opt/gigachat-proxy/logs`; код, venv и сертификаты доступны только на чтение; секреты шлюза — в `EnvironmentFile` `/etc/prokop/prokop-gateway.env` (`0600 root:root`), прокси — в `.env` (`0640 root:prokop-proxy`).
+- **Миграция и приёмка.** `deploy/systemd/README.md` описывает перенос состояния из `/root`, права, перенос `SSL_CERT_FILE` из `/root` (иначе `ProtectHome=yes` даёт `Permission denied`), проверку после перезапуска и откат. Стенд LXC 103 переведён: состояние в `/var/lib/prokop/home` (`chmod -R go-rwx`), CA-бандл в `/etc/ssl/certs/prokop-ca-bundle.pem`; после перезапуска `prokop-gateway` работает от `prokop`, `gigachat-proxy` — от `prokop-proxy`, приёмочный скрипт пакета проходит под пользователем `prokop`.
+- **Проверка:** `tests/test_systemd_hardening.py` разбирает шаблоны (непривилегированные и разные пользователи, директивы песочницы, единственный `ReadWritePaths`, отсутствие значений секретов).
+
 ## [0.31.1] - 2026-12-19
 
 ### Исправлено

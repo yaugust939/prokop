@@ -1,0 +1,53 @@
+# GigaChat OpenAI-совместимый прокси: отдельный системный пользователь.
+# Установка:
+#   useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin prokop-proxy
+#   chown root:prokop-proxy /opt/gigachat-proxy /opt/gigachat-proxy/certs /opt/gigachat-proxy/logs
+#   chmod 0750 /opt/gigachat-proxy /opt/gigachat-proxy/certs /opt/gigachat-proxy/logs
+#   chown root:prokop-proxy /opt/gigachat-proxy/.env /opt/gigachat-proxy/proxy.py /opt/gigachat-proxy/certs/*.crt
+#   chmod 0640 /opt/gigachat-proxy/.env /opt/gigachat-proxy/proxy.py /opt/gigachat-proxy/certs/*.crt
+#   chown -R prokop-proxy:prokop-proxy /opt/gigachat-proxy/logs
+#   install -m 0644 gigachat-proxy.service /etc/systemd/system/gigachat-proxy.service
+#   systemctl daemon-reload && systemctl enable --now gigachat-proxy
+#
+# Proxy читает .env рядом с proxy.py (права 0640 root:prokop-proxy) и пишет
+# только logs/gigachat.jsonl (ReadWritePaths). Код и сертификаты — только чтение.
+
+[Unit]
+Description=GigaChat OpenAI-compatible proxy for PROKOP (vision)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prokop-proxy
+Group=prokop-proxy
+WorkingDirectory=/opt/gigachat-proxy
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/prokop/.venv/bin/python /opt/gigachat-proxy/proxy.py
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/gigachat-proxy/logs
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

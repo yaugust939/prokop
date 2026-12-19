@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.31.1
+python -c "import prokop; print(prokop.__version__)"   # 0.32.0
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
@@ -942,14 +942,23 @@ prokop gateway status --json
 ошибка исполнения, в том числе занятая блокировка (второй процесс на тот же
 профиль не поднимется).
 
-Сервисная обёртка — только пример, демонизации в ядре нет:
+Сервисная обёртка — только пример, демонизации в ядре нет. С 0.32.0
+готовые шаблоны с минимальными привилегиями лежат в
+`deploy/systemd/prokop-gateway.service` и `deploy/systemd/gigachat-proxy.service`
+(разные системные пользователи `prokop` и `prokop-proxy`, `ProtectSystem=strict`,
+`ProtectHome=yes`, `NoNewPrivileges=yes`, единственный `ReadWritePaths`,
+`UMask=0077`); порядок миграции, перенос `SSL_CERT_FILE` из `/root` и откат
+описаны в `deploy/systemd/README.md`.
 
 ```ini
 # /etc/systemd/system/prokop-gateway.service (пример)
 [Service]
 Type=simple
+User=prokop
+Group=prokop
 Environment=PROKOP_PROFILE=work
-EnvironmentFile=/etc/prokop/gateway.env
+Environment=PROKOP_HOME=/var/lib/prokop/home
+EnvironmentFile=/etc/prokop/prokop-gateway.env
 ExecStart=/opt/prokop/.venv/bin/prokop gateway run
 Restart=on-failure
 KillSignal=SIGTERM

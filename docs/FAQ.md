@@ -12,7 +12,7 @@
 **Чем отличается от других агентных фреймворков?**
 Даёт ядро **и обвес** сразу (цикл, инструменты, память, планировщик, субагенты,
 бэкенды, гейтвей), не привязан к модели (провайдер меняется настройкой), проверен
-5154 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
+5157 passed (3 skipped) и чистой установкой в контейнере, открыт под MIT.
 
 **Это бесплатно? Какая лицензия?**
 Да, открытый код под лицензией **MIT** — используйте, меняйте, включайте в свои проекты.
@@ -41,7 +41,7 @@ pip install -e src
 **Как проверить, что установка рабочая?**
 ```bash
 python -c "import prokop; print(prokop.__version__)"
-cd src && python -m pytest tests -q      # 5154 passed, 3 skipped
+cd src && python -m pytest tests -q      # 5157 passed, 3 skipped
 ```
 
 **Как включить веб-поиск и документы?**
@@ -222,6 +222,9 @@ passed, 3 skipped).
 перезаписывает тот же файл по `run_id`; для неидемпотентного получателя
 падение после отправки до подтверждения может дать дубликат
 (`duplicate_possible`). Перед обновлением остановите старый тикер.
+
+**Что изменилось в 0.32.0 (минимальные привилегии сервисов)?**
+В `deploy/systemd/` добавлены проверяемые шаблоны `prokop-gateway.service` и `gigachat-proxy.service`: шлюз работает от системного пользователя `prokop`, прокси — от отдельного `prokop-proxy`; оба без входа в систему. Юниты включают `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, пустой `CapabilityBoundingSet`, `PrivateTmp`, `PrivateDevices`, `RestrictAddressFamilies` и `UMask=0077`. Шлюз пишет только в `/var/lib/prokop/home` (`ReadWritePaths`), прокси — только в `/opt/gigachat-proxy/logs`; код и venv доступны только на чтение. Секреты шлюза — в `/etc/prokop/prokop-gateway.env` (`0600 root:root`), прокси читает свой `.env` (`0640 root:prokop-proxy`). Важно: при `ProtectHome=yes` пути в env вроде `SSL_CERT_FILE=/root/...` недоступны — перенесите бандл в `/etc/ssl/certs/`; пошаговая миграция и откат — в `deploy/systemd/README.md`.
 
 **Что изменилось в 0.31.0 (аудит и резервные копии)?**
 `security.jsonl` ротируется по размеру: `security.audit.max_bytes` (по умолчанию 10 МиБ) и `security.audit.backup_count` (5 копий `.1`…`.N`), ротация идёт под межпроцессной блокировкой, а `security audit` читает хвост и из архивов. Пропуски записи считаются в `security.dropped.json` (`count`, `last_error`, `last_at`) и в памяти, попадают в `security audit --json` (`dropped`) и выводятся предупреждением в тексте и в логе ядра. Резервные копии профиля: `prokop backup create [--out файл.zip]`, `prokop backup verify файл.zip`, `prokop backup restore файл.zip --to новый_каталог`. Архив — ZIP с `manifest.json` и SHA-256 каждого файла; SQLite-базы снимаются согласованно через API backup (занятая база даёт ошибку за ограниченное время, а не зависание); `restore` проверяет каждый файл, отвергает дубликаты путей без учёта регистра, не пишет вне цели, не восстанавливает в непустой каталог и поверх активного профиля. В 0.31.1 исправлен случай, когда на месте `logs/security.jsonl` оказывался каталог или спецфайл: теперь это ошибка записи (счётчик пропусков и предупреждение), а не ротация.

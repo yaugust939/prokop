@@ -1,0 +1,56 @@
+# PROKOP gateway: отдельный системный пользователь и минимальные привилегии.
+# Установка:
+#   install -d -m 0750 /opt/prokop /var/lib/prokop /var/lib/prokop/home
+#   install -d -m 0750 /etc/prokop
+#   install -m 0600 -o root -g root gateway.env /etc/prokop/prokop-gateway.env
+#   install -m 0644 prokop-gateway.service /etc/systemd/system/prokop-gateway.service
+#   systemctl daemon-reload && systemctl enable --now prokop-gateway
+#
+# Код /opt/prokop/src и /opt/prokop/.venv принадлежат root и не должны быть
+# доступны на запись пользователю prokop. Состояние профиля — только в
+# PROKOP_HOME (/var/lib/prokop/home), которое и является единственным
+# ReadWritePaths. Секреты — в EnvironmentFile 0600 root:root (systemd читает
+# его до сброса привилегий; процесс получает значения только через окружение).
+
+[Unit]
+Description=PROKOP gateway (profile max-test)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prokop
+Group=prokop
+WorkingDirectory=/opt/prokop
+EnvironmentFile=/etc/prokop/prokop-gateway.env
+Environment=PROKOP_HOME=/var/lib/prokop/home
+Environment=PROKOP_PROFILE=max-test
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/prokop/.venv/bin/python -m prokop.cli.main gateway run
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/prokop/home
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
