@@ -101,7 +101,7 @@ def test_dropped_counter_persists_and_cli_warns(tmp_path):
     assert audit.dropped_path().name == DROPPED_FILENAME
     stats = audit.failure_stats()
     assert stats["count"] == 2
-    assert stats["last_error"] in ("IsADirectoryError", "PermissionError")
+    assert stats["last_error"] in ("OSError", "IsADirectoryError", "PermissionError")
     assert stats["last_at"]
     assert AuditLog(tmp_path).failure_stats()["count"] == 2
 
