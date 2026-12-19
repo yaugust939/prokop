@@ -18,7 +18,7 @@ pip install -e src
 
 ### Проверка установки
 ```bash
-python -c "import prokop; print(prokop.__version__)"   # 0.31.0
+python -c "import prokop; print(prokop.__version__)"   # 0.31.1
 ```
 
 ### Документы PDF/DOCX (optional extra `docs`)
