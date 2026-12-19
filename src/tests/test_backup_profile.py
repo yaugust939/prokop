@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import sqlite3
+import time
 import zipfile
 from pathlib import Path
 
@@ -187,6 +190,8 @@ def test_extra_or_missing_entries_rejected(tmp_path):
                 manifest["files"].append(
                     {"path": "ghost.txt", "size": 1, "sha256": "0" * 64}
                 )
+                manifest["file_count"] += 1
+                manifest["total_bytes"] += 1
                 target.writestr(info.filename, json.dumps(manifest))
             else:
                 target.writestr(info.filename, source.read(info.filename))
@@ -242,6 +247,104 @@ def test_bad_archives_rejected(tmp_path):
     with pytest.raises(BackupError) as excinfo:
         verify_backup(bad_version)
     assert "версия" in str(excinfo.value)
+
+
+def test_busy_sqlite_fails_with_backup_error(tmp_path, monkeypatch):
+    from prokop.backup import profile as profile_mod
+
+    monkeypatch.setattr(profile_mod, "SQLITE_BACKUP_TIMEOUT_SECONDS", 0.4)
+    home = tmp_path / "profile"
+    home.mkdir()
+    db = home / "state.db"
+    holder = sqlite3.connect(str(db))
+    holder.execute("CREATE TABLE t(x)")
+    holder.execute("INSERT INTO t VALUES (1)")
+    holder.commit()
+    holder.execute("BEGIN EXCLUSIVE")
+    archive = tmp_path / "busy.zip"
+    started = time.monotonic()
+    try:
+        with pytest.raises(BackupError) as excinfo:
+            create_backup(home, archive)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "занята" in str(excinfo.value)
+    assert time.monotonic() - started < 10.0
+    assert not archive.exists()
+    assert not list(tmp_path.glob(".prokop-backup-*.tmp"))
+    # После освобождения базы копия создаётся.
+    created = create_backup(home, archive)
+    assert created["files"] >= 1
+    verify_backup(archive)
+
+
+def test_case_insensitive_duplicate_paths_rejected(tmp_path):
+    payload_a = b"one"
+    payload_b = b"two!"
+    archive = tmp_path / "case.zip"
+    _crafted_archive(
+        archive,
+        {"files/A.txt": payload_a, "files/a.txt": payload_b},
+        {
+            "format": BACKUP_FORMAT,
+            "version": 1,
+            "profile": "test",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "file_count": 2,
+            "total_bytes": len(payload_a) + len(payload_b),
+            "files": [
+                {
+                    "path": "A.txt",
+                    "size": len(payload_a),
+                    "sha256": hashlib.sha256(payload_a).hexdigest(),
+                },
+                {
+                    "path": "a.txt",
+                    "size": len(payload_b),
+                    "sha256": hashlib.sha256(payload_b).hexdigest(),
+                },
+            ],
+        },
+    )
+    with pytest.raises(BackupError) as excinfo:
+        verify_backup(archive)
+    assert "дублирующийся" in str(excinfo.value)
+    dest = tmp_path / "case-restore"
+    with pytest.raises(BackupError):
+        restore_backup(archive, dest)
+    assert not dest.exists()
+
+
+def test_manifest_counts_required_and_consistent(tmp_path):
+    home = tmp_path / "profile"
+    _profile(home)
+    archive = tmp_path / "backup.zip"
+    create_backup(home, archive)
+    wrong = tmp_path / "wrong-count.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(wrong, "w") as target:
+        for info in source.infolist():
+            data = source.read(info.filename)
+            if info.filename == MANIFEST_NAME:
+                manifest = json.loads(data.decode("utf-8"))
+                manifest["file_count"] += 1
+                data = json.dumps(manifest).encode("utf-8")
+            target.writestr(info.filename, data)
+    with pytest.raises(BackupError) as excinfo:
+        verify_backup(wrong)
+    assert "число файлов" in str(excinfo.value)
+
+    no_total = tmp_path / "no-total.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(no_total, "w") as target:
+        for info in source.infolist():
+            data = source.read(info.filename)
+            if info.filename == MANIFEST_NAME:
+                manifest = json.loads(data.decode("utf-8"))
+                manifest.pop("total_bytes")
+                data = json.dumps(manifest).encode("utf-8")
+            target.writestr(info.filename, data)
+    with pytest.raises(BackupError):
+        verify_backup(no_total)
 
 
 def test_cli_backup_create_verify_restore(tmp_path):

@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -28,6 +29,14 @@ FILES_PREFIX = "files/"
 _CHUNK = 1024 * 1024
 _SKIP_SUFFIXES = (".lock", ".tmp")
 _SKIP_DB_COMPANIONS = ("-wal", "-shm")
+
+#: Сколько секунд backup SQLite может не продвигаться (BUSY/LOCKED), прежде
+#: чем вернуть BackupError, а не ждать вечно.
+SQLITE_BACKUP_TIMEOUT_SECONDS = 2.0
+
+
+class _BackupBusy(Exception):
+    """SQLite backup не продвигается: база занята другим соединением."""
 
 
 class BackupError(ValueError):
@@ -56,8 +65,9 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _iter_profile_files(root: Path):
+def _iter_profile_files(root: Path, *, exclude: Optional[Path] = None):
     """Регулярные файлы профиля в детерминированном порядке (без симлинков)."""
+    excluded = exclude.resolve() if exclude is not None else None
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
         dirnames[:] = sorted(
@@ -71,24 +81,48 @@ def _iter_profile_files(root: Path):
                 continue
             if name.endswith(_SKIP_DB_COMPANIONS) and name[:-4].endswith(".db"):
                 continue
+            if excluded is not None and full.resolve() == excluded:
+                continue
             yield full, full.relative_to(root).as_posix()
 
 
 def _sqlite_snapshot(source: Path, staged: Path) -> None:
-    """Согласованная копия SQLite (WAL); не-SQLite файл копируется как есть."""
+    """Согласованная копия SQLite (WAL); не-SQLite файл копируется как есть.
+
+    API ``backup`` при ``SQLITE_BUSY/LOCKED`` повторяет попытки внутри C-кода,
+    поэтому прогресс контролируется callback'ом: если ``remaining`` не
+    уменьшается дольше :data:`SQLITE_BACKUP_TIMEOUT_SECONDS`, копирование
+    прерывается и поднимается ``BackupError``.
+    """
     try:
         uri = "file:" + quote(source.as_posix(), safe="/:") + "?mode=ro"
-        src = sqlite3.connect(uri, uri=True, timeout=5.0)
+        src = sqlite3.connect(uri, uri=True, timeout=0.2)
     except sqlite3.Error:
         shutil.copyfile(source, staged)
         return
+    started = time.monotonic()
+    state: dict[str, Any] = {"remaining": None, "activity": started}
+
+    def progress(status: int, remaining: int, total: int) -> None:
+        now = time.monotonic()
+        if state["remaining"] != remaining:
+            state["remaining"] = remaining
+            state["activity"] = now
+            return
+        if now - state["activity"] > SQLITE_BACKUP_TIMEOUT_SECONDS:
+            raise _BackupBusy(status)
+
     try:
         try:
             dst = sqlite3.connect(str(staged))
             try:
-                src.backup(dst)
+                src.backup(dst, pages=-1, progress=progress, sleep=0.05)
             finally:
                 dst.close()
+        except _BackupBusy as exc:
+            raise BackupError(
+                f"база занята во время копирования: {source.name}"
+            ) from exc
         except sqlite3.Error as exc:
             message = str(exc).lower()
             if isinstance(exc, sqlite3.OperationalError) and (
@@ -116,6 +150,7 @@ def create_backup(
     out = Path(out_path).expanduser()
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
+        out_resolved = out.resolve()
     except OSError as exc:
         raise BackupError(
             f"не удалось создать каталог копии: {exc.__class__.__name__}"
@@ -132,7 +167,7 @@ def create_backup(
             tmp_name, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
         ) as archive:
             with tempfile.TemporaryDirectory(prefix="prokop-backup-") as work:
-                for full, rel in _iter_profile_files(root):
+                for full, rel in _iter_profile_files(root, exclude=out_resolved):
                     _safe_relative(rel)
                     if full.suffix.lower() == ".db":
                         staged = Path(work) / "snapshot.db"
@@ -222,15 +257,20 @@ def _verify_archive(path: Path | str) -> tuple[dict[str, Any], list[dict[str, An
             raise BackupError("manifest.json повреждён: нет списка файлов")
         entries: list[dict[str, Any]] = []
         expected_arc: set[str] = {MANIFEST_NAME}
-        seen: set[PurePosixPath] = set()
+        # Ключ без учёта регистра: иначе на Windows ``A.txt`` и ``a.txt``
+        # затрут друг друга при восстановлении.
+        seen: set[str] = set()
         total = 0
         for item in raw_files:
             if not isinstance(item, dict):
                 raise BackupError("manifest.json повреждён: запись файла")
             rel = _safe_relative(item.get("path"))
-            if rel in seen:
-                raise BackupError(f"дублирующийся файл в манифесте: {rel}")
-            seen.add(rel)
+            key = rel.as_posix().casefold()
+            if key in seen:
+                raise BackupError(
+                    f"дублирующийся файл в манифесте: {rel.as_posix()}"
+                )
+            seen.add(key)
             size = item.get("size")
             digest = item.get("sha256")
             if isinstance(size, bool) or not isinstance(size, int) or size < 0:
@@ -267,8 +307,11 @@ def _verify_archive(path: Path | str) -> tuple[dict[str, Any], list[dict[str, An
         extras = [name for name in names if name not in expected_arc]
         if extras:
             raise BackupError("в архиве есть лишние записи")
+        declared_count = manifest.get("file_count")
+        if isinstance(declared_count, bool) or declared_count != len(entries):
+            raise BackupError("число файлов в манифесте не совпадает")
         declared_total = manifest.get("total_bytes")
-        if declared_total is not None and declared_total != total:
+        if isinstance(declared_total, bool) or declared_total != total:
             raise BackupError("итоговый размер в манифесте не совпадает")
     return manifest, entries
 
@@ -345,7 +388,9 @@ def restore_backup(
                         raise BackupError(f"путь вне каталога восстановления: {rel}")
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(FILES_PREFIX + rel.as_posix()) as src:
-                        with open(target, "wb") as out:
+                        # "xb": существующий файл (например, коллизия регистра)
+                        # не перезаписывается молча.
+                        with open(target, "xb") as out:
                             shutil.copyfileobj(src, out, _CHUNK)
                     if (
                         target.stat().st_size != item["size"]

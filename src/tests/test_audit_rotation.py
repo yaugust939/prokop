@@ -151,6 +151,18 @@ def test_oversized_record_counts_as_dropped(tmp_path):
     assert audit.tail(2)[0]["action"] == "ok"
 
 
+def test_stale_archives_trimmed_when_backup_count_reduced(tmp_path):
+    audit = AuditLog(tmp_path, max_bytes=260, backup_count=2)
+    audit.path().parent.mkdir(parents=True, exist_ok=True)
+    for index in range(3, 6):
+        audit.backup_path(index).write_text('{"old": true}\n', encoding="utf-8")
+    audit.record_action("act", subject="fresh")
+    assert not audit.backup_path(3).exists()
+    assert not audit.backup_path(4).exists()
+    assert not audit.backup_path(5).exists()
+    assert [row["subject"] for row in audit.tail(10)] == ["fresh"]
+
+
 def test_concurrent_writers_keep_journal_valid(tmp_path):
     errors: list[BaseException] = []
 

@@ -160,8 +160,26 @@ class AuditLog:
         }
         self._append(payload)
 
+    def _trim_archives(self, target: Path) -> None:
+        """Удалить архивы сверх текущего ``backup_count`` (после смены лимита)."""
+        prefix = target.name + "."
+        try:
+            candidates = list(target.parent.glob(prefix + "*"))
+        except OSError:
+            return
+        for candidate in candidates:
+            suffix = candidate.name[len(prefix) :]
+            if not suffix.isdigit():
+                continue
+            if int(suffix) > self.backup_count:
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+
     def _rotate_if_needed(self, target: Path, incoming: int) -> None:
         """Сдвинуть архивные копии и освободить место под новую строку."""
+        self._trim_archives(target)
         if self.max_bytes <= 0:
             return
         try:
@@ -227,9 +245,11 @@ class AuditLog:
                 except (TypeError, ValueError):
                     count = 1
                 data = {"count": count, "last_error": error_name, "last_at": now}
-                path.write_text(
-                    json.dumps(data, ensure_ascii=False), encoding="utf-8"
-                )
+                payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                with open(
+                    path, "wb", opener=lambda p, flags: os.open(p, flags, 0o600)
+                ) as handle:
+                    handle.write(payload)
         except (OSError, LockError, ValueError, TypeError):
             pass
         log.warning(
