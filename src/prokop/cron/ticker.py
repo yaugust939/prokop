@@ -177,6 +177,8 @@ class TickResult:
     delivery_exhausted: list[str] = field(default_factory=list)
     #: Задания, прерванные падением процесса (run_state был running).
     interrupted: list[str] = field(default_factory=list)
+    #: Задания, завершённое состояние которых восстановлено из outbox.
+    recovered: list[str] = field(default_factory=list)
     #: Предупреждения тика (например, legacy prompt-only задание).
     warnings: list[str] = field(default_factory=list)
     #: Задания с живой арендой (running, lease_until ещё не истёк).
@@ -354,6 +356,45 @@ class Ticker:
                 job.id,
             )
 
+    def _recover_expired_run(self, job: Job, result: TickResult) -> None:
+        """Восстановить истёкший запуск по outbox либо пометить interrupted.
+
+        Outbox пишется до сохранения завершения задания. Если процесс упал
+        между ними, запись уже содержит итоговые ``run_state``/``run_error``:
+        возвращаем их в реестр, чтобы задание не выглядело прерванным, а
+        результат был доставлен без повторного исполнения эффекта.
+        """
+        entry: Optional[dict[str, Any]] = None
+        if job.run_id:
+            path = self._outbox_path(job.id, job.run_id)
+            try:
+                if path.exists():
+                    entry = self._read_outbox(path)
+            except OSError:
+                entry = None
+        state = (entry or {}).get("run_state")
+        if state in ("done", "failed"):
+            job.run_state = state
+            job.run_error = (entry or {}).get("run_error")
+            if state == "failed":
+                job.error_count += 1
+            job.run_owner = None
+            job.lease_until = None
+            _append_unique(result.recovered, job.id)
+            logger.warning(
+                "cron: job %s restored as %s from outbox run %s",
+                job.id,
+                state,
+                job.run_id,
+            )
+            return
+        job.run_state = "failed"
+        job.run_error = "interrupted"
+        job.run_owner = None
+        job.lease_until = None
+        _append_unique(result.interrupted, job.id)
+        logger.warning("cron: job %s marked interrupted", job.id)
+
     def _recover_and_collect(self, result: TickResult) -> list[str]:
         """Под блокировкой восстановить истёкшие запуски и собрать due-id.
 
@@ -382,13 +423,8 @@ class Ticker:
                         continue
                     # Аренда истекла (или legacy-запуск без неё): эффект мог
                     # произойти, поэтому молча не перезапускаем.
-                    job.run_state = "failed"
-                    job.run_error = "interrupted"
-                    job.run_owner = None
-                    job.lease_until = None
-                    result.interrupted.append(job.id)
+                    self._recover_expired_run(job, result)
                     dirty = True
-                    logger.warning("cron: job %s marked interrupted", job.id)
                     continue
                 if not job.next_run or job.schedule is None:
                     continue
@@ -438,11 +474,7 @@ class Ticker:
                     _append_unique(result.active, job.id)
                     return None
                 # Истёкший запуск, обнаруженный при перечитывании состояния.
-                job.run_state = "failed"
-                job.run_error = "interrupted"
-                job.run_owner = None
-                job.lease_until = None
-                _append_unique(result.interrupted, job.id)
+                self._recover_expired_run(job, result)
                 try:
                     self.store.save(jobs)
                 except JobStoreError as exc:
@@ -560,6 +592,30 @@ class Ticker:
                     found.error_count += 1
                 found.run_owner = None
                 found.lease_until = None
+            # Outbox пишется ДО сохранения итогового состояния задания:
+            # падение между записями не теряет результат — следующий тик
+            # восстановит завершение по outbox и доставит его.
+            outbox_path: Optional[Path] = None
+            if completion_accepted and outcome.payload is not None:
+                try:
+                    outbox_path = self._write_outbox(
+                        job,
+                        outcome.payload,
+                        final_now,
+                        run_state=found.run_state,
+                        run_error=found.run_error,
+                    )
+                except OSError as exc:
+                    # Без надёжно сохранённого результата не помечаем задание
+                    # завершённым: при истечении аренды оно станет interrupted.
+                    _append_unique(result.delivery_errors, job.id)
+                    _append_unique(result.delivery_pending, job.id)
+                    logger.error(
+                        "cron: outbox write failed for job %s: %s",
+                        job.id,
+                        exc.__class__.__name__,
+                    )
+                    return None
             try:
                 self.store.save(current)
             except JobStoreError as exc:
@@ -568,19 +624,7 @@ class Ticker:
                     "cron: save failed on finalize: %s", exc.__class__.__name__
                 )
                 return None
-            if not completion_accepted or outcome.payload is None:
-                return None
-            try:
-                return self._write_outbox(job, outcome.payload, final_now)
-            except OSError as exc:
-                _append_unique(result.delivery_errors, job.id)
-                _append_unique(result.delivery_pending, job.id)
-                logger.error(
-                    "cron: outbox write failed for job %s: %s",
-                    job.id,
-                    exc.__class__.__name__,
-                )
-                return None
+            return outbox_path
 
     # --- тик ------------------------------------------------------------
 
@@ -779,7 +823,13 @@ class Ticker:
         return entry
 
     def _write_outbox(
-        self, job: Job, payload: str, now: Optional[datetime] = None
+        self,
+        job: Job,
+        payload: str,
+        now: Optional[datetime] = None,
+        *,
+        run_state: Optional[str] = None,
+        run_error: Optional[str] = None,
     ) -> Path:
         # Время фиксируется в момент записи: тик мог стартовать задолго до неё.
         created = self.now_fn()
@@ -805,6 +855,8 @@ class Ticker:
             "duplicate_possible": False,
             "claim_id": None,
             "claimed_at": None,
+            "run_state": run_state,
+            "run_error": run_error,
         }
         _write_json_atomic(path, entry)
         return path

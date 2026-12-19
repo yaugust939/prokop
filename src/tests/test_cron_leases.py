@@ -613,7 +613,7 @@ def test_finalize_load_error_does_not_write_outbox(home, monkeypatch):
     assert store.get(job.id).run_state == "running"
 
 
-def test_finalize_save_error_does_not_write_outbox(home, monkeypatch):
+def test_finalize_save_error_keeps_outbox_for_recovery(home, monkeypatch):
     store = JobStore(home)
     t0 = datetime(2026, 1, 1, 12, 0, 0)
     job = _job("save-error")
@@ -643,7 +643,8 @@ def test_finalize_save_error_does_not_write_outbox(home, monkeypatch):
 
     assert result.store_error is not None
     assert flag["failed"] is True
-    assert _outbox(home, job.id) == []
+    # 0.29.0: outbox пишется до сохранения реестра, поэтому результат не потерян.
+    assert len(_outbox(home, job.id)) == 1
     assert _outputs(home, job.id) == []
     persisted = JobStore(home).get(job.id)
     assert persisted.run_state == "running"
