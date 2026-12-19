@@ -1015,7 +1015,7 @@ cd src
 python -m pytest tests -q
 ```
 
-На Windows — **5106 passed**, 3 skipped (собрано 5109).
+На Windows — **5107 passed**, 3 skipped (собрано 5110).
 
 ## Спецификация
 
