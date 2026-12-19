@@ -13,7 +13,9 @@
 # является единственным ReadWritePaths. Секреты — в EnvironmentFile 0600
 # root:root (systemd читает его до сброса привилегий; процесс получает значения
 # только через окружение). Пути и PROKOP_PROFILE при необходимости замените на
-# свои; строки Environment= в юните перекрывают одноимённые из EnvironmentFile.
+# свои. ВАЖНО (systemd.exec): значения из EnvironmentFile= перекрывают
+# одноимённые Environment=; не задавайте PROKOP_HOME/PROKOP_PROFILE/
+# PYTHONDONTWRITEBYTECODE в env-файле, если они должны совпадать с юнитом.
 
 [Unit]
 Description=PROKOP gateway (profile max-test)

@@ -56,7 +56,16 @@
    sed -i 's|^SSL_CERT_FILE=.*|SSL_CERT_FILE=/etc/ssl/certs/prokop-ca-bundle.pem|' /etc/prokop/prokop-gateway.env
    ```
    Если в env есть другие абсолютные пути в `/root` — перенесите их так же.
-   Строки `Environment=` в юните перекрывают одноимённые из `EnvironmentFile`.
+   **Приоритет переменных (systemd.exec):** значения из `EnvironmentFile=`
+   перекрывают одноимённые `Environment=` из юнита. Проверьте, что старый env
+   не задаёт `PROKOP_HOME`/`PROKOP_PROFILE`/`PYTHONDONTWRITEBYTECODE` иначе,
+   чем юнит:
+   ```bash
+   grep -E '^(PROKOP_HOME|PROKOP_PROFILE|PYTHONDONTWRITEBYTECODE)=' /etc/prokop/prokop-gateway.env
+   ```
+   (пустой вывод — ключей в env нет). При необходимости `PROKOP_HOME`/
+   `PROKOP_PROFILE` можно намеренно задать в env-файле — он имеет приоритет —
+   либо поправить строки `Environment=` в юните.
 5. Права прокси:
    ```bash
    chown root:prokop-proxy /opt/gigachat-proxy /opt/gigachat-proxy/certs /opt/gigachat-proxy/logs
@@ -69,7 +78,8 @@
 6. Установите юниты из этого каталога в `/etc/systemd/system/`, выполните
    `systemctl daemon-reload`, `systemctl enable --now gigachat-proxy prokop-gateway`.
    В шаблоне шлюза замените `PROKOP_PROFILE=max-test` и пути `PROKOP_HOME`,
-   если профиль или каталоги отличаются.
+   если профиль или каталоги отличаются (либо задайте их в env-файле — он
+   перекрывает `Environment=` юнита).
 
 ## Проверка после перезапуска
 
@@ -82,6 +92,7 @@ runuser -u prokop-proxy -- test -x /opt/prokop/.venv/bin/python
 runuser -u prokop -- test ! -r /etc/prokop/prokop-gateway.env
 runuser -u prokop -- test ! -w /opt/prokop/src/prokop/__init__.py
 runuser -u prokop-proxy -- test ! -w /opt/gigachat-proxy/proxy.py
+grep -E '^(PROKOP_HOME|PROKOP_PROFILE|PYTHONDONTWRITEBYTECODE)=' /etc/prokop/prokop-gateway.env || true
 ss -lnt | grep 127.0.0.1:8787
 ```
 
