@@ -44,16 +44,23 @@ NON_SECRET_KEYS = frozenset(
     }
 )
 
+# Сначала поглощаем всё значение в кавычках, включая пробелы. Обрыв
+# кавычки при усечении команды скрывает остаток строки.
+_VALUE = r"""(?:"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|[^\s"']\S*)"""
+
 #: Замены для значений секретов внутри текста (флаги, переменные, токены).
 _SECRET_REPLACERS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"(?i)(--?[\w-]*(?:token|key|secret|password)[\w-]*(?:\s+|=)\s*)(\S+)"
+            r"(?is)(?<![\w-])(--?[\w-]*(?:token|key|secret|password)[\w-]*(?:\s+|=)\s*)"
+            + _VALUE
         ),
         r"\1***",
     ),
     (
-        re.compile(r"(?i)\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z0-9_]*=)(\S+)"),
+        re.compile(
+            r"(?is)\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z0-9_]*=)" + _VALUE
+        ),
         r"\1***",
     ),
     (re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]+)"), r"\1***"),
@@ -78,7 +85,7 @@ _SK_MASKED_RE = re.compile(r"\bsk-\*{3}")
 #: а кавычки JSON сохраняются, чтобы строка оставалась валидным JSON.
 _SECRET_FIELD_RE = re.compile(
     r"""(?ix)
-    (?P<prefix>(?P<q>["']?)(?P<name>[A-Za-z0-9_.-]+)(?P=q)\s*[:=]\s*)
+    (?<![A-Za-z0-9_.-])(?P<prefix>(?P<q>["']?)(?P<name>[A-Za-z0-9_.-]+)(?P=q)\s*[:=]\s*)
     (?:
         "(?P<dq>[^"\\]*(?:\\.[^"\\]*)*)"
       | '(?P<sq>[^'\\]*(?:\\.[^'\\]*)*)'
